@@ -19,6 +19,17 @@
         com.github.javakeyring/java-keyring {:mvn/version "1.0.4"}
         ;; associative-memory tools backed by a local SQLite file (java.sql / JDBC DriverManager)
         org.xerial/sqlite-jdbc {:mvn/version "3.45.1.0"}
+        ;; PROCEDURES: a procedure file is EDN whose FORM HEAD IS ITS TYPE, so it
+        ;; needs a reader that (a) keeps symbols exactly as written (an
+        ;; auto-resolved `input` becomes user/input and stops matching its form
+        ;; type), (b) carries :line/:column on nested forms so a diagnostic can
+        ;; point at one, and (c) allows the digest's `[:fn (fn [x] …)]` validator
+        ;; TERMS to be read as code. clojure.edn cannot do any of the three.
+        borkdude/edamame {:mvn/version "1.6.44"}        ;; …and sci to COMPILE those validator terms. The digest keeps them as
+        ;; s-expressions on purpose (code in the contract, not a registry of
+        ;; names); they are evaluated in an empty sci context, exactly as the
+        ;; babashka prototype did, so a term cannot reach grog's own namespaces.
+        org.babashka/sci {:mvn/version "0.9.44"}
         org.slf4j/slf4j-nop {:mvn/version "2.0.9"}}
 
  :aliases

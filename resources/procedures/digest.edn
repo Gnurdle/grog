@@ -1,0 +1,120 @@
+;;======================================================================+
+;;  proc.digest — the single, hand-maintained format contract for procedure
+;;  files, read by the runner (scripts/proc.bb) AND used to validate them.
+;;
+;;  Bogarted outright from cms-wave's `digest.edn` (/d/cms-aero/cms-wave/
+;;  cdh-wip/digest.edn). The mechanism is the point:
+;;
+;;   * A procedure file is EDN read with `edamame` — so a FORM'S HEAD SYMBOL
+;;     IS ITS TYPE: (command ...) (input ...) (check ...) (claim ...)
+;;     (step ...) (sh ...) (include ...). Nested forms, never a flat map
+;;     with :check? true/false sprinkled in it.
+;;   * Attributes are KEYWORDS in the form: (step stream :why "..." :expect "x"
+;;     (sh "...")). The form's id is the first positional.
+;;   * A $form's declared attributes are VALIDATED against this file before
+;;     anything runs — an unknown attribute or a missing :help is an error at
+;;     `check` time, not a surprise at `run` time.
+;;   * `:open true` on a form means it accepts extension attributes it does
+;;     not enumerate (wave does this for wave-ui elements).
+;;   * Validators are NAMED TERMS. A term of shape [:fn (fn [x] ...)] is a
+;;     bespoke predicate evaluated at load; the legacy shorthands (:string,
+;;     :symbol, :boolean, :nat-int, :pos-int, :keyword, :vector, :map) are
+;;     normalized first.
+;;
+;;  This file is the authority for the format. `scripts/proc.bb` implements
+;;  the RUNNER; if the two disagree, this file is right and the runner is a
+;;  bug — the runner loads it, it does not duplicate it.
+;;======================================================================+
+{:meta/validators
+ {:string   [:fn (fn [x] (string? x))]
+  :non-blank-string [:fn (fn [x] (and (string? x) (not (clojure.string/blank? x))))]
+  :boolean  [:fn boolean?]
+  :nat-int  [:fn (fn [x] (and (int? x) (not (neg? x))))]
+  :pos-int  [:fn (fn [x] (and (int? x) (pos? x)))]
+  :keyword  [:fn keyword?]
+  :symbol   [:fn symbol?]
+  :vector   [:fn vector?]
+  :map      [:fn map?]
+  ;; a form attached to a step: exactly one form, a list
+  :form     [:fn (fn [x] (and (seq? x) (symbol? (first x))))]}
+
+ :forms
+ {command
+  {:docstring
+   "A procedure: the top-level form, one per file. (command <id> :about \"…\" (input …) (step …))"
+   :required [:about]
+   :positional [{:name :id :validator :symbol :help "the procedure's name — it must equal the filename"}]
+   :attrs
+   {:about  {:validator :non-blank-string
+             :help "one line — it is the row in `list`, so it says what the loop does"}
+    :title  {:validator :string
+             :help "defaults to :id"}
+    :source {:validator :string
+             :help "where the loop came from (a note, a runbook) so it can be re-read"}
+    :dir    {:validator :string
+             :help "run every `sh` from here instead of the runner's cwd"}}
+   :body (input check claim step include)}
+
+  input
+  {:docstring "A declared input. ${name} in a command is substituted from it, and an undeclared ${name} is an error."
+   :positional [{:name :id :validator :symbol :help "the input name"}]
+   :attrs
+   {:desc     {:validator :non-blank-string :required true
+               :help "the prompt shown for a required input — a prompt with no description is a guess"}
+    :required {:validator :boolean
+               :help "prompt on stdin when not given; mutually exclusive with :default"}
+    :default  {:validator :string
+               :help "used when not given; may reference an earlier input (${other})"}}
+   :body ()}
+
+  check
+  {:docstring
+   "A PRECONDITION: it must pass or nothing runs. (check <as> :why \"…\" :expect \"ok\" (sh \"…\"))"
+   :positional [{:name :as :validator :symbol :help "the assertion's name"}]
+   :attrs
+   {:why      {:validator :string :help "why this must hold"}
+    :expect   {:validator :string :help "the output must CONTAIN this"}
+    :not-expect {:validator :string :help "the output must NOT contain this"}
+    :timeout  {:validator :pos-int :help "hard kill (ms); a killed check has NOT passed"}
+    :each     {:validator :string :help "re-run this check once per matching step id prefix"}}
+   :body (sh)}
+
+  claim
+  {:docstring
+   "A CLAIM about the world — the old :check? false. Reported PASS/FAIL, never refuses to start, so a loop does not block on the state it exists to change."
+   :positional [{:name :as :validator :symbol :help "the assertion's name"}]
+   :attrs
+   {:why      {:validator :string :help "why this is claimed"}
+    :expect   {:validator :string :help "the output must CONTAIN this"}
+    :not-expect {:validator :string :help "the output must NOT contain this"}
+    :timeout  {:validator :pos-int :help "hard kill (ms)"}}
+   :body (sh)}
+
+  step
+  {:docstring
+   "ONE step, ONE command. (step <id> :why \"…\" :expect \"…\" (sh \"…\")) — never a pasted multi-line script, which hides which line failed."
+   :positional [{:name :id :validator :symbol :help "the step id (--only / --from use it)"}]
+   :attrs
+   {:why       {:validator :string :help "why this step exists, so the next run is a re-read"}
+    :expect    {:validator :string :help "the output must CONTAIN this"}
+    :not-expect {:validator :string :help "the output must NOT contain this — the guard for a silent failure"}
+    :timeout   {:validator :pos-int :help "hard kill (ms); a killed step has NOT passed"}
+    :mutating  {:validator :boolean :help "needs --yes; never run for a check/claim"}
+    :when      {:validator :symbol :help "run only if this earlier step id succeeded (default: the previous step)"}
+    :dir       {:validator :string :help "run this command from here instead of the procedure's :dir"}}
+   :body (sh)}
+
+  sh
+  {:docstring
+   "The command a check/claim/step runs. ONE string, ONE shell line. (sh \"docker save ${tag} | …\")"
+   :positional [{:name :command :validator :non-blank-string
+                 :help "the shell command; ${name} is substituted, and it runs via bash -c"}]
+   :attrs {}
+   :body ()}
+
+  include
+  {:docstring
+   "Blend another procedure file's forms in at parse time — resolved against the procedure's directory, then the runner's, like wave's (include \"gui/utils.edn\")."
+   :positional [{:name :path :validator :non-blank-string :help "path to include"}]
+   :attrs {}
+   :body ()}}}

@@ -133,6 +133,14 @@ jobs:
       - name: Skill loader test (the loop can read a skill)
         run: clojure -M scripts/skill-loader-test.clj
 
+      # PROCEDURES — the work-loop runner, ported from the babashka prototype.
+      # The prototype's `proc.digest` documented :when and :each and implemented
+      # NEITHER, so a procedure could declare conditional execution and silently
+      # get unconditional execution. This test pins both directions of each, and
+      # was proved discriminating (neutralising :when makes it fail).
+      - name: Procedures runner (:when, :each, the gate, stop-at-first-failure)
+        run: clojure -M scripts/procedures-test.clj
+
       # THE STOP BUTTON, measured. Stop was reported broken, "fixed", and was
       # still broken twice over — it survived that because nothing measured it.
       # THREE defects were live at once: the transport never received the cancel
