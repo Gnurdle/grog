@@ -147,6 +147,13 @@ jobs:
       - name: Procedure tool (the agent can list, check and run one)
         run: clojure -M scripts/procedure-tool-test.clj
 
+      # Run history + provenance. A history that records only successes answers
+      # "when did this last pass" with a lie by omission, and the KEY FORMAT is
+      # what makes "latest run" work at all: an unpadded stamp sorts T9:05 AFTER
+      # T14:31, which is the exact bug the prove-it skill exists to catch.
+      - name: Procedure history (ok/failed/refused recorded, keys sort, provenance)
+        run: clojure -M scripts/procedure-history-test.clj
+
       # THE STOP BUTTON, measured. Stop was reported broken, "fixed", and was
       # still broken twice over — it survived that because nothing measured it.
       # THREE defects were live at once: the transport never received the cancel

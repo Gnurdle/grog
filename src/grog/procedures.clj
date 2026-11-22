@@ -46,7 +46,8 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [edamame.core :as edm]
-            [sci.core :as sci])
+            [sci.core :as sci]
+            [grog.procedure-history :as history])
   (:import (java.io File)
            (java.lang ProcessBuilder ProcessHandle)
            (java.util.concurrent TimeUnit)))
@@ -338,6 +339,13 @@
             :when (and (:required (:attrs i)) (contains? (:attrs i) :default))]
       (add! "(input " (:id i) " …) is :required and has a :default — pick one"))
     (when (empty? (:steps proc)) (add! "no (step …) forms"))
+    ;; :provenance — WHO wrote this procedure. Not decoration: an agent-written
+    ;; procedure must never silently overwrite one a human wrote, and that
+    ;; decision needs the fact recorded at write time.
+    (when-let [pv (:provenance (:attrs proc))]
+      (when-not (contains? #{:agent :human} pv)
+        (add! "(command …) :provenance " (pr-str pv)
+              " — must be :agent or :human")))
     (vec @problems)))
 
 ;; ---------------------------------------------------------------------------
@@ -465,8 +473,12 @@
                       {:only only :from from})))
     chosen))
 
-(defn run-procedure
-  "Run a procedure. Returns
+(defn run-procedure-raw
+  "The runner proper. Callers should use `run-procedure`, which also RECORDS the run;
+  history written at every call site is history that eventually stops being written at
+  one of them.
+
+  Returns
 
     {:id :status :check-failures :ran :failed :failed-steps :stopped-at
      :resume-from :duration-ms}
@@ -583,3 +595,19 @@
              :stopped-at stopped
              :resume-from (when step-of (inc (::n step-of)))
              :duration-ms (- (System/currentTimeMillis) t0)}))))))
+
+(defn run-procedure
+  "Run a procedure AND record the run in the project's history.
+
+  This is the entry point every caller should use — the tool, the CLI, a chron job —
+  because a run that leaves no trace is indistinguishable from a run that never
+  happened. Pass `:record? false` for a dry run that must not pollute the history
+  (a `check`-only probe, or a test).
+  "
+  [proc opts]
+  (let [res (run-procedure-raw proc opts)]
+    (when (not= false (:record? opts))
+      (try (history/record-run! (:id proc) res)
+           ;; history is a convenience; it must never fail a run that succeeded
+           (catch Throwable _ nil)))
+    res))

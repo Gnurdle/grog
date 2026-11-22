@@ -28,7 +28,8 @@
             ;; the procedure RUNNER — a separate namespace on purpose: it must work
             ;; with no model at all (a headless run, a chron job), so it cannot
             ;; depend on this belt.
-            [grog.procedures :as procedures])
+            [grog.procedures :as procedures]
+            [grog.procedure-history :as history])
   (:import (java.nio ByteBuffer CharBuffer)
            (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.nio.file FileSystems LinkOption Path Paths)
@@ -1138,6 +1139,31 @@
                                     :description "run only these form ids"}}
                 :required ["op"]}})
 
+(defn- format-procedure-row
+  "One row for the `procedure` tool's list: id, provenance, :about, counts, and its
+  last run.
+
+  A procedure that cannot RUN must not be presented as though it can — that is where a
+  careless `run` starts — so an INVALID row says so and points at `op=check`. That is
+  distinct from BROKEN (the file did not even parse)."
+  [dir r]
+  (if (:error r)
+    (format "%-20s BROKEN: %s" (:id r) (:error r))
+    (let [proc (try (procedures/load-procedure dir (:id r)) (catch Throwable _ nil))
+          probs (when proc (try (procedures/check-procedure proc (:id r))
+                                (catch Throwable _ nil)))]
+      (if (seq probs)
+        (format "%-20s INVALID (%d problem(s)) — run op=check %s"
+                (:id r) (count probs) (:id r))
+        (let [last-run (try (history/summarize-last (:id r)) (catch Throwable _ nil))]
+          (format "%-20s %-6s %s  [%d check(s), %d step(s)]\n%-21s%s"
+                  (:id r)
+                  (str (or (:provenance r) ""))
+                  (:about r)
+                  (:checks r) (:steps r)
+                  ""
+                  (or last-run "never run")))))))
+
 (defn session-tools
   "The SESSION-scoped half of the belt. Returns {:tools <schemas> :handlers
   {name fn}}; the loop merges these over the static `tools` table. Callbacks are
@@ -1243,35 +1269,7 @@
                                  (str "no procedures in " (str dir)
                                       " — a procedure is a <name>.edn file there")
                                  (str/join "\n"
-                                           (for [r rows
-                                                 :let [proc (when (:about r)
-                                                              (try (procedures/load-procedure
-                                                                    dir (:id r))
-                                                                   (catch Throwable _ nil)))
-                                                       probs (when proc
-                                                               (try (procedures/check-procedure
-                                                                     proc (:id r))
-                                                                    (catch Throwable _ nil)))]]
-                                             (cond
-                                               ;; unreadable (it did not parse)
-                                               (:error r)
-                                               (format "%-20s BROKEN: %s" (:id r) (:error r))
-
-                                               ;; readable but NOT RUNNABLE — a
-                                               ;; procedure that cannot run must not
-                                               ;; look like one that can; `list` is
-                                               ;; where a careless `run` starts.
-                                               (seq probs)
-                                               (format "%-20s INVALID (%d problem(s)) — run op=check %s"
-                                                       (:id r) (count probs) (:id r))
-
-                                               :else
-                                               (format "%-20s %-4s %s  [%d check(s), %d step(s)]"
-                                                       (:id r)
-                                                       (str (or (:provenance r) ""))
-                                                       (:about r)
-                                                       (:checks r) (:steps r))))))))
-
+                                           (map #(format-procedure-row dir %) rows)))))
                          "check"
                          (if (str/blank? (str name))
                            (bad "check needs a name")
