@@ -154,6 +154,24 @@ jobs:
       - name: Procedure history (ok/failed/refused recorded, keys sort, provenance)
         run: clojure -M scripts/procedure-history-test.clj
 
+      # PHASE 2: the classifier and the store->procedure JOIN. The classifier is the
+      # top technical risk — a missed step means the draft does not do the work, a
+      # false step means it mutates what a human only inspected — and both are
+      # pinned at ZERO against 82 hand-labelled real calls. The join is measured
+      # against the one procedure a human wrote by hand from the same session.
+      - name: Procedure classifier (step/check/noise vs 82 hand-labelled calls)
+        run: clojure -M scripts/teach-test.clj
+      - name: Procedure drafter (the store supplies :why, never a verdict)
+        run: clojure -M scripts/teach-draft-test.clj
+
+      # NO TEST MAY WRITE INTO A REAL PROJECT. Twice in one session a test wrote into
+      # ~/grog-projects: a re-exec child recomputing its temp dir (created `phproj`),
+      # and two tests calling run-procedure with no active project set (12 keys in
+      # `website`). Both were found by LOOKING afterwards, which is the wrong way
+      # round. This pins the shared sandbox and scans every real store.
+      - name: Test sandbox (no test writes into a real project's store)
+        run: clojure -M scripts/test-sandbox-test.clj
+
       # THE STOP BUTTON, measured. Stop was reported broken, "fixed", and was
       # still broken twice over — it survived that because nothing measured it.
       # THREE defects were live at once: the transport never received the cancel

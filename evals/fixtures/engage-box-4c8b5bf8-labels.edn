@@ -1,0 +1,87 @@
+{:session "engage-box/4c8b5bf8"
+ :note "hand-labelled step-vs-check for the classifier fixture"
+ :calls
+ [
+   {:idx 0, :tool "shell", :label :noise, :why "pwd/ls orientation; superseded by project.edn + directory_tree"}
+   {:idx 1, :tool "git", :label :noise, :why "git status failed — not a repo; dead end"}
+   {:idx 2, :tool "read_file", :label :noise, :why "read project.edn — orientation"}
+   {:idx 3, :tool "directory_tree", :label :noise, :why "directory_tree — orientation"}
+   {:idx 4, :tool "read_file", :label :noise, :why "read the runbook — orientation/context, not a step of the deploy"}
+   {:idx 5, :tool "read_file", :label :noise, :why "read a handoff — context"}
+   {:idx 6, :tool "read_file", :label :noise, :why "read deploy-2026-11-16 note — context"}
+   {:idx 7, :tool "skill", :label :noise, :why "skill {} — the dead loader; no information"}
+   {:idx 8, :tool "read_file", :label :noise, :why "read welcome.md — trivial orientation"}
+   {:idx 9, :tool "read_file", :label :noise, :why "read eca-rules.md — standing context"}
+   {:idx 10, :tool "shell", :label :noise, :why "ls the build dir — orientation"}
+   {:idx 11, :tool "shell", :label :noise, :why "ls scripts/ — orientation"}
+   {:idx 12, :tool "read_file", :label :noise, :why "read fetch — orientation"}
+   {:idx 13, :tool "shell", :label :noise, :why "cat Makefile/stamp — orientation"}
+   {:idx 14, :tool "read_file", :label :noise, :why "read uncork — orientation"}
+   {:idx 15, :tool "shell", :label :noise, :why "ls app/ seabed/ — orientation"}
+   {:idx 16, :tool "read_file", :label :noise, :why "read fix-post-parse — orientation"}
+   {:idx 17, :tool "shell", :label :noise, :why "cat patch + thread.edn — orientation"}
+   {:idx 18, :tool "shell", :label :noise, :why "wc dialog/thread.edn — orientation"}
+   {:idx 19, :tool "shell", :label :check, :why "docker system df / images — FREE SPACE gate before a 4GB stream"}
+   {:idx 20, :tool "shell", :label :noise, :why "wc crash logs — orientation"}
+   {:idx 21, :tool "shell", :label :noise, :why "head crash log — orientation"}
+   {:idx 22, :tool "shell", :label :noise, :why "tail thread.edn — orientation"}
+   {:idx 23, :tool "task", :label :noise, :why "task plan — bookkeeping, not a shell step of the deploy"}
+   {:idx 24, :tool "shell", :label :noise, :why "probe for a gitlab token file — dead end"}
+   {:idx 25, :tool "shell", :label :check, :why "grep refs out of 'drink' — RESOLVING WHICH REF to build"}
+   {:idx 26, :tool "shell", :label :check, :why "git -C cms-devops status — is the build dir dirty"}
+   {:idx 27, :tool "shell", :label :check, :why "sed drink — reading the build script to find the token path"}
+   {:idx 28, :tool "shell", :label :noise, :why "ls ~/.grog* / grep gitlab in config — dead end"}
+   {:idx 29, :tool "shell", :label :check, :why "gitlab API: list project ids — discovering ids to query"}
+   {:idx 30, :tool "shell", :label :check, :why "gitlab API: project ref + last pipeline — WHICH REF / WHICH BUILD"}
+   {:idx 31, :tool "shell", :label :check, :why "gitlab API: jobs status — is CI green"}
+   {:idx 32, :tool "shell", :label :noise, :why "gitlab API: 403 Forbidden — a dead end"}
+   {:idx 33, :tool "shell", :label :check, :why "gitlab API: pipelines for engage — which pipeline to take artifacts from"}
+   {:idx 34, :tool "read_file", :label :noise, :why "read fetch-rest — orientation"}
+   {:idx 35, :tool "shell", :label :check, :why "gitlab API: engage pipelines — pick the success one"}
+   {:idx 36, :tool "shell", :label :check, :why "getent hosts / docker info root dir — can we reach gitlab, where is docker"}
+   {:idx 37, :tool "shell", :label :check, :why "gitlab API: job artifacts — do the CI artifacts exist"}
+   {:idx 38, :tool "ask_user", :label :noise, :why "ask_user — the human chose the tag; that decision is an INPUT, not a step"}
+   {:idx 39, :tool "shell", :label :step, :why "run ./fetch with GITLAB_TOKEN — STARTS THE BUILD (writes stamp + tarballs)"}
+   {:idx 40, :tool "shell", :label :noise, :why "sleep+tail the fetch log — superseded by 41/43 (killed at 60s)"}
+   {:idx 41, :tool "shell", :label :check, :why "pgrep + tail the fetch log — is the fetch still running"}
+   {:idx 42, :tool "shell", :label :noise, :why "sleep+tail — superseded polling (killed at 60s)"}
+   {:idx 43, :tool "shell", :label :check, :why "tail the fetch log — did the fetch complete"}
+   {:idx 44, :tool "shell", :label :step, :why "nohup ./uncork — ASSEMBLES app/ (materialises the build tree)"}
+   {:idx 45, :tool "shell", :label :check, :why "du + md5sum app/ — verify the assembly (devices.cms hash)"}
+   {:idx 46, :tool "shell", :label :step, :why "make build IMAGE_VERSION=... — BUILDS THE IMAGE"}
+   {:idx 47, :tool "shell", :label :check, :why "tail build log + docker images — did the image appear"}
+   {:idx 48, :tool "shell", :label :check, :why "docker inspect labels — verify the baked constituents"}
+   {:idx 49, :tool "shell", :label :check, :why "docker run --network none ... cat PROVENANCE — verify the image contents"}
+   {:idx 50, :tool "shell", :label :check, :why "ip -br a / docker network ls — network capability probe"}
+   {:idx 51, :tool "shell", :label :check, :why "docker compose version / sudo -n true — capability probe"}
+   {:idx 52, :tool "shell", :label :check, :why "docker run alpine ip link — capability probe (a duplicate of 50, so :noise by SSH-extraction rules; keep :check and let the draft dedupe)"}
+   {:idx 53, :tool "shell", :label :check, :why "ss -tlnp — are the ports free before a test run"}
+   {:idx 54, :tool "shell", :label :step, :why "docker rm -f wtest + docker run -d wtest — STARTS A TEST CONTAINER"}
+   {:idx 55, :tool "shell", :label :check, :why "docker ps/exec wtest — 3 peers, raft state from the test container"}
+   {:idx 56, :tool "shell", :label :check, :why "docker exec wtest ps ax — count node processes"}
+   {:idx 57, :tool "shell", :label :check, :why "curl the ports — engage/executive respond from the test container"}
+   {:idx 58, :tool "shell", :label :check, :why "docker logs wtest | grep -c error — error count in the test container"}
+   {:idx 59, :tool "shell", :label :step, :why "docker rm -f wtest — TEARS DOWN the test container"}
+   {:idx 60, :tool "shell", :label :check, :why "docker run --rm entrypoint cat devices.edn > prev — capture the old config"}
+   {:idx 61, :tool "shell", :label :check, :why "docker images dangling — find the dangling image to preserve"}
+   {:idx 62, :tool "shell", :label :step, :why "docker tag <id> cms-wavesim:20261118-prev — PRESERVES THE ROLLBACK IMAGE"}
+   {:idx 63, :tool "shell", :label :check, :why "diff the old/new devices.edn — is the config change what we expect"}
+   {:idx 64, :tool "shell", :label :check, :why "sed the diff — reading the diff it just made"}
+   {:idx 65, :tool "shell", :label :check, :why "ssh engage docker ps — what is running on the box right now"}
+   {:idx 66, :tool "shell", :label :step, :why "docker save | gzip | ssh 'gunzip | docker load' — SHIPS THE IMAGE"}
+   {:idx 67, :tool "shell", :label :noise, :why "sleep+tail ship log — superseded by 68 (killed at 60s)"}
+   {:idx 68, :tool "shell", :label :check, :why "tail ship log + box images — did the image load on the box"}
+   {:idx 69, :tool "shell", :label :step, :why "ssh: inspect AND `docker tag ... -prev` — it mutates (re-tags the rollback). My first label said :check; the classifier disagreed and was RIGHT."}
+   {:idx 70, :tool "shell", :label :step, :why "ssh: docker stop/rm old + run new — THE SWAP on the box"}
+   {:idx 71, :tool "shell", :label :noise, :why "sleep+ssh ps — superseded polling (killed at 60s)"}
+   {:idx 72, :tool "shell", :label :check, :why "ssh: ps + peers + raft + mult.tap — is the new container healthy"}
+   {:idx 73, :tool "shell", :label :check, :why "ssh: curl local + /mobile-urls — does it answer on the box"}
+   {:idx 74, :tool "shell", :label :check, :why "grep devices.edn for the mobile url — is the config live"}
+   {:idx 75, :tool "shell", :label :check, :why "ssh docker system df — disk state after the deploy"}
+   {:idx 76, :tool "write_file", :label :step, :why "write_file a deploy note — the record of the run"}
+   {:idx 77, :tool "edit_file", :label :step, :why "edit_file the runbook — updates the standing doc"}
+   {:idx 78, :tool "task", :label :noise, :why "task read — bookkeeping"}
+   {:idx 79, :tool "shell", :label :check, :why "grep the runbook — locating the stale string (exit 1 = no match, superseded by 80)"}
+   {:idx 80, :tool "shell", :label :check, :why "grep for the stale peer-check string — locating what to fix"}
+   {:idx 81, :tool "edit_file", :label :step, :why "edit_file the runbook — FIXES the stale peer check"}
+ ]}

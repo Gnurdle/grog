@@ -153,6 +153,20 @@
     (secrets/refresh-known-accounts! c)
     c))
 
+(defn override-config!
+  "Deep-merge `m` into the merged config, for TESTS ONLY.
+
+  A test that writes a procedure run must not write into the developer's real
+  `~/grog-projects` (this happened twice — see `grog.test-sandbox`). The clean fix is
+  to point `:projects :dir` at a sandbox, but the merged config is cached in a
+  private atom and re-reading the user's files is not something a test may do. So
+  this is the one public seam: it merges over the cache and returns the result.
+
+  NOT for production code — a config that changes under a running session is exactly
+  the class of bug the missing `./grog.edn` layer was removed to prevent."
+  [m]
+  (swap! !cfg (fn [cur] (deep-merge (or cur {}) m))))
+
 (defn grog
   "Merged configuration map."
   []

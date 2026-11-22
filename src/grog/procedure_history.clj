@@ -11,7 +11,7 @@
   WHY A SEPARATE NAMESPACE instead of a call through the MCP memory tools: history is
   written by the RUNNER, and the runner must work with no model and no MCP bundle — a
   headless chron job, or a spine with `GROG_MCP_ENABLED=0`. It writes the same schema
-  directly (`memory(key,value)`, TEXT key, BLOB value) so the store stays one store.
+  directly (`assoc(key,value)`, TEXT key, BLOB value) so the store stays one store.
 
   A RUN MAY ALSO BE WRITTEN WHEN IT FAILS, and it must: a history that only records
   successes is a history that answers 'when did this last pass' with a lie by omission.
@@ -30,25 +30,38 @@
 ;; the store
 ;; ---------------------------------------------------------------------------
 
+(def ^:private table-name
+  "THE REAL TABLE. `grog.assoc-memory` names its table **assoc**, not `memory` —
+  measured against `engage-box/state/mem.db`, whose only table is `assoc` with
+  columns key/value/updated_at. The first version of this namespace created its own
+  table called `memory`, which means every run it 'recorded' went somewhere NOTHING
+  ELSE READS: the history looked implemented and was invisible to the assistant that
+  was supposed to use it. History in a private table is not history."
+  "assoc")
+
 (def ^:private ddl
-  "The same table `grog.assoc-memory` creates — a run history lives in the project's
-  ordinary memory store, not a second database nobody knows about."
-  (str "CREATE TABLE IF NOT EXISTS memory ("
+  (str "CREATE TABLE IF NOT EXISTS " table-name " ("
        "key TEXT PRIMARY KEY, "
        "value BLOB NOT NULL, "
        "updated_at TEXT)"))
 
-(defn- store-file
+
+(defn store-file
   "The project's default store (`<project>/state/mem.db`), or nil when there is no
-  active project — in which case there is nowhere honest to put a run."
+  active project — in which case there is nowhere honest to put a run.
+
+  PUBLIC because the DRAFTER (`grog.teach.draft`) reads the SAME store for the rules
+  that supply a step's `:why`; two copies of the JDBC plumbing would let the two
+  drift, and a rule the history can write that the drafter cannot read is a rule the
+  user typed for nothing."
   ^File []
   (some-> (projects/active-memory-db-path) io/file))
 
-(defn- open [^File f]
+(defn open [^File f]
   (Class/forName "org.sqlite.JDBC")
   (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" (.getPath f))))
 
-(defn- ensure-schema! [conn]
+(defn ensure-schema! [conn]
   (with-open [st (.createStatement conn)]
     (.execute st ddl)))
 
@@ -97,7 +110,8 @@
       (with-open [conn (open f)]
         (ensure-schema! conn)
         (with-open [ps (.prepareStatement conn
-                        (str "INSERT INTO memory(key,value,updated_at) VALUES(?,?,?) "
+                        (str "INSERT INTO " table-name
+                             " (key,value,updated_at) VALUES(?,?,?) "
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
                              "updated_at=excluded.updated_at"))]
           (.setString ps 1 k)
@@ -125,7 +139,7 @@
       (with-open [conn (open f)]
         (ensure-schema! conn)
         (with-open [ps (.prepareStatement conn
-                        (str "SELECT key,value FROM memory WHERE key LIKE ? "
+                        (str "SELECT key,value FROM " table-name " WHERE key LIKE ? "
                              "ORDER BY key DESC LIMIT 1"))]
           (.setString ps 1 (str "procedure." procedure-id ".run.%"))
           (with-open [rs (.executeQuery ps)]
@@ -142,7 +156,7 @@
        (with-open [conn (open f)]
          (ensure-schema! conn)
          (with-open [ps (.prepareStatement conn
-                         (str "SELECT key,value FROM memory WHERE key LIKE ? "
+                         (str "SELECT key,value FROM " table-name " WHERE key LIKE ? "
                               "ORDER BY key DESC LIMIT ?"))]
            (.setString ps 1 (str "procedure." procedure-id ".run.%"))
            (.setInt ps 2 (int n))

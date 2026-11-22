@@ -40,6 +40,14 @@
 (defn- check-true! [label actual]
   (check! label true (boolean actual)))
 
+;; THE SANDBOX IS MANDATORY, not tidiness: `run-procedure` RECORDS each run in the
+;; active project's store, and with no active project set these tests wrote
+;; `procedure.good.run.*` … into whichever project this machine last used (measured:
+;; 12 keys in `website`). `grog.test-sandbox` is the shared fix.
+(require '[grog.test-sandbox :as sandbox])
+(def sb (sandbox/sandbox! "procedures-test"))
+(sandbox/activate! sb "sandboxproj")
+
 (def tmp (str (System/getProperty "java.io.tmpdir")
               "/grog-procedures-test-" (System/currentTimeMillis)))
 (def dir (io/file tmp))
