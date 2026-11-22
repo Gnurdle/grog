@@ -1,22 +1,24 @@
 # grog on Windows — install & verify
 
 grog is an AI coding assistant that runs its tools **on your machine**: files,
-shell, office documents, OCR, web search. It is a desktop app — there is no
-server to install and nothing to connect to.
+shell, office documents, OCR, web search. Its backend ("the spine") is a server
+that **stands on its own**; the desktop window is one client of it.
 
 ## What runs
 
 ```
-grog                                  the desktop app
- └─ java -cp <root>\target\grog-spine.jar            the backend ("the spine")
-     ├─ eca.exe                                       the agent loop
-     └─ bash -lc "cd <root>\grog_mcp && java -cp \
-                   <root>\grog_mcp\target\grog-mcp-<v>.jar \
-                   clojure.main -m grog_mcp.main --server <id>"    ×N   the tool servers
+grog-server                                          the backend ("the spine", grog.server)
+ ├─ grog.agent.loop                                    the agent loop (in-process)
+ └─ java -cp <root>\grog_mcp\target\grog-mcp-<v>.jar \
+         clojure.main -m grog_mcp.main                  ONE child: every tool server in one JVM
+
+grog-client (the desktop app, Electron)
+ └─ a JSON-RPC client: attaches to the spine, or spawns one if none is listening
 ```
 
-The app starts the spine as its child; the spine starts the agent loop, which
-starts the tool servers. Closing the window stops all of them.
+The spine owns the sessions, the tool servers, the project locks and the API
+keys. **Closing the window detaches a client — it does not stop the spine**, so a
+turn keeps running. See `doc/session-persistence.md`.
 
 ## First run
 
@@ -34,10 +36,10 @@ LLM_API_KEY <value>`, then restart), and a getting-started project named
 (see §2). Do it by hand only for an unpacked copy, or if you want to control the
 toolchain yourself.
 
-grog needs a Java runtime, a bash shell and ECA. Node.js is needed to run the
+grog needs a Java runtime and a bash shell. Node.js is needed to run the
 app from a bundle; the remaining tools are optional.
 
-Everything except ECA comes from [scoop](https://scoop.sh). In PowerShell:
+Everything comes from [scoop](https://scoop.sh). In PowerShell:
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser   # once, if it is not already
@@ -101,22 +103,16 @@ is recognised; sizes and the fallback directories: `models/README.md`.
 **Close and reopen your terminal** afterwards — PATH changes only apply to new
 shells.
 
-**ECA** is not in scoop. Download `eca-native-windows-amd64.zip` from
-<https://github.com/editor-code-assistant/eca/releases>, unzip it to a permanent
-place (for example `%LOCALAPPDATA%\eca`), and add that folder to PATH. Pin the
-version you test with — grog drives it directly.
-
 Check what you have:
 
 ```cmd
-java -version & bash --version & node --version & eca --version
+java -version & bash --version & node --version
 ```
 
 | Need | Required? | Why |
 |---|---|---|
-| Java 17+ | **yes** | runs the backend and the tool servers |
+| Java 21+ | **yes** | runs the backend and the tool servers |
 | bash (Git for Windows) | **yes** | the tool servers are launched through it |
-| ECA | **yes** | the agent loop |
 | Node.js | for a bundle | runs the app runtime |
 | Babashka | no | `run_babashka`, and the build scripts |
 | LibreOffice, Tesseract, Poppler, ripgrep, jq | no | one feature each |
@@ -141,7 +137,7 @@ unpacked and run where it lands:
 
 ```cmd
 mkdir %LOCALAPPDATA%\grog
-tar -xf "%USERPROFILE%\Downloads\grog-0.2.0-windows-x64.zip" -C %LOCALAPPDATA%\grog
+tar -xf "%USERPROFILE%\Downloads\grog-<version>-windows-x64.zip" -C %LOCALAPPDATA%\grog
 
 cd %LOCALAPPDATA%\grog\clients\web
 npm install                          :: once; fetches the app runtime
@@ -185,17 +181,15 @@ Icons, the Linux side, and how to verify an install: `doc/desktop-kit.md`.
 Open the run log and check, in order. The client writes one file per instance —
 `%USERPROFILE%\grog.<pid>.log`, newest match (`$GROG_LOG` overrides the
 `%USERPROFILE%\grog` base). Launching via `scripts\grog-client.bat` additionally
-keeps a stream copy at `%TEMP%\grog-client-<n>.log`:
+keeps a stream copy at `%TEMP%\grog-client-<random>.log`:
 
-1. `[grog-client] transport up: child pid <N>` — the backend is running.
+1. `transport up: child pid <N>` (spawned) or `transport up: <host>:<port>` (attached) — the backend is running.
 2. `[renderer] loaded ok` — the interface loaded.
-3. `[grog-debug] ECA started ok` — the agent loop is up.
-4. `[MCP] Started MCP server grog-…` ×N — every configured tool server is up.
-5. `[LLM-API] Default LLM model '<model>' decision ':config-default-model'` —
-   a model is available. `:no-available-model` means no credential is set; add
-   one with `/secret set LLM_API_KEY <key>`.
-6. Ask for something that needs a tool. The log shows the call **with its
-   arguments**: `[TOOLS] Calling tool 'grog-mcp__fetch_url' with args '{…}'`.
+3. `[grog-debug] loop: MCP up, N tools` — the one tool-server child is up.
+4. A model line that is **not** "no model" — a model is reachable. Otherwise store
+   a credential with `/secret set LLM_API_KEY <key>`.
+5. Ask for something that needs a tool: the transcript shows it as a **tool
+   segment** named `grog-mcp__<tool>` (e.g. `grog-mcp__fetch_url`) with its args.
 
 To list every dependency grog can see — its path, version, and the feature each
 one enables — run the doctor:
@@ -218,7 +212,7 @@ does the same thing.
 | Config errors mentioning `clojure.lang.Symbol` | `grog.edn` starts with a byte-order mark. Save it as UTF-8 **without** a BOM. |
 | The tool jar is missing | Re-extract the bundle, or copy `grog-mcp-<version>.jar` into `grog_mcp\target\`. |
 | Packaging dies with `Cannot create symbolic link … A required privilege is not held by the client` | electron-builder is unpacking `winCodeSign` (it contains macOS symlinks). Enable **Developer Mode** (Settings → System → For developers), or run the build elevated. |
-| The installed app uses the default Electron icon | `clients/web/build/icon.ico` is missing from the checkout — it was once gitignored. Re-pull, or copy the icons in. |
+| The installed app uses the default Electron icon | `clients/web/assets/icon.ico` is missing from the checkout. Re-pull, or copy the icon in. |
 | `/doctor` shows a tool as missing | Install it, or ignore it if you don't need that feature. |
 | OCR fails, or reports missing language data | Install `tesseract-languages` (the `tesseract` package ships no recognition data), or set `:tessdata` in `imaging.edn`. |
 | Office tools fail | Install LibreOffice, or set `:bin` in `office.edn`. |
@@ -229,19 +223,22 @@ does the same thing.
 | Thing | Path |
 |---|---|
 | settings | `%USERPROFILE%\.config\grog\grog.edn` |
-| first run | If `grog.edn` is missing the client **writes one** from the bundled example (and logs the exact path). Edit it — model, provider, API key — and restart; until then grog runs on defaults and cannot reach a model. The optional examples (odoo, imap, gitlab, imaging, secrets) are left beside it as `*.example`. |
-| other config | `%USERPROFILE%\.config\grog\{odoo-instances.edn, imap-accounts.edn, imaging.edn, office.edn}` |
+| first run | If `grog.edn` is missing the client **writes one** from the bundled example (and logs the exact path). Edit it — model, provider, then `/secret set LLM_API_KEY` — and restart; until then grog runs on defaults and cannot reach a model. The optional examples (`gitlab.edn.example`, `gitlab-instances.edn.example`, `imaging.edn.example`, `imap-accounts.edn.example`, `odoo-instances.edn.example`) are left beside it as `*.example`. |
+| other config | `%USERPROFILE%\.config\grog\{odoo-instances.edn, imap-accounts.edn, gitlab.edn, imaging.edn, office.edn, memory.edn}` |
 | secrets | the Windows credential store — values are never written to a file |
 | projects | `%USERPROFILE%\grog-projects\<project>\{notes,dialog,state}` |
+| sessions | `%USERPROFILE%\grog-projects\<project>\state\sessions\<uuid>.edn` (parked/resumable) |
+| endpoint | `%USERPROFILE%\.config\grog\endpoints\default.json` — how a client finds the spine (0600) |
 | profile / cache | `%LOCALAPPDATA%\grog` — Chromium's private store (cache, Local Storage). Deliberately **Local**, not Roaming |
-| run log | `%USERPROFILE%\grog.<pid>.log` — client-written, newest match (`$GROG_LOG` overrides the base, `$GROG_UI_LOG_KEEP` the count). `scripts\grog-client.bat` also saves a stream copy to `%TEMP%\grog-client-<n>.log` |
+| run log | `%USERPROFILE%\grog.<pid>.log` — client-written, newest match (`$GROG_LOG` overrides the base, `$GROG_UI_LOG_KEEP` the count). `scripts\grog-client.bat` also saves a stream copy to `%TEMP%\grog-client-<random>.log` |
 | version | `VERSION` at the tree root; stamped into the jars as `grog-version.edn`, and shown on the client's startup screen |
 
-## 7. Two things worth knowing
+## 7. Things worth knowing
 
-**Output limits are the agent loop's business.** grog does not set
-`:llm :max-tokens`; on this path it has no effect. If a model rejects a request
-over its output reservation, that is an ECA-side setting.
+**Output limits are the loop's business, but `:llm :max-tokens` is read.** It
+sizes the answer reserve, which shrinks the prompt budget; grog otherwise derives
+the budget from the endpoint's own window and distills-and-retries if a prompt
+still will not fit. There is no ECA-side setting any more.
 
 **The tool schemas are verified by a test.** `cd grog_mcp && clojure -M:test`
 asserts that every tool advertises its parameters as a JSON-Schema object. If a
@@ -272,12 +269,12 @@ self-provisions Maven deps the same way, so the build is one command either way.
 | `grog-mcp-<version>.jar` | `grog_mcp\target\` |
 
 Both locations matter: the app looks for the spine jar in `target\`, and the
-config generator looks for the tool jar in `grog_mcp\target\` (newest match
-wins). To build them alone:
+config generator looks for the tool jar in `grog_mcp\target\` (**highest version in
+the filename wins**). To build them alone:
 
 ```cmd
-clojure -T:build spine :version '"0.2.0"'
-cd grog_mcp && clojure -T:build uber :version '"0.2.0"'
+clojure -T:build spine :version '"0.4.3"'
+cd grog_mcp && clojure -T:build uber :version '"0.4.3"'
 ```
 
 ### Making an installer for other people
@@ -316,18 +313,18 @@ missing, builds both jars and the renderer, handles electron-builder's
 and finishes by printing the one artifact to ship:
 
 ```
-ARTIFACT: C:\Users\<you>\grog\dist\grog-0.2.0-setup.exe
+ARTIFACT: C:\Users\<you>\grog\dist\grog-0.4.3-setup.exe
 ```
 
 Copy that single `.exe` to the target machine and run it — the installer lays
-grog down and installs its prerequisites (Java, Git/bash, ECA) in one step.
+grog down and installs its prerequisites (Java, Git/bash) in one step.
 Nothing else to copy, nothing to set up by hand.
 
 `bb dist --bundle` also writes the portable `.tar.gz`/`.zip` under `dist/`; that
 is a developer convenience, not part of the shipping path.
 
-The three build targets (the tool jar, the spine jar and the renderer) are
-independent, so `bb dist` runs them **in parallel** — on an 8-core box that is
+The four build jobs (the tool jar, the spine jar, the legacy eca jar and the
+renderer) are independent, so `bb dist` runs them **in parallel** — on an 8-core box that is
 roughly the time of the slowest one rather than the sum. Use `--serial` if the
 machine is short on RAM (three JVMs at once). If a build feels slow on Windows
 despite low CPU, the cost is I/O, not compute: `tools.build`'s uberjar step

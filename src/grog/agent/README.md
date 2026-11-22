@@ -1,13 +1,17 @@
-# grog's own agent loop (spike)
+# grog's own agent loop
 
-What ECA does for grog today, done in grog: **transport** (one OpenAI-compatible
-streaming call), **loop** (messages → completion → tool calls → results), **MCP
-client** (spawn grog's tool server, list tools, call them), and **the coding
-tools** the loop hands the model.
+**Status: this IS the engine.** What began as a 2026-10-14 spike is now what a
+grog session runs: `grog.client.loop` is the adapter over `grog.agent.loop`, and
+the spine installs it at startup (`grog.server`). **ECA is a legacy fallback** —
+`src/grog/eca.clj` and `src/grog/client/local.clj` were deleted, and the DSML
+tool-call recovery was ported in here (`dsml.clj`). The sections below the design
+notes are dated measurements from the spike; keep them as history.
 
-Built 2026-10-14 as a spike, to replace estimates with facts. It is *not* wired
-into the client yet, and it is not a drop-in replacement for ECA — see **Not
-built** below, which is the part worth reading.
+What the namespace covers: **transport** (one OpenAI-compatible streaming call),
+**loop** (messages → completion → tool calls → results), **MCP client** (spawn
+grog's tool-server bundle, list tools, call them), **the coding tools** the loop
+hands the model, plus **budget/compaction**, **tool search** (lazy loading),
+**DSML/JSON tool-call recovery** and **session persistence**.
 
 ## Run it
 
@@ -35,6 +39,10 @@ Flags: `--prompt` (required) · `--url` `--model` `--key` · `--cwd` ·
 | `tools.clj` | `read_file` `write_file` `edit_file` `list_dir` `grep` `shell`. Schemas out, `{:text :error?}` back, explicit truncation markers. |
 | `loop.clj` | the turn loop; emits grog's own segment kinds (`:answer` `:thinking` `:tool` `:usage`) so the client wire protocol is a translation, not a redesign. |
 | `main.clj` | the CLI. |
+| `dsml.clj` | DSML tool-call recovery (ported from the ECA fork). |
+| `tool_search.clj` | lazy tool loading: keep most schemas deferred, surface them by search. |
+| `context.clj` | budget, distillation and overflow recovery. |
+| `json_tool.clj` | free-text/JSON tool-call recovery. |
 
 ## The one design decision to keep
 
@@ -47,30 +55,26 @@ discipline — it is making the lie inexpressible. A write that does not land is
 *catchable*: `write_file` against `/dev/null` reports the mismatch instead of a
 byte count.
 
-## Not built (the honest list)
+## Every "not built" item from the spike has since shipped
 
-- **Client integration.** Nothing here speaks the spine's wire protocol yet, so
-  the desktop app cannot use it. The segment vocabulary is deliberately shared.
-- **Approvals / questions / trust.** Today grog has an approval dialog and a
-  question tool; this loop has none (`:toolCall :approval` in ECA is *config* —
-  a grog-owned loop has to implement the policy and the UI, not just the hook).
-- **Per-session state, cancel from the UI, the transcript store.** `run-turn!`
-  takes a `:cancel` atom; nothing sets it yet.
-- **Subagents.** ECA has an agent registry with `:mode "subagent"`; this has
-  nothing. Spawning an isolated child loop is L3 work that only starts to make
-  sense once the parent loop is real.
-- **Budget and compaction.** No absolute token budget, no compaction, no
-  cumulative tool-result accounting — the per-result clip is all there is. This
-  is one of the *reasons* to own the loop, so it is the next thing to build, not
-  a gap to apologise for.
-- **Multi-provider quirks.** One provider family (OpenAI-compatible) is
-  implemented. The ~25 providers grog's `providers.edn` lists are mostly that
-  shape; the exceptions (reasoning dialects, auth flows, tool-call formats) are
-  where ECA earns its keep today and where bugs would live.
-- **Images as model input.** MCP can return image blocks; the loop counts them
-  and says so, but does not feed them to the model yet.
-- **Evals.** The loop is not yet covered by `scripts/`-style cases; the fixtures
-  seam exists (`:post`).
+The list that used to live here (client integration, approvals/questions/trust,
+per-session state and cancel, subagents, budget and compaction, images as model
+input, evals) is now **all built**. Kept as a checklist with where each landed:
+
+| Was "not built" | Now |
+|---|---|
+| Client integration | the spine's engine: `grog.client.loop` + `grog.server` |
+| Approvals / questions / trust | `:approve` gate (`loop.clj`) + `ask_user` (`tools.clj`); bridged to the wire in `client/loop.clj` (`!approvals`, `approve!`, `answer!`) |
+| Per-session state, cancel | `client/loop.clj` passes `:cancel` / `:steer`; the transport polls the flag per SSE line AND runs a watchdog that closes the live response when the stream is quiet, so Stop interrupts mid-completion (`agent/transport.clj`, pinned by `scripts/cancel-test.clj`); sessions persist via `grog.session-store` |
+| Subagents | `spawn_agent` (`tools.clj`) + a child `run-turn!` (`client/loop.clj`) |
+| Budget and compaction | `compact-messages`, distill-and-retry, budget derived from the endpoint window |
+| Images as model input | a tool-produced image rides as a `user` message with an `image_url` block |
+| Evals | `scripts/eval.clj` + `evals/cases/*.edn`, run in CI |
+
+Still genuinely open, for the honest list: **multi-provider quirks** (only the
+OpenAI-compatible shape is implemented — the dialects in `providers.edn` that
+differ are where bugs would live) and **tool-call streaming** (execution is
+sequential per step; see `improvements/README.md` #23).
 
 ## What it proved (2026-10-14, measured)
 

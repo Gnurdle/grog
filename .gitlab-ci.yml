@@ -1,0 +1,256 @@
+# grog — GitLab CI
+#
+# The project already ships a GitHub Actions workflow (.github/workflows/build.yml)
+# that is the EXACT recipe for the container: this pipeline is that recipe
+# translated to GitLab. Read the two side by side; the steps and the flags are
+# deliberately identical so the two CIs cannot drift.
+#
+# Two stages:
+#   test — the fast gate: offline unit tests, a compile check of the spine, the
+#          MCP wire test, a renderer compile. Runs on every MR and branch push.
+#   dist — the slow one (~15 min): both jars + renderer, then the Windows NSIS
+#          installer and the Linux AppImage. Runs on the default branch, tags and
+#          manual triggers — NOT on merge requests.
+#
+# Everything it needs is in ci/Dockerfile.
+#
+# ---------------------------------------------------------------------------
+# runner prerequisites (the container alone is not enough):
+#
+#   * A GitLab runner with the `docker` executor (privileged NOT required), or
+#     the `shell` executor on a machine that already has the toolchain.
+#   * The dist job needs ~4 GB RAM (three JVMs + shadow-cljs + electron-builder
+#     run in parallel) and ~10 GB free disk. `--serial` in bb dist brings the
+#     RAM down at the cost of time.
+#   * The ECA jar build (`scripts/eca-jar.sh`) shallow-clones
+#     https://github.com/Gnurdle/eca.git — the runner needs OUTBOUND GIT access
+#     to github.com. It cannot prompt for credentials, so supply a deploy key or
+#     a stored credential if that repo is ever private. This is the one network
+#     dependency in the build that is not a package registry.
+#   * To write back to the repo (this pipeline does not), CI_JOB_TOKEN works.
+#
+# ---------------------------------------------------------------------------
+# Keeping this in lockstep with GitHub:
+#
+#   If the repo keeps mirroring to GitHub, prefer NOT to maintain two CI
+#   definitions. Either:
+#     a) keep this file as the source of truth and let the GitHub mirror stay a
+#        plain mirror, or
+#     b) make GitLab trigger the GitHub run instead — uncomment
+#        `.gitlab/ci/upstream-pipeline.yml` and include it below.
+#   Two hand-maintained copies WILL drift; the test list above is long enough
+#   that the drift will be silent.
+
+stages: [test, dist]
+
+# Start on a stock beam: no custom registry image is needed to get going.
+image: ubuntu:24.04
+
+# ---------------------------------------------------------------------------
+# The toolchain, installed per-job. This is exactly what ci/Dockerfile bakes in.
+#
+# ONCE YOU PUSH THE PREBUILT IMAGE, switch to it like this — it removes all the
+# install time from every job:
+#
+#   image:
+#     name: registry.gitlab.gnurdle.com/gnurdle/grog/ci:1
+#     entrypoint: [""]
+#
+# ...and delete the two `apt-get` bootstrap lines below (you keep curl/git only
+# if you still fetch Clojure CLI + babashka at runtime; the image already has
+# them, so you can drop those too). Everything after the apt lines below is
+# already in the image.
+# ---------------------------------------------------------------------------
+.setup-toolchain: &setup-toolchain
+  - apt-get update
+  - apt-get install -y --no-install-recommends ca-certificates curl git openssh-client unzip zip xz-utils
+  # --- Wine (32-bit) + Xvfb + FUSE: ONLY needed by the dist job's packaging
+  #     step. Harmless in test, but if you want test leaner, drop these three
+  #     lines and the xvfb lines from the test job's install list. The i386
+  #     architecture + wine32 are needed because the NSIS installer is 32-bit;
+  #     Xvfb supplies the $DISPLAY Wine wants on a headless box; libfuse2t64 is
+  #     what electron-builder's AppImage step needs on noble.
+  - dpkg --add-architecture i386 && apt-get update
+  - apt-get install -y wine wine32 wine64 xvfb xauth
+  - apt-get install -y libfuse2t64 || apt-get install -y libfuse2
+  # --- JDK 21 (the Debian/Ubuntu package on noble is JDK 21)
+  - apt-get install -y openjdk-21-jdk-headless
+  # --- Clojure CLI
+  - curl -fsSL -o /tmp/linux-install.sh https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+  - chmod +x /tmp/linux-install.sh && /tmp/linux-install.sh
+  # --- babashka (bb dist + several tests)
+  - curl -fsSL -o /tmp/bb-install https://raw.githubusercontent.com/babashka/babashka/master/install
+  - chmod +x /tmp/bb-install && /tmp/bb-install --dir /usr/local/bin
+  # --- Node 24 (renderer: shadow-cljs + Tailwind; packaging: electron + electron-builder)
+  - curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
+  - bash /tmp/nodesource_setup.sh && apt-get install -y nodejs
+  - git config --system --add safe.directory '*'
+  - java -version && node --version && clojure --version && bb --version
+
+variables:
+  # Do NOT set NODE_ENV=production: npm skips devDependencies (electron,
+  # shadow-cljs, tailwind, electron-builder) when it is set, and the renderer and
+  # the installers both need those.
+  GIT_DEPTH: "20"         # shallow clone; the ECA build does its own depth-1 fetch
+
+default:
+  # NB: the alias IS the sequence here — no leading `-`, or YAML would nest the
+  # list one level and GitLab would see an array of arrays.
+  before_script: *setup-toolchain
+
+# --- caches ----------------------------------------------------------------
+# The Maven repo, gitlibs, npm cache and the electron-builder download caches are
+# large; keying on the lockfiles means a change to deps.edn or package-lock.json
+# invalidates them and nothing else.
+.clj-cache: &clj-cache
+  key:
+    files:
+      - deps.edn
+      - grog_mcp/deps.edn
+      - clients/web/deps.edn
+  paths:
+    - .m2/repository/
+    - .gitlibs/
+    - .npm/
+
+.web-cache: &web-cache
+  key:
+    files:
+      - clients/web/package-lock.json
+  paths:
+    - clients/web/node_modules/
+    - .npm/
+    - .cache/electron/
+    - .cache/electron-builder/
+
+# ===========================================================================
+# test — the gate
+# ===========================================================================
+test:
+  stage: test
+  cache:
+    - *clj-cache
+    - *web-cache
+  script:
+    # --- offline JS tests (no node_modules needed)
+    - node scripts/log-test.js
+    - node scripts/config-seed-test.js
+    - node scripts/desktop-install-test.js
+    - bb clients/web/scripts/md-test.clj
+    - bb scripts/providers-test.clj
+
+    # Each of these supplies a THROWAWAY config home, because the tests write
+    # grog.edn; running them bare writes the real user config.
+    # (`test` = the shell wrapper, `test:renderer` = the CLJS one below.)
+    - ./scripts/model-picker-test.sh          # what a model PICK actually writes
+    - ./scripts/url-normalization-test.sh     # the Models dialog URL field
+    - ./scripts/recents-test.sh               # recents/LRU order + cap
+
+    # --- agent-loop offline tests
+    - clojure -M scripts/stop-condition-test.clj
+    - clojure -M scripts/tool-search-test.clj
+    - clojure -M scripts/stall-test.clj
+    - clojure -M scripts/edit-file-verify-test.clj
+    - clojure -M scripts/shell-hang-test.clj          # a timeout must END the call
+    - clojure -M scripts/session-tag-test.clj         # the log pane's per-tab filter
+    - clojure -M scripts/context-window-test.clj      # budget fits the ENDPOINT
+    - clojure -M scripts/context-overflow-test.clj    # overflow distills, never kills
+    - clojure -M scripts/session-store-test.clj       # a session record round-trips
+    - clojure -M scripts/session-park-test.clj        # park keeps, resume restores, destroy removes
+    - clojure -M scripts/session-rpc-smoke.clj        # and the same, over the REAL wire
+    # the spine STANDS ALONE: a daemon publishes an endpoint, outlives its
+    # clients, and refuses unauthenticated TCP. Hermetic (own config home +
+    # runtime dir + ephemeral port), so it cannot disturb or read a real spine.
+    - clojure -M scripts/spine-standalone-test.clj
+    # auto-park: the POLICY (four refusals + two clocks), offline and instant
+    - clojure -M scripts/auto-park-test.clj
+    # the endpoint DIRECTORY: many spines, and derived (not trusted) liveness
+    - clojure -M scripts/registry-test.clj
+    # the spine's new wiring: it registers itself, and the reaper really runs
+    - clojure -M scripts/spine-bank-test.clj
+    # the ORCHESTRATOR: thread stickiness, least-loaded routing, degradation
+    - clojure -M scripts/orchestrator-test.clj
+    # THE WIRE PROTOCOL. A stale UI must never be SERVED: this reads the version
+    # out of every half (Clojure + both JS clients) and fails if they disagree,
+    # then proves the refusal against a real spine — unversioned, older, newer,
+    # and that a refusal does not wedge a good client afterwards.
+    - bb scripts/wire-version-test.clj
+    # ...and the ELECTRON MAIN half: the frame really carries the version, the
+    # refusal really stops the reconnect ladder, and the sentence really names
+    # the stale half. Electron is not needed — it is checked as source.
+    - node scripts/wire-main-test.js
+
+    # --- evals: the mock engine runs no model and costs nothing. Every case
+    # carries an honest AND a cheat trajectory; the PAIR is the gate, so the
+    # cheat variant must FAIL. GitLab has no `! cmd`, hence the shell test.
+    - clojure -M scripts/eval.clj --engine mock --strict
+    - |
+      if clojure -M scripts/eval.clj --engine mock --variant cheat --strict; then
+        echo "eval cheat variant PASSED — a check has stopped discriminating" >&2
+        exit 1
+      else
+        echo "ok: cheat variant fails as required"
+      fi
+
+    # --- the spine compiles (loads the real namespaces, not a build artifact)
+    - clojure -J--add-opens=java.base/java.lang=ALL-UNNAMED -M -e "(require 'grog.server 'grog.config 'grog.models 'grog.chat 'grog.client.loop 'grog.client.remote 'grog.eca-config 'grog.doctor) (println :SPINE-OK)"
+
+    # --- the MCP bundle: build the uberjar, then the wire test
+    - (cd grog_mcp && clojure -T:build uber)     # ~1 min, 74 MB jar
+    - (cd grog_mcp && clojure -M:test)           # inputSchema must be a JSON object
+
+    # --- renderer compiles and its event tests pass
+    - cd clients/web
+    - ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
+    - npx shadow-cljs compile app
+    - npm run test:renderer
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# ===========================================================================
+# dist — both jars + renderer + Windows NSIS installer + Linux AppImage
+# ===========================================================================
+dist:
+  stage: dist
+  cache:
+    - *clj-cache
+    - *web-cache
+  timeout: 45m
+  script:
+    # npm ci here DOES download the Electron binary (needed to package).
+    - cd clients/web && npm ci && cd ../..
+    # xvfb-run gives Wine a display for the NSIS uninstaller pass. WINEDLLOVERRIDES
+    # is set by build_dist.clj itself for the cross-build (it stops Wine's
+    # interactive "install Wine Mono?" dialog from hanging a headless build).
+    - xvfb-run -a bb dist --target all
+  artifacts:
+    name: "grog-$CI_COMMIT_SHORT_SHA"
+    when: on_success
+    expire_in: 7 days
+    paths:
+      - dist/*.exe
+      - dist/*.AppImage
+      - dist/*.tar.gz
+      - dist/*.zip
+      - target/grog-spine.jar
+      - grog_mcp/target/grog-mcp-*.jar
+      - target/eca.jar
+      - target/eca.jar.provenance.edn   # says WHICH ECA commit this build carries
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+    # deliberately NOT on merge_request_event: a public mirror would otherwise
+    # let anyone burn ~15 min of packaging per PR.
+
+# ---------------------------------------------------------------------------
+# If you keep mirroring to GitHub and want ONE definition, have GitLab TRIGGER
+# the GitHub run instead of doing the work twice. Uncomment when you have a
+# pipeline trigger token. (See the long comment at the top.)
+# ---------------------------------------------------------------------------
+# include:
+#   - local: .gitlab/ci/upstream-pipeline.yml

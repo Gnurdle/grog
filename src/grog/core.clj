@@ -927,7 +927,8 @@
 
       (= "/paste" lc)
       (do (binding [*out* *err*]
-            (println "GUI: /paste isn't needed — Enter inserts a new line, then Ctrl+Enter sends."))
+            (println "GUI: /paste isn't needed — Enter inserts a new line, then Ctrl+Enter sends "
+                     "(or the other way round: Settings has a send-key checkbox)."))
           ::handled)
 
       (= "/help" lc)
@@ -1633,9 +1634,15 @@
           head (some-> (first toks) str str/lower-case)]
       (cond
         (= "reset" (str/lower-case tail))
-        (do (config/clear-llm-override!)
-            (println "Cleared session LLM override; now using"
-                     (config/llm-model) "@" (config/llm-url)))
+        ;; A session override is REAL and thread-scoped now (2026-11-10), so
+        ;; clearing it is meaningful and stays inside this session.
+        (if (thread-bound? #'config/*llm-override*)
+          (do (config/clear-llm-override!)
+              (println "Cleared this session's model override; now using"
+                       (config/llm-model) "@" (config/llm-url)))
+          (println (str "No session binding in force — nothing to clear. Bind "
+                        "grog.config/*llm-override* around this session's work to "
+                        "get a per-session model here.")))
 
         ;; create a named model from a baked-in endpoint — the same template the
         ;; dialog offers, so the console cannot drift from the GUI
@@ -1673,13 +1680,28 @@
             (println (:msg c))
 
             :choice
-            (do (config/set-llm-override! (cond-> {:model (:model c)}
-                                            (:url c) (assoc :url (:url c))))
-                ;; remember the pick, so it shows up in the numbered list next time
-                (try (models/push-recent! (:url c) (:model c)) (catch Throwable _ nil))
-                (println (str "Switched to " (:label c)
-                              (when-let [n (:profile c)] (str " (named: " n ")"))))
-                (println "  " (config/llm-model) "@" (config/llm-url)))))))
+            ;; THE OVERRIDE IS BOUND, NOT SET. `*llm-override*` is thread-scoped
+            ;; (see `grog.config`), so a `/model` in this console reaches this
+            ;; console's turns and no other session's — which is what "session
+            ;; override" was always supposed to mean. Setting a process-wide atom
+            ;; here is what let one session's switch change another's model.
+            ;;
+            ;; A caller with no binding in force (a script calling this directly)
+            ;; gets the same per-session behaviour by binding around its own work;
+            ;; `set-llm-override!` says so instead of writing a global.
+            (if (thread-bound? #'config/*llm-override*)
+              (do (config/set-llm-override! (cond-> {:model (:model c)}
+                                              (:url c) (assoc :url (:url c))))
+                  (println (str "Switched to " (:label c)
+                                (when-let [n (:profile c)] (str " (named: " n ")"))))
+                  (println "  " (config/llm-model) "@" (config/llm-url)))
+              ;; no binding: say what to do rather than mutate a shared cell
+              (println (str "Cannot switch model without a session binding — bind "
+                            "grog.config/*llm-override* around this session's work. "
+                            "The GUI's Models dialog does this per tab; from a script, "
+                            "wrap the call in (binding [config/*llm-override* {…}] …).")))
+            ;; remember the pick either way, so it shows up in the numbered list
+            (try (models/push-recent! (:url c) (:model c)) (catch Throwable _ nil))))))
     true))
 
 (defn run-once!

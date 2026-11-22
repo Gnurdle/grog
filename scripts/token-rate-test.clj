@@ -123,13 +123,18 @@
           (wait-until! #(boolean (some #{:status} (mapv :type @!events))) 120000)
           (pr-str (mapv :type @!events)))
 
-  ;; (a) THE RATE. It arrives as a content segment of kind "text" — the client
-  ;; turns `:rate` into a transcript line, so a reader (and a remote client)
-  ;; sees the measured number next to the answer.
-  (let [txt (->> @!events
-                 (filter #(= :content (:type %)))
-                 (map #(get-in % [:content :text] ""))
-                 (apply str))]
+  ;; (a) THE RATE. It arrives as a content segment with type "rate" — NOT "text"
+  ;; (2026-11-14). Sending it as "text" made the renderer treat the diagnostic as
+  ;; more answer: painted in the answer colour, and coalesced into the answer
+  ;; blob with no line break before it. The type is the contract the UI keys on,
+  ;; so it is asserted here rather than only in the renderer's own test.
+  (let [rate-evs (->> @!events
+                      (filter #(= :content (:type %)))
+                      (filter #(= "rate" (get-in % [:content :type]))))
+        txt (apply str (map #(get-in % [:content :text] "") rate-evs))]
+    (check! "the rate is published as its OWN content type (\"rate\"), not as \"text\""
+            (seq rate-evs)
+            (pr-str (mapv #(get-in % [:content :type]) @!events)))
     (check! "the rate is over GENERATION time: 100 tok / 1.0s = 100.0 tok/s"
             (boolean (re-find #"100\.0 tok/s" txt))
             (pr-str (take 3 (str/split-lines txt))))

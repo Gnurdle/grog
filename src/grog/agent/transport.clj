@@ -53,17 +53,24 @@
 (defn- pump-sse!
   "Read `in` line by line, calling `on-frame` with each SSE data payload.
   Blocking and eager on purpose — a lazy seq would defer the callbacks and
-  defeat streaming."
-  [^InputStream in on-frame]
-  (let [rdr (BufferedReader. (InputStreamReader. in "UTF-8"))]
-    (loop []
-      (when-let [line (.readLine rdr)]
-        (let [l (str/trim line)]
-          (when (str/starts-with? l sse-prefix)
-            (let [payload (str/trim (subs l (count sse-prefix)))]
-              (when (and (seq payload) (not= payload "[DONE]"))
-                (on-frame payload)))))
-        (recur)))))
+  defeat streaming.
+
+  `stop?` (optional) is polled before each line: when it answers true the loop
+  RETURNS, so a stop costs at most one already-buffered line. It cannot interrupt
+  a BLOCKED read — that is the watchdog's job (`start-cancel-watchdog!`) — because
+  a stream that has gone quiet is exactly when a user presses Stop."
+  ([in on-frame] (pump-sse! in on-frame nil))
+  ([^InputStream in on-frame stop?]
+   (let [rdr (BufferedReader. (InputStreamReader. in "UTF-8"))]
+     (loop []
+       (when-not (and stop? (stop?))
+         (when-let [line (.readLine rdr)]
+           (let [l (str/trim line)]
+             (when (str/starts-with? l sse-prefix)
+               (let [payload (str/trim (subs l (count sse-prefix)))]
+                 (when (and (seq payload) (not= payload "[DONE]"))
+                   (on-frame payload)))))
+           (recur)))))))
 
 (defn- assemble-tool-calls
   "The accumulated fragments → [{:id :name :arguments}] with arguments PARSED.
@@ -87,6 +94,99 @@
                                            (.getMessage e))})))))))
           {:calls [] :malformed []}
           (sort-by key acc)))
+
+;; --- cancellation -------------------------------------------------------------
+;;
+;; THE BUG THIS FIXES (measured 2026-11-12, re-measured 2026-11-13). Stop set the
+;; loop's `!cancel` atom and nothing ever looked at it: `stream-chat!` did not
+;; receive a cancel at all, so a turn in flight ran to `[DONE]` — every token
+;; generated and paid for — and only the NEXT step boundary noticed. A turn that
+;; ends in plain text was therefore not interrupted at all, and the button looked
+;; dead. `grog.cancel/cancel!` had the right mechanism (close the live stream so
+;; the blocking read throws) but was wired only into the OLD ECA path, so it was
+;; orphaned against dead code.
+;;
+;; Cancellation needs TWO mechanisms, because a stop has two shapes:
+;;   * frames are ARRIVING — `pump-sse!` polls the flag between lines;
+;;   * NOTHING is arriving — the read is parked inside `.readLine` and no per-line
+;;     check will ever run, so a watchdog closes the response from another thread.
+;;     That is the common case (a stop pressed while the model is still
+;;     prefilling), and it is the one a naive implementation silently misses.
+;;
+;; BEWARE: either mechanism alone LOOKS like it works. Both defects below were
+;; live with a passing "stop is wired" story around them:
+;;   * the watchdog fire hid a per-line check that was a discarded form — one
+;;     missing `)` in the frame callback made `(fn [] (cancelled? flag))` an extra
+;;     argument to a 1-arity callback instead of `pump-sse!`'s `stop?`, so frames
+;;     kept arriving for ~1.5s after the flag until the watchdog closed the body;
+;;   * the cancel path returned `{:ok result}` instead of `result`, so a stop that
+;;     arrived through the retry loop's branch destructured to nil everywhere and
+;;     read as an empty answer.
+;; `scripts/stop-cancel-test.clj` measures the per-line path SEPARATELY (a stop
+;; whose elapsed-after-flag is milliseconds, not the watchdog's poll) and pins the
+;; result shape, so neither can come back.
+
+(def ^:private cancel-poll-ms
+  "How often the watchdog looks at the cancel flag. Stop is a human action on a
+  turn that is visibly running, so 50ms is imperceptible; the cost is one deref."
+  50)
+
+(defn- cancel-flag
+  "The boolean-flag ATOM inside `cancel`, or nil when there is no cancellation.
+
+  Accepts the two shapes grog has, so a caller does not have to care:
+    * an atom of boolean — what `run-turn!` / the client pass (`!cancel`);
+    * `{:flag <atom> :stream <atom>}` — `grog.cancel/cancel-state`."
+  [cancel]
+  (cond
+    (instance? clojure.lang.IAtom cancel) cancel
+    (instance? clojure.lang.IAtom (:flag cancel)) (:flag cancel)
+    :else nil))
+
+(defn- cancelled?
+  "Has the user asked this step to stop? nil `flag` means 'nobody can cancel'."
+  [flag]
+  (boolean (when flag @flag)))
+
+(defn- start-cancel-watchdog!
+  "Close `!live` (the response in flight) as soon as the cancel flag goes true.
+  Returns a `(fn [])` that stops the watchdog; safe to call twice.
+
+  WHY A THREAD. A stop is most often pressed while NOTHING is arriving — the
+  model is still prefilling, or the provider is quiet — so a flag checked per SSE
+  line is never reached and the read stays parked until the socket timeout (300s
+  by default). Closing the response from another thread makes the blocked
+  `readLine` throw immediately. `grok.cancel/cancel!` was written around exactly
+  that trick; this is the same mechanism without a global singleton.
+
+  `!live` may still be nil when this starts (the POST has not returned yet). That
+  is not a gap: the flag is then seen by `pump-sse!` on its first check and by the
+  explicit pre-read check in `stream-chat!`, so the stop is still honoured."
+  [flag !live]
+  (if-not flag
+    (fn [] nil)
+    (let [!stop (atom false)
+          t (future
+              (try
+                (while (and (not @!stop) (not (cancelled? flag)))
+                  (Thread/sleep (long cancel-poll-ms)))
+                (when (cancelled? flag)
+                  (when-let [c @!live]
+                    (when (instance? java.io.Closeable c)
+                      (try (.close ^java.io.Closeable c) (catch Throwable _ nil)))))
+                (catch InterruptedException _)
+                (catch Throwable _)))]
+      (fn [] (reset! !stop true) (future-cancel t) nil))))
+
+(defn- cancelled-result
+  "What a STOPPED step returns: what actually arrived, labelled as the user's
+  doing. Not an error — nothing failed — and never retried."
+  [{:keys [text reasoning frames elapsed-ms]}]
+  {:text (str text) :reasoning (str reasoning)
+   :tool-calls [] :malformed [] :usage nil
+   :finish-reason "cancelled"
+   :frames (long (or frames 0)) :elapsed-ms (long (or elapsed-ms 0))
+   :first-frame-ms nil :cancelled? true})
 
 ;; --- a stalled read: retry it if nothing arrived, explain it if it did ---------
 
@@ -189,10 +289,17 @@
   (default 2) is how many times an attempt that received NOTHING is re-sent.
   `:on-retry` is called with `{:attempt :retries :error :wait-ms}` so the caller
   can say out loud that a stall happened instead of the user seeing a 5-minute
-  pause with no explanation."
+  pause with no explanation.
+
+  `:cancel` (an atom of boolean, or `grok.cancel`'s `{:flag :stream}` map) makes
+  the step STOPPABLE: when it goes true the in-flight read is closed, whatever
+  arrived is returned with `:cancelled? true` / `:finish-reason cancelled`, and
+  nothing is retried — a stop the user asked for is not a transient failure. See
+  the cancellation section above `pump-sse!` for why this needs BOTH a per-line
+  check and a watchdog thread."
   [{:keys [url key model messages tools temperature max-tokens
            on-delta on-reasoning post stream-usage?
-           socket-timeout-ms stream-retries on-retry]
+           socket-timeout-ms stream-retries on-retry cancel]
     :or {stream-usage? true
          socket-timeout-ms default-socket-timeout-ms
          stream-retries default-stream-retries}}]
@@ -205,6 +312,23 @@
                          "Set :llm :url in grog.edn, pass --url, or pick a provider-qualified model "
                          "(e.g. \"openai/gpt-…\") so the provider catalogue supplies the url.")
                     {:model model :url url})))
+  ;; A FRAGMENT IN THE BASE URL IS A WEB PAGE, NOT AN ENDPOINT. `#monitor` on a
+  ;; provider host is a dashboard anchor; it is dropped when the request is sent,
+  ;; so appending "/chat/completions" lands the POST on the BARE HOST — which
+  ;; authenticates a logged-in browser, not an API key, and answers 401 "missing
+  ;; or wrong API key". The key gets the blame and is never the problem. Say
+  ;; WHERE the fragment came from before the endpoint is built, because once it
+  ;; is built neither the url nor the error mentions it (seen 2026-11-10).
+  (when-let [frag (try (some-> (java.net.URI. (str url)) .getRawFragment)
+                       (catch Throwable _ nil))]
+    (when (seq frag)
+      (throw (ex-info (str "the LLM base url " (pr-str (str url)) " ends in \"#" frag "\", which is a "
+                           "browser section anchor — not part of an API. The request would be sent to "
+                           "the bare host and fail with 'missing or wrong API key' no matter how right "
+                           "the key is. Use the endpoint root instead, e.g. "
+                           "\"https://host/v1\" (drop the \"#" frag "\").")
+                      {:model model :url (str url) :fragment frag
+                       :reason :url-fragment}))))
   (let [endpoint (str (str/replace (str url) #"/+$" "") "/chat/completions")
         body (cond-> {:model model :messages messages :stream true}
                (seq tools) (assoc :tools tools)
@@ -212,6 +336,12 @@
                max-tokens (assoc :max-tokens max-tokens)
                stream-usage? (assoc :stream_options {:include_usage true}))
         retries (max 0 (long (or stream-retries 0)))
+        ;; The cancel flag (nil when nobody can cancel this step) and the RESPONSE
+        ;; CURRENTLY IN FLIGHT — the thing the watchdog closes. An atom because the
+        ;; watchdog is another thread: the POST returns and `!live` is set while a
+        ;; stop may land in either order.
+        flag (cancel-flag cancel)
+        !live (atom nil)
         ;; ONE ATTEMPT. Returns {:ok result} on success; on failure returns
         ;; {:error e :frames n :partial-text s :started? bool} — it does NOT
         ;; throw, because the retry decision needs to know WHETHER ANYTHING
@@ -262,7 +392,19 @@
                            :throw-exceptions false
                            :connection-timeout 15000
                            :socket-timeout socket-timeout-ms})
-                    status (:status resp)]
+                    status (:status resp)
+                    ;; PUBLISH THE LIVE RESPONSE so the watchdog can close it. Set
+                    ;; before the first read: a stop that lands between the POST
+                    ;; returning and this line is still caught, because `pump-sse!`
+                    ;; checks the flag before its first read and because of the
+                    ;; explicit check just below.
+                    _ (reset! !live (:body resp))
+                    ;; A STOP THAT ARRIVED DURING THE POST. The POST can return
+                    ;; after the user pressed Stop (a slow connect), and then the
+                    ;; watchdog has already closed the body — every read below
+                    ;; would throw an IOException and be reported as a STALL,
+                    ;; naming the wrong culprit. Stop wins over everything.
+                    _ (when (cancelled? flag) (throw (ex-info "stopped" {:reason :cancelled})))]
                 (if-not (and status (<= 200 status 299))
                   ;; An HTTP status is the REQUEST's fault, not the wire's: a 400
                   ;; or a 401 re-sent is the same 400 or 401, only later. Not
@@ -336,7 +478,37 @@
                                                                             (assoc :name (get-in tc [:function :name])))
                                                                           (update :arguments
                                                                                   (fn [a] (str (or a "")
-                                                                                               (or (get-in tc [:function :arguments]) "")))))))))))))))))))
+                                                                                               (or (get-in tc [:function :arguments]) ""))))))))))))))))))
+                                         ;; THE PER-LINE STOP. One deref per line, and it is
+                                         ;; what makes a stop take effect while frames ARE
+                                         ;; arriving — no waiting for the watchdog to close
+                                         ;; anything.
+                                         (fn [] (cancelled? flag)))
+                    ;; STOPPED? Return what arrived, labelled as the user's doing.
+                    ;; BEFORE the tool-call assembly, on purpose: a half-received
+                    ;; tool-call fragment is not a call the model made, and running
+                    ;; it would act on truncated argument JSON. A stopped step
+                    ;; therefore carries text only.
+                    ;;
+                    ;; BUT FLUSH THE STRIPPER FIRST, exactly as `fail` does. The DSML
+                    ;; filter holds back a ~32-char look-back tail so an opener split
+                    ;; across chunks is recognised — and the stop check runs on every
+                    ;; line, so a stop almost always lands while the newest text is
+                    ;; still inside that tail. Skipping the flush silently truncated
+                    ;; the partial answer by up to 32 characters (measured
+                    ;; 2026-11-13: 35 deltas streamed, `:text` came back EMPTY).
+                    ;; The tail is real answer text, not markup, unless it opens a
+                    ;; block — in which case `:finish!` files it as a block and
+                    ;; returns nothing, which is right: half a tool call is not
+                    ;; something to show or run.
+                    (if (cancelled? flag)
+                      (let [tail (try ((:finish! dsml-filt)) (catch Throwable _ ""))]
+                        (when (seq tail) (emit-text! tail))
+                        {:ok (cancelled-result {:text (apply str @!text)
+                                                :reasoning (apply str @!reason)
+                                                :frames @!frames
+                                                :elapsed-ms (- (System/currentTimeMillis) t0)})})
+                      (do
                     ;; flush whatever the stripper still holds (its look-back tail,
                     ;; and a block cut off mid-stream), then recover DSML if no
                     ;; STRUCTURED calls arrived.
@@ -379,8 +551,10 @@
                             ;; and counting it as "time spent producing tokens"
                             ;; makes a fast model look slow by an order of
                             ;; magnitude. nil when nothing arrived at all.
-                            :first-frame-ms (some-> @!first-frame-ms (- t0))}}))))
+                            :first-frame-ms (some-> @!first-frame-ms (- t0))}}))))))
               (catch Throwable e (fail e)))))]
+    (let [stop-watchdog (start-cancel-watchdog! flag !live)]
+      (try
     (loop [n 1]
       (let [{:keys [ok error frames partial-text started? elapsed-ms]} (attempt)]
         (cond
@@ -389,6 +563,21 @@
           ;; that received NOTHING. Anything else is thrown immediately — a
           ;; retried 400 is still a 400, and a retried mid-stream stall would
           ;; re-send the answer the user already saw arrive.
+          ;; A STOPPED STEP IS NEVER RETRIED, whatever the wire did on the way
+          ;; out: closing the body ourselves makes it look exactly like a broken
+          ;; pipe, and re-sending would ignore the stop and pay for the answer
+          ;; again. The check is first for that reason.
+          (cancelled? flag)
+          ;; UNWRAPPED, like the `ok` branch above. `attempt` returns
+          ;; `{:ok result}`, so a cancel observed HERE must return `result`
+          ;; itself — returning `{:ok result}` gave every caller a map whose
+          ;; `:text`, `:cancelled?` and `:finish-reason` were all nil, so a
+          ;; stopped step arriving through this path (the blocked-read case,
+          ;; which is the common one) reported itself as a nameless empty
+          ;; answer instead of a cancel. Caught by scripts/cancel-test.clj.
+          (cancelled-result {:text (str partial-text)
+                             :frames (long (or frames 0))
+                             :elapsed-ms (long (or elapsed-ms 0))})
           (and (< n (inc retries))
                (zero? (long (or frames 0)))
                (transient-read-failure? error))
@@ -404,4 +593,10 @@
                                :partial-text (str partial-text)
                                :started? (boolean started?)
                                :elapsed-ms (long (or elapsed-ms 0))
-                               :socket-timeout-ms (long socket-timeout-ms)})))))))
+                               :socket-timeout-ms (long socket-timeout-ms)})))))
+        (finally
+          ;; ORDER MATTERS: stop the watchdog first (so it cannot close a body of
+          ;; ours after we have moved on), then clear the slot. A stop that arrived
+          ;; DURING this step was already reported by `attempt`/the loop above.
+          (stop-watchdog)
+          (reset! !live nil))))))

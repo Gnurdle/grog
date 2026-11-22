@@ -2,9 +2,9 @@
 
 The reference for every MCP server grog ships and every tool it exposes. Each
 server is a self-contained **stdio** MCP server (one JSON-RPC-2.0-over-stdio
-process). The runtime spawns them via the generated ECA config; the consolidation
-build (`grog_mcp/`) registers the same tools on a single JVM — see
-"Consolidated bundle" below.
+process). grog's OWN loop spawns the **consolidated bundle** (`grog.agent.mcp`,
+spec from `grog.eca-config/grog-mcp-servers`): one `grog_mcp` child registers every
+server's tools on a single JVM — see "Consolidated bundle" below.
 
 Notation: the model sees a server's tools prefixed by its id, e.g.
 `grog-mcp__odoo_search_read`.
@@ -83,8 +83,9 @@ Optional LibreOffice for rendering.
 ### grog-memory — associative key/value store
 Persistent SQLite key/value memory. **Clojure/SQLite (JVM)** — served by the
 `grog-mcp` bundle (`--server grog-memory`), no Python. Per-project isolation via
-`~/.config/grog/memory.edn` (`:db` points at the active project's store; grog
-writes it). Byte-compatible with the Python server in `grog-memory/` (same
+the active project's `state/memory.edn` (`:db` points at that project's store; grog
+writes it). The Python tree in `grog-memory/` is a standalone twin with the
+original 7 tools; THESE are 16: Byte-compatible with the Python server in `grog-memory/` (same
 schema), so existing `mem.db` files work as-is.
 
 | Tool | Description |
@@ -96,6 +97,10 @@ schema), so existing `mem.db` files work as-is.
 | `assoc_keys` | List all keys |
 | `assoc_delete` | Delete a key |
 | `assoc_search` | Key/value substring search |
+| `assoc_span` / `assoc_changed` | range / recency queries |
+| `assoc_append` / `assoc_write` | timestamped / multi-entry writes |
+| `assoc_import` / `assoc_count` / `assoc_prune` | bulk load / size / GC |
+| `assoc_rename` / `assoc_namespaces` | key ops |
 
 ### grog-odoo — enterprise records (read-only)
 Query Odoo records and metadata. **Strictly read-only**; SQL limited to
@@ -170,8 +175,8 @@ consolidation. The individual `grog-*` source trees stay canonical and standalon
 `grog_mcp/deps.edn` depends on them directly with `:local/root`, so the bundle
 always compiles against the LIVE sources — no vendored copy, no sync step.
 
-- **Uberjar:** `grog_mcp/target/grog-mcp.jar` (build with `clojure -T:build uber`).
-- **Run all:** `java -cp target/grog-mcp.jar clojure.main -m grog_mcp.main`
+- **Uberjar:** `grog_mcp/target/grog-mcp-<version>.jar` (build with `clojure -T:build uber`).
+- **Run all:** `java -cp target/grog-mcp-<v>.jar clojure.main -m grog_mcp.main`
 - **Run one (isolation):** `... -m grog_mcp.main --server grog-fetch`
 
 The bundle delivers ~52 tools including the SQLite `assoc_*` memory store.
@@ -185,13 +190,15 @@ The bundle delivers ~52 tools including the SQLite `assoc_*` memory store.
 | grog-fetch | Clojure | 1 | `fetch_url` |
 | grog-rss | Clojure | 1 | `fetch_feed` |
 | grog-project-search | Clojure | 1 | `project_search` |
-| grog-imaging | Clojure | 10 | pdf/ocr/vision |
+| grog-imaging | Clojure | 11 | pdf/ocr/vision |
 | grog-office | Clojure | 10 | docx editing |
-| grog-memory | Clojure/SQLite | 7 | assoc kv-store |
+| grog-memory | Clojure/SQLite | 16 | assoc kv-store |
 | grog-odoo | Clojure | 6 | read-only Odoo |
 | grog-imap | Clojure | 13 | email |
-| grog-gitlab | Clojure | 15 | GitLab REST (read-only) |
-| **TOTAL** | | **~67** | |
+| grog-gitlab | Clojure | 17 | GitLab REST (read-only) |
+| grog-alpaca | Clojure | 12 | stocks + options (Alpaca) |
+| **TOTAL** | | **~78** | |
 
-*See also:* [`eca-users-guide.md`](eca-users-guide.md) (enabling these in ECA on a
-teammate's box), [`README.md`](README.md) (config mechanics), `state.md` (implementation).ementation).
+*See also:* [`eca-users-guide.md`](eca-users-guide.md) (hosting these in an
+external MCP host), [`README.md`](README.md) (config mechanics), `state.md`
+(implementation).

@@ -18,4 +18,9 @@
   ;; subscriptions the components read can catch that class of bug.
   :renderer-test {:target :node-script
                   :main grog-web.renderer-test/main
-                  :output-to "target/renderer-test.js"}}}
+                  :output-to "target/renderer-test.js"}
+  ;; One-off: render the REAL sessions dialog to html so its layout can be looked
+  ;; at. Not part of CI, not shipped. See test/grog_web/dialog_shot.cljs.
+  :dialog-shot {:target :node-script
+                :main grog-web.dialog-shot/-main
+                :output-to "target/dialog-shot.js"}}}

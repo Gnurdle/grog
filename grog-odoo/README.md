@@ -1,6 +1,6 @@
 # grog-odoo
 
-An **MCP server** (over stdio) exposing **Odoo ERP query tools** so an ECA-driven
+An **MCP server** (over stdio) exposing **Odoo ERP query tools** so grog's
 agent loop (or any MCP client) can inspect Odoo data — customers, orders,
 inventory, accounting (AR/AP), etc.
 
@@ -12,10 +12,11 @@ Supports **multiple Odoo instances** behind a **strict, pre-configured selection
 
 ## Language / runtime
 
-**JVM Clojure** (deps.edn, add `org.postgresql/postgresql` for the SQL backend).
+**JVM Clojure** (deps.edn). There is no JDBC/Postgres backend.
 Talks to Odoo through its **native XML-RPC API** (`src/grog_odoo/xmlrpc.clj` — a
 small self-contained XML-RPC client built on clj-http + stdlib `clojure.xml`).
-Raw SQL talks straight to the instance's Postgres (or a custom Odoo method).
+Raw SQL runs through the `select.o.matic.wizard` addon over Odoo's own API
+using the instance login — there is no direct database connection.
 
 ## Running
 

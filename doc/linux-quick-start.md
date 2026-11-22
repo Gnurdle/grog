@@ -1,22 +1,24 @@
 # grog on Linux — install & verify
 
 grog is an AI coding assistant that runs its tools **on your machine**: files,
-shell, office documents, OCR, web search. It is a desktop app — there is no
-server to install and nothing to connect to.
+shell, office documents, OCR, web search. Its backend ("the spine") is a server
+that **stands on its own**; the desktop window is one client of it.
 
 ## What runs
 
 ```
-grog                                  the desktop app
- └─ java -cp <root>/target/grog-spine.jar            the backend ("the spine")
-     ├─ eca                                           the agent loop
-     └─ bash -lc "cd <root>/grog_mcp && java -cp \
-                   <root>/grog_mcp/target/grog-mcp-<v>.jar \
-                   clojure.main -m grog_mcp.main --server <id>"    ×N   the tool servers
+scripts/grog-server                              the backend ("the spine", grog.server)
+ ├─ grog.agent.loop                                 the agent loop (in-process)
+ └─ java -cp <root>/grog_mcp/target/grog-mcp-<v>.jar \
+         clojure.main -m grog_mcp.main             ONE child: every tool server in one JVM
+
+scripts/grog-client                              the desktop app (Electron)
+ └─ a JSON-RPC client: attaches to the spine, or spawns one if none is listening
 ```
 
-The app starts the spine as its child; the spine starts the agent loop, which
-starts the tool servers. Closing the window stops all of them.
+The spine owns the sessions, the tool servers, the project locks and the API
+keys. **Closing the window detaches a client — it does not stop the spine**, so a
+turn keeps running. See `doc/session-persistence.md`.
 
 ## First run
 
@@ -32,10 +34,9 @@ LLM_API_KEY <value>`, then restart), and a getting-started project named
 
 | Need | Check | Notes |
 |---|---|---|
-| **Java 17+** | `java -version` | **required, on PATH** — runs the spine and the tool servers |
+| **Java 21+** | `java -version` | **required, on PATH** — runs the spine and the tool servers |
 | **bash** | `bash --version` | **required, on PATH** — the tool servers are launched through it |
-| **ECA** | `eca --version` | **required** — the agent loop; set `:eca :binary` to it in `grog.edn` |
-| **Node.js** | `node --version` | to build and run the app from source |
+| **Node.js 24** | `node --version` | to build and run the app from source |
 | Babashka | `bb --version` | `run_babashka`, and `bb dist` |
 | LibreOffice | `soffice --version` | office render / convert / present |
 | Tesseract | `tesseract --version` | OCR |
@@ -78,30 +79,41 @@ bb dist:fast              # same, reusing already-built jars
 cd clients/web && npm install   # first time only
 ```
 
-`bb dist` writes two jars:
+`bb dist` builds four jars/artifacts and the installers into `dist/`. The two the
+runtime needs:
 
-| Jar | Location |
+| Artifact | Location |
 |---|---|
 | `grog-spine.jar` | `target/` |
 | `grog-mcp-<version>.jar` | `grog_mcp/target/` |
+| `eca.jar` (legacy, no longer run) | `target/` |
 
 To build them alone:
 
 ```sh
-clojure -T:build spine :version '"0.2.0"'
-(cd grog_mcp && clojure -T:build uber :version '"0.2.0"')
+bb dist --target linux --skip-web                # just the spine jar
+clojure -T:build spine :version '"0.4.3"'
+(cd grog_mcp && clojure -T:build uber :version '"0.4.3"')
 ```
 
-Both locations matter: the app looks for the spine jar in `target/`, and the
-config generator looks for the tool jar in `grog_mcp/target/` (newest match
-wins).
+Both locations matter: the client looks for the spine jar in `target/`, and the
+config generator looks for the tool jar in `grog_mcp/target/` (**highest version
+in the filename wins**; mtime only breaks ties).
 
 ## 3. Run
 
 ```sh
-scripts/grog-client --console     # stream to this terminal (client log still written)
-scripts/grog-client               # stream copy to $XDG_STATE_HOME/grog/client.log
+scripts/grog-server --daemon        # the backend on its own (recommended)
+scripts/grog-server --status        # is it up, and where?
+scripts/grog-server --stop
+
+scripts/grog-client --console       # the window; --console also streams the log here
 ```
+
+`grog-server` prefers the **source tree** over a jar when both exist, so a
+checkout runs today's code; set `GROG_SPINE_JAR=1` to force the jar. Without a
+running spine the client spawns one and then owns it — set `GROG_SPINE_NO_SPAWN=1`
+to make "no spine" an error instead.
 
 To add grog to the application menu, the dock and the taskbar with its icon:
 
@@ -114,18 +126,22 @@ Icons, the Windows side, and how to verify an install: `doc/desktop-kit.md`.
 
 ## 4. Verify
 
-Open the run log and check, in order. The client writes one file per instance —
-`~/grog.<pid>.log`, newest match (`$GROG_LOG` overrides the base):
+```sh
+scripts/grog-server --status                 # pid + the published endpoint JSON
+tail -f $XDG_STATE_HOME/grog/spine.log       # the spine's own log
+```
 
-1. `[grog-client] transport up: child pid <N>` — the backend is running.
+The client's log is `$XDG_STATE_HOME/grog/client.log` (or `<base>.<pid>.log` when
+`$GROG_LOG` is set). Success looks like, in order:
+
+1. `grog spine up: pid <N>` and an endpoint JSON — the backend is running and
+   published (`~/.config/grog/endpoints/default.json`).
 2. `[renderer] loaded ok` — the interface loaded.
-3. `[grog-debug] ECA started ok` — the agent loop is up.
-4. `[MCP] Started MCP server grog-…` ×N — every configured tool server is up.
-5. `[LLM-API] Default LLM model '<model>' decision ':config-default-model'` —
-   a model is available. `:no-available-model` means no credential is set; add
-   one with `/secret set LLM_API_KEY <key>`.
-6. Ask for something that needs a tool. The log shows the call **with its
-   arguments**: `[TOOLS] Calling tool 'grog-mcp__fetch_url' with args '{…}'`.
+3. `[grog-debug] loop: MCP up, N tools` — the one tool-server child is up.
+4. A model line that is **not** "no model" — a model is reachable. Otherwise store
+   a credential with `/secret set LLM_API_KEY <key>`.
+5. Ask for something that needs a tool: the transcript shows it as a **tool
+   segment** named `grog-mcp__<tool>` (e.g. `grog-mcp__fetch_url`) with its args.
 
 ## 5. When something is wrong
 
@@ -135,7 +151,7 @@ Open the run log and check, in order. The client writes one file per instance �
 | Every tool server reports a spawn failure | `bash --version` — it must be on PATH. |
 | Config errors mentioning `clojure.lang.Symbol` | `grog.edn` starts with a byte-order mark. Save it as UTF-8 **without** a BOM. |
 | The tool jar is missing | Run `bb dist` (or copy `grog-mcp-<version>.jar` into `grog_mcp/target/`). |
-| Leftover `java` processes after quitting | The app stops its whole process tree on exit; if any survive, close them manually. |
+| Leftover `java` processes | `scripts/grog-server --stop`, or `grog doctor --reap`. A standing spine outlives any window. |
 | `/doctor` shows a tool as missing | Install it, or ignore it if you don't need that feature. |
 | OCR or office tools fail | Install Tesseract / LibreOffice, or set `:tessdata` in `imaging.edn` / `:bin` in `office.edn`. |
 | Model or provider errors | Check `:llm {:model … :url …}` in `grog.edn`. |
@@ -145,18 +161,26 @@ Open the run log and check, in order. The client writes one file per instance �
 | Thing | Path |
 |---|---|
 | settings | `~/.config/grog/grog.edn` |
-| first run | If `grog.edn` is missing the client **writes one** from the bundled example (and logs the exact path). Edit it — model, provider, API key — and restart; until then grog runs on defaults and cannot reach a model. The optional examples (odoo, imap, gitlab, imaging, secrets) are left beside it as `*.example`. |
-| other config | `~/.config/grog/{odoo-instances.edn, imap-accounts.edn, imaging.edn, office.edn}` |
+| first run | If `grog.edn` is missing the client **writes one** from the bundled example (and logs the exact path). Edit it — model, provider, then `/secret set LLM_API_KEY` — and restart; until then grog runs on defaults and cannot reach a model. The optional examples (`gitlab.edn.example`, `gitlab-instances.edn.example`, `imaging.edn.example`, `imap-accounts.edn.example`, `odoo-instances.edn.example`) are left beside it as `*.example`. |
+| other config | `~/.config/grog/{odoo-instances.edn, imap-accounts.edn, gitlab.edn, imaging.edn, office.edn, memory.edn}` |
 | secrets | the OS secret store (Secret Service) — values are never written to a file |
 | projects | `~/grog-projects/<project>/{notes,dialog,state}` |
-| run log | the client's `~/grog.<pid>.log` (newest; `$GROG_LOG` overrides the base, `$GROG_UI_LOG_KEEP` the count). `scripts/grog-client` also saves a stream copy to `$XDG_STATE_HOME/grog/client.log` |
+| sessions | `~/grog-projects/<project>/state/sessions/<uuid>.edn` (parked/resumable conversations) |
+| endpoint | `~/.config/grog/endpoints/default.json` — how a client finds the spine (0600) |
+| spine log | `$XDG_STATE_HOME/grog/spine.log`; client log `$XDG_STATE_HOME/grog/client.log` |
 | version | `VERSION` at the tree root; stamped into the jars as `grog-version.edn`, and shown on the client's startup screen |
 
-## 7. Two things worth knowing
+## 7. Things worth knowing
 
-**Output limits are the agent loop's business.** grog does not set
-`:llm :max-tokens`; on this path it has no effect. If a model rejects a request
-over its output reservation, that is an ECA-side setting.
+**Output limits are the loop's business, but `:llm :max-tokens` is read.** It
+sizes the answer reserve, which shrinks the prompt budget; grog otherwise derives
+the budget from the endpoint's own window and distills-and-retries if a prompt
+still will not fit. There is no ECA-side setting any more.
+
+**The spine prefers the source tree over a jar.** `scripts/grog-server` runs
+today's `.clj` when a checkout is present; a stale `target/grog-spine.jar` will
+otherwise silently run last week's code. That divergence is the #1 cause of "the
+feature is missing".
 
 **The tool schemas are verified by a test.** `cd grog_mcp && clojure -M:test`
 asserts that every tool advertises its parameters as a JSON-Schema object. If a

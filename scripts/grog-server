@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# grog-server -- run the grog SPINE on its own.
+#
+# The spine is the process that owns everything: sessions, the agent loop, the
+# MCP tool servers, the project locks, the API keys. The desktop app is ONE
+# CLIENT of it. Before this script existed the only way to get a spine was to
+# open the app, which made the app's window the lifespan of every session in it.
+#
+# Usage:
+#   scripts/grog-server                 # foreground (Ctrl-C to stop)
+#   scripts/grog-server --daemon        # background, detached, logs to $XDG_STATE_HOME/grog/spine.log
+#   scripts/grog-server --status        # is one running, and where?
+#   scripts/grog-server --stop          # stop the one we started
+#   scripts/grog-server --install-unit  # install + enable a systemd USER unit (survives reboot/login)
+#
+# What it binds (see grog.endpoint):
+#   Unix socket  $XDG_RUNTIME_DIR/grog-$USER.sock   mode 0600 — the local client's
+#                                                    path, no token needed
+#   TCP          127.0.0.1:9640 (LOOPBACK by default)  token-authenticated; widen
+#                                                    with GROG_SERVER_BIND + a
+#                                                    deliberate GROG_SERVER_TOKEN
+# and it publishes both — plus the token — in
+#   ~/.config/grog/endpoints/default.json           mode 0600
+# so a client finds it without guessing a port.
+set -uo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/grog"
+log="$state/spine.log"
+pidfile="$state/spine.pid"
+mkdir -p "$state"
+
+# --- how to start the spine ---------------------------------------------------
+# THE SOURCE TREE FIRST when there is one, because a stale `target/grog-spine.jar`
+# silently runs LAST WEEK'S spine — the exact failure this script's first test run
+# hit ("accept() because ssc is null" from a jar that predates the fix). A jar is
+# only used when there is no source tree (a packaged install), or when
+# GROG_SPINE_JAR=1 asks for it on purpose.
+jar="$repo/target/grog-spine.jar"
+have_source=0
+[ -f "$repo/deps.edn" ] && [ -d "$repo/src/grog" ] && have_source=1
+
+if [ "$have_source" = 1 ] && [ "${GROG_SPINE_JAR:-0}" != "1" ]; then
+  if ! command -v clojure >/dev/null 2>&1; then
+    echo "grog-server: found a source tree but no 'clojure' on PATH" >&2
+    echo "             install the Clojure CLI, or set GROG_SPINE_JAR=1 to use $jar" >&2
+    exit 1
+  fi
+  spine=(clojure -M -m grog.server)
+  echo "grog-server: running from source ($repo)"
+elif [ -f "$jar" ]; then
+  spine=(java --add-opens=java.base/java.lang=ALL-UNNAMED \
+              --enable-native-access=ALL-UNNAMED \
+              -cp "$jar" clojure.main -m grog.server)
+  echo "grog-server: running the packaged jar ($jar)"
+else
+  echo "grog-server: nothing to run — no source tree at $repo and no jar at $jar" >&2
+  echo "             build one with: bb build   (or: clojure -T:build spine)" >&2
+  exit 1
+fi
+
+export GROG_SERVER_DAEMON=1
+# A standing spine is the machine's agent: it needs the MCP tool servers and the
+# docs/catalogue that go with them, and it should NOT be bound to a client's
+# idea of a private port range.
+[ -n "${GROG_DOCS_DIR:-}" ] || export GROG_DOCS_DIR="$repo"
+
+rdv="${GROG_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/grog}/endpoints/default.json"
+
+pid_of() {
+  [ -f "$pidfile" ] && cat "$pidfile" 2>/dev/null
+}
+
+alive() {
+  local p; p="$(pid_of)"
+  [ -n "${p:-}" ] && kill -0 "$p" 2>/dev/null
+}
+
+case "${1:-}" in
+  --status)
+    if alive; then
+      echo "grog spine running: pid $(pid_of)"
+      [ -f "$rdv" ] && echo "published endpoint: $rdv" && cat "$rdv"
+    else
+      echo "grog spine not running (no live pid in $pidfile)"
+      [ -f "$rdv" ] && echo "stale endpoint file: $rdv"
+      exit 1
+    fi
+    ;;
+
+  --stop)
+    if alive; then
+      p="$(pid_of)"
+      echo "stopping grog spine pid $p"
+      kill "$p" 2>/dev/null
+      for _ in $(seq 1 50); do alive || break; sleep 0.2; done
+      alive && { echo "  still alive; SIGKILL"; kill -9 "$p" 2>/dev/null; }
+      rm -f "$pidfile"
+    else
+      echo "grog spine not running"
+    fi
+    ;;
+
+  --daemon)
+    if alive; then echo "already running: pid $(pid_of)"; exit 0; fi
+    echo "starting grog spine (log: $log)"
+    nohup "${spine[@]}" >>"$log" 2>&1 &
+    echo $! >"$pidfile"
+    # wait for the rendezvous file, which appears only once a listener is bound
+    for _ in $(seq 1 60); do [ -f "$rdv" ] && break; sleep 0.5; done
+    if alive; then
+      echo "grog spine up: pid $(pid_of)"
+      [ -f "$rdv" ] && { echo "endpoint:"; cat "$rdv"; }
+    else
+      echo "grog spine FAILED to start — see $log" >&2
+      tail -n 20 "$log" >&2
+      exit 1
+    fi
+    ;;
+
+  --install-unit)
+    unitdir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$unitdir"
+    cat >"$unitdir/grog-server.service" <<EOF
+[Unit]
+Description=grog spine (agent backend; the desktop app attaches to it)
+Documentation=file://$repo/doc/session-persistence.md
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=$repo/scripts/grog-server
+Restart=on-failure
+RestartSec=3
+# The spine must find the user's session bus (keyring) and runtime dir.
+Environment=GROG_SERVER_DAEMON=1
+Environment=GROG_DOCS_DIR=$repo
+# A hard stop is a hard stop: the spine flushes session records at every turn
+# end, so nothing in flight is lost that was not already running.
+KillSignal=SIGTERM
+TimeoutStopSec=25
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload || true
+    systemctl --user enable --now grog-server.service || true
+    echo "installed $unitdir/grog-server.service"
+    echo "  systemctl --user status grog-server"
+    echo "  journalctl --user -u grog-server -f"
+    ;;
+
+  *)
+    echo "grog spine (foreground). Ctrl-C to stop.  --help for the other modes"
+    exec "${spine[@]}"
+    ;;
+esac

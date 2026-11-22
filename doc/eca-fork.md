@@ -1,4 +1,11 @@
-# The ECA we ship
+# The ECA we ship (LEGACY — grog no longer runs ECA)
+
+> **HISTORICAL, pre-0.4.** grog now runs its **own** agent loop (`grog.agent.*`);
+> `src/grog/eca.clj` is gone and nothing in the spine launches an `eca` process.
+> The jar is still *built* by `bb dist` and the client still exports
+> `GROG_ECA_JAR`, but no code consumes either. The DSML fix described below was
+> **ported into grog** (`src/grog/agent/dsml.clj`), so it is no longer a reason to
+> ship ECA. Everything past this banner is kept as history of the ECA era.
 
 grog does not use "whatever `eca` this machine has". It builds and ships its own,
 because the fork below carries a fix grog needs — and an install that drives some
@@ -30,7 +37,8 @@ other copy silently runs without it.
 
 ## How grog picks which ECA to run
 
-`grog.eca/make-connection!`, in order:
+— **NOW DELETED.** `grog.eca` no longer exists; this list described the old
+`grog.eca/make-connection!`. Nothing selects an ECA any more. Kept as history:
 
 1. **an explicit `:eca :binary`** from `grog.edn` — the caller's own choice, so it wins
    outright. This is how a dev checkout drives live source (e.g. `~/.local/bin/eca-local`,
@@ -51,8 +59,7 @@ would drive were nothing configured. Hence step 2 existing at all.
 
 The spine logs which one it chose, into the client log (`~/grog.<pid>.log`):
 
-    [grog-debug] eca: eca binary: /…/jars/eca.jar (bundled jar, via java -jar)
-    [grog-debug] eca: eca binary: /home/…/.local/bin/eca-local
+    (These log lines are historical — no code emits `eca binary:` any more.)
 
 ## The fork, and what changed — Apache-2.0 §4(b) statement of changes
 
@@ -61,12 +68,12 @@ The spine logs which one it chose, into the client log (`~/grog.<pid>.log`):
 the licence and the notice travel with every copy we ship.
 
 **Our fork:** the patched ECA lives on **GitLab**. The URL is not hard-coded anywhere — it goes
-in `$ECA_GIT_URL`, and `scripts/eca-jar.sh` is the only place that needs it. The line so far:
+in the **two constants at the top of `scripts/eca-jar.sh`** (`ECA_REPO`, `ECA_REF`); `$ECA_GIT_URL` is not read anywhere. The line so far (repo is GitHub `Gnurdle/eca`, branch `dmsl-tools`):
 
 | commit | what |
 |---|---|
-| `41aa3f150` | "DSML tool support" — the recovery patch; 1 commit ahead of upstream `master` |
-| `d2e766d84` | "working on catching DMSL tool calls" — commits the `sane-output-limit` tweak that had been sitting uncommitted, and was therefore inside a jar that matched no commit |
+| `eaf8d6d20` | "catch DMSL invisible" — the recovery patch. This is what `target/eca.jar.provenance.edn` records. |
+| *(older shas `41aa3f150` / `d2e766d84` no longer exist in the fork)* | — kept only as a note that the earlier line moved. |
 
 Keep this table honest when it moves: it is the §4(b) statement of changes, and the sha is what
 the build pins.

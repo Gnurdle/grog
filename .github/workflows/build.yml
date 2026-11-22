@@ -124,6 +124,56 @@ jobs:
           clojure -M scripts/stall-test.clj
           clojure -M scripts/edit-file-verify-test.clj
 
+      # THE SKILL LOADER, measured. `client/loop.clj` resolved
+      # `grog.skills/render-skill-for-prompt` from 0ee93df (2026-10-19) and the var
+      # was never defined; the loop's catch swallowed the throw, so on the agent loop
+      # a skill could not be read, listed (it printed "available skills: , , "), or
+      # written. It shipped twice (v0.4, v0.4.9) because nothing tested it — the
+      # working path was the main-chat belt, which is the one a human tries.
+      - name: Skill loader test (the loop can read a skill)
+        run: clojure -M scripts/skill-loader-test.clj
+
+      # THE STOP BUTTON, measured. Stop was reported broken, "fixed", and was
+      # still broken twice over — it survived that because nothing measured it.
+      # THREE defects were live at once: the transport never received the cancel
+      # atom (a turn ran to [DONE] and was relabelled afterwards), then the
+      # per-line stop was a discarded form inside the frame callback (only the
+      # watchdog ever fired), and the cancel path skipped the DSML stripper's
+      # flush (the last <=32 chars of the answer were silently dropped). This
+      # drives the real transport against a byte-dribbling stream: a stop
+      # mid-stream must interrupt the read, a stop while the read is BLOCKED must
+      # land via the watchdog, a stopped step must never be re-sent, a stop during
+      # a step's tools must stop the REMAINING tools, and the partial answer must
+      # be exactly what the client was shown. Assertions are on wall clock or a
+      # POST count, so a regression fails rather than hangs.
+      - name: Stop button actually interrupts
+        run: clojure -M scripts/stop-cancel-test.clj
+
+      # …AND THE CLICK REACHES IT. The test above drives `stop-fn!`, which is one
+      # layer ABOVE the break that made every click print "[grog] stop failed"
+      # (2026-11-14): the session map had lost its `:stop!` key, so
+      # `LoopClient.stop!`'s `((:stop! s))` was `((nil))` — an NPE reported to the
+      # user as a failed stop on a session where stopping worked. Two rounds of
+      # transport fixes could not touch it, because each was verified one layer
+      # too high. This asserts the map's SHAPE: every handler the record
+      # dereferences is present and callable, and `client/stop!` on a live session
+      # returns instead of throwing.
+      - name: The session map carries the handlers stop/model/park dereference
+        run: env GROG_MCP_ENABLED=0 clojure -M scripts/session-park-test.clj
+
+      # DIST RETENTION. `bb dist` now prunes ./dist down to the newest two
+      # versions — and it runs UNATTENDED, on every release, against the directory
+      # holding that release's installers. So the prune is tested rather than
+      # trusted: a too-eager regex deletes the build it was just asked to make,
+      # and a too-timid one leaks gigabytes forever, both silently. This pins the
+      # window, the NUMERIC version ordering (0.4.10 > 0.4.9 — a string sort
+      # deletes the wrong one), that the version being built is always kept, that
+      # every artifact naming is recognised, and that the unpacked trees,
+      # builder-*.yml and non-release files are never touched. Everything happens
+      # in a temp dir; it cannot cost you a real installer.
+      - name: dist/ retention prunes by version, safely
+        run: bb scripts/dist-prune-test.clj
+
       # A shell call's timeout must END the call. `run-capture` used to read the
       # child's stdout through a pipe in a future and deref it unbounded, so a
       # command that backgrounded a grandchild (start-a-server-and-probe-it, the
@@ -172,6 +222,22 @@ jobs:
 
       - name: Spine compiles
         run: clojure -J--add-opens=java.base/java.lang=ALL-UNNAMED -M -e "(require 'grog.server 'grog.config 'grog.models 'grog.chat 'grog.client.loop 'grog.client.remote 'grog.eca-config 'grog.doctor) (println :SPINE-OK)"
+
+      # A STALE UI MUST NEVER BE SERVED. The spine refuses any client whose wire
+      # protocol version does not match, and both sides declare it. This reads the
+      # number out of every declaration (Clojure spine + both JS clients) so a
+      # bump in one place cannot silently pass, and then proves the refusal against
+      # a REAL spine: unversioned (every pre-versioning UI), older, and newer — plus
+      # that a refusal does not wedge a compatible client afterwards.
+      - name: Wire protocol is enforced (a stale client is refused, not served)
+        run: bb scripts/wire-version-test.clj
+
+      # The Electron-main half of the same guarantee, checked as source so no
+      # display or Electron binary is needed: every frame stamps the version, a
+      # mismatch CANCELS the reconnect ladder (a protocol mismatch never recovers
+      # on its own), and the sentence names which half is stale.
+      - name: Wire protocol refusal in the desktop client
+        run: node scripts/wire-main-test.js
 
       - name: Build the MCP bundle jar
         working-directory: grog_mcp

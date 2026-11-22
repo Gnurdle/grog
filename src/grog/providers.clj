@@ -65,6 +65,13 @@
     (some-> (java.net.URI. (str u)) .getHost str/lower-case not-empty)
     (catch Throwable _ nil)))
 
+(defn host-of-url
+  "The host of an http(s) url, lower-cased, or nil. Public because callers
+  outside this namespace must compare HOSTS, not provider names — see
+  `grog.client.loop/provider-key`."
+  [u]
+  (host-of u))
+
 (defn host-matches?
   "True when the catalogue entry `id` — and therefore the url grog would use for
   that provider — shares its HOST with `url`.

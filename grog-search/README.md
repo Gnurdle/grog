@@ -1,10 +1,10 @@
 # grog-search
 
 MCP server (over stdio) exposing **Brave Web Search** as `brave_web_search` so an
-ECA-driven agent loop can search the public web.
+grog's agent loop (or any MCP client) can search the public web.
 
 This exposes grog's `brave_web_search` tool on the ECA/MCP surface (see
-`doc/gap-analysis-grog-vs-eca.md` §6.5). ECA's model loop only sees MCP servers,
+the MCP catalogue in `mcp-servers.md`). grog's loop only sees MCP servers,
 so the tool is served here.
 
 ## API key
@@ -39,7 +39,7 @@ Results come back as numbered hits with title, URL, and description.
 clojure -M:mcp -m grog-search.main
 ```
 
-Needs: the Clojure CLI, an API key in the keyring, and Java 11+.
+Needs: the Clojure CLI, an API key in the keyring, and Java 17+.
 
 ## ECA config
 

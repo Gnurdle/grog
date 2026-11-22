@@ -1,7 +1,7 @@
 # grog-imap
 
 IMAP inbox/manage for both **application code** and an **MCP server** (over
-stdio) so an ECA-driven agent loop (or any MCP client) can read, search, and
+stdio) so grog's agent loop (or any MCP client) can read, search, and
 manage mail on one or more IMAP servers (Gmail, iCloud, Exchange/Outlook,
 Dovecot, …).
 
@@ -43,7 +43,7 @@ src/grog_imap/
 ```clojure
 (require '[grog-imap.core :as imap])
 
-(def config (imap/load-config))                 ; GROG_IMAP_CONFIG (metadata only)
+(def config (imap/load-config))                 ; ~/.config/grog/imap.edn (metadata only)
 (imap/connect-account! config "gmail" {:password "..."})   ; or a credential fn
 (let [conn (imap/connection "gmail")]
   (imap/list-mailboxes conn)
@@ -60,7 +60,7 @@ exact same `core.clj` function app code calls.
 
 ## Configuration
 
-`GROG_IMAP_CONFIG` is an **EDN** file path (or inline EDN/JSON) of account
+`~/.config/grog/imap.edn` is an **EDN** file (or inline EDN/JSON) of account
 *metadata* — **never credentials**:
 
 ```edn
@@ -69,7 +69,7 @@ exact same `core.clj` function app code calls.
    :user "you@gmail.com"
    :password-secret "IMAP_GMAIL_PASSWORD"}
   {:name "work"  :host "mail.example.com" :port 993 :tls true
-   :user "you@example.com" :sasl "xoauth2"
+   :user "you@example.com" :sasl :xoauth2
    :oauth {:provider "google" :client-id "..."}
    :refresh-secret "IMAP_WORK_REFRESH"
    :read-only true}
@@ -78,7 +78,8 @@ exact same `core.clj` function app code calls.
 
 - `:read-only` defaults to **true** (safe by default). Set `false` to allow
   mutations; the MCP hides/rejects mutation tools for read-only accounts.
-- `:sasl` — `login` (default), `plain`, or `xoauth2`.
+- `:sasl` — the KEYWORD `:login` (default), `:plain`, or `:xoauth2`. A string is
+  silently treated as LOGIN/PLAIN.
 
 ### Credentials
 
@@ -99,7 +100,7 @@ metadata. `imap_list_accounts` / `imap_use_account` return names only.
 ### OAuth2 (Gmail / Microsoft 365)
 
 - **Gmail**: a Google "Desktop app" OAuth client → run
-  `clojure -M -m grog-imap.oauth-authorize <client-id> IMAP_GMAIL_REFRESH` once →
+  `clojure -M -i scripts/oauth-authorize.clj <client-id> IMAP_GMAIL_REFRESH` once →
   the refresh token is written straight into the OS keyring under that account
   name (never a file, never printed) → point the account at it with
   `:refresh-secret "IMAP_GMAIL_REFRESH"`. An app password via `:password-secret`

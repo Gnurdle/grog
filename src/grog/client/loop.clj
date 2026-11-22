@@ -33,7 +33,8 @@
             [grog.projects :as projects]
             [grog.providers :as providers]
             [grog.secrets :as secrets]
-            [grog.session :as session])
+            [grog.session :as session]
+            [grog.session-store :as session-store])
   (:import (java.io File)
            (java.util Base64)
            (java.util.concurrent LinkedBlockingQueue)))
@@ -68,18 +69,41 @@
 ;; --- provider resolution -----------------------------------------------------
 
 (defn- provider-key
-  "The API key for `prov`.
+  "The API key to send to `prov` on `url`.
 
-  Order matters, and it is grog's own order: a per-provider secret
-  (`<PROVIDER>_API_KEY` — the very accounts `grog.chat/provider-env` injects)
-  wins, then `config/llm-api-key`, which is `:llm :api-key` or the `LLM_API_KEY`
-  secret. The first version asked for `secrets/get-secret \"<provider>\"`, an
-  account nobody writes, so a key the user HAD entered was invisible to the loop."
-  [prov]
-  (or (when prov
-        (try (secrets/get-secret (str (str/upper-case (str prov)) "_API_KEY"))
-             (catch Throwable _ nil)))
-      (try (config/llm-api-key) (catch Throwable _ nil))))
+  A KEY BELONGS TO A HOST. `LLM_API_KEY` is one machine-wide secret — in practice
+  the account for whatever the user signed up with (here: OpenRouter) — and it
+  used to be the unconditional fallback for EVERY endpoint. So a session pinned
+  to a different host (a runpod proxy, a vendor gateway) POSTed the OpenRouter
+  key there: the provider rejected it with 401 \"missing or wrong API key\", the
+  right key sat unused in `STRATA_API_KEY`, and the failure blamed the
+  credential. It was also a real leak — a secret handed to a host it was never
+  issued for (seen 2026-11-10).
+
+  Order, and it is now host-aware:
+    1. `<PROVIDER>_API_KEY` — a secret named after the provider this transport
+       actually is, which is how a per-host key gets picked up at all.
+    2. `LLM_API_KEY` — ONLY when this transport really is the one that secret is
+       for. The configured `:llm :url` is that transport; a url on the same host
+       shares its account. A DIFFERENT host gets no key rather than the wrong
+       one, and the session says `[NO KEY]` so the user can add `<PROVIDER>_API_KEY`
+       instead of watching a 401 lie about the key being wrong.
+  `url` is optional: a caller that has only a provider name (no endpoint yet)
+  keeps the old behaviour, because there is no host to contradict."
+  ([prov] (provider-key prov nil))
+  ([prov url]
+   (let [named (when prov
+                 (try (secrets/get-secret (str (str/upper-case (str prov)) "_API_KEY"))
+                      (catch Throwable _ nil)))
+         machine (try (config/llm-api-key) (catch Throwable _ nil))
+         cfg-url (try (config/llm-url) (catch Throwable _ nil))
+         same-host? (fn []
+                      (let [a (providers/host-of-url cfg-url)
+                            b (providers/host-of-url url)]
+                        (boolean (and a b (= a b)))))]
+     (or named
+         (when (or (nil? url) (same-host?)) machine)))))
+
 
 (defn- resolve-llm
   "`provider/model` (or a bare model id) -> `{:url :key :model}`.
@@ -103,10 +127,20 @@
 
   With no `:llm :url` and no explicit source, the id's own segment is the only
   hint available, and an unresolvable one is REFUSED rather than sent somewhere
-  merely plausible — a wrong endpoint is worse than a missing one."
-  [model-id & [source _slot]]
+  merely plausible — a wrong endpoint is worse than a missing one.
+
+  `pinned-url` IS THE SESSION'S OWN ENDPOINT, and it outranks the config. A
+  session PINS the transport it was started on (see `session-llm`), so resolving
+  its model against the machine-wide `:llm :url` is what made a RESUMED session
+  come back advertising its parked model id against whatever endpoint the config
+  happened to name by then — the reported crosstalk. A session's model belongs to
+  the session's endpoint; the config is only the seed for a session that has no
+  transport of its own yet. An explicit `source` (the picker's PLACE) still wins,
+  because that is the user naming a transport for THIS pick."
+  [model-id & [source _slot pinned-url]]
   (let [mid (some-> model-id str str/trim not-empty)
         src (when source (-> source str str/lower-case str/trim not-empty))
+        pin (some-> pinned-url str str/trim not-empty)
         entry (when src (try (providers/by-id src) (catch Throwable _ nil)))
         src-url (when entry (:url entry))
         cfg-url (try (config/llm-url) (catch Throwable _ nil))
@@ -124,9 +158,21 @@
       (let [prefixed? (= seg src)]
         {:url src-url
          :model (or (when prefixed? rest-of) mid)
-         :key (provider-key src)})
+         :key (provider-key src src-url)})
 
-      ;; No explicit source: the configured endpoint is the only hint.
+      ;; THE SESSION'S PINNED ENDPOINT. Set once from the pick that started the
+      ;; session and only changed by a later pick in the SAME session, so it is
+      ;; the transport this session's model actually belongs to. The key is still
+      ;; read live (`provider-key`), so a secret added later takes effect.
+      pin
+      (let [pin-prov (try (models/provider-prefix-for-url pin)
+                          (catch Throwable _ nil))
+            prefixed? (= seg pin-prov)]
+        {:url pin
+         :model (or (when prefixed? rest-of) mid)
+         :key (provider-key pin-prov pin)})
+
+      ;; No explicit source and no pin: the configured endpoint is the only hint.
       cfg-prov
       (let [prefixed? (= seg cfg-prov)]
         {:url cfg-url
@@ -142,21 +188,26 @@
                           {:model model-id :provider seg})))
         {:url (:url entry)
          :model (or rest-of mid)
-         :key (provider-key seg)}))))
+         :key (provider-key seg (:url entry))}))))
 
 ;; --- the model --------------------------------------------------------------
 ;;
 ;; ONE model (2026-10-26). This used to resolve a big/small SLOT pair — the
 ;; project manifest's `:small-model`, the global `:small-model`, the `/big`
-;; `/small` switch and the `/relay` cascade — and the two extra resolvers below
-;; are all that is left of it. The model is `projects/project-model` (per-project
-;; override) else `config/eca-model` (the global default).
+;; `/small` switch and the `/relay` cascade — and the resolver below is all that
+;; is left of it.
+;;
+;; And ONE model for the whole MACHINE (2026-11-09): the project manifest used to
+;; be consulted first, which made `project.edn` `:model` a PIN that outranked the
+;; global default — and a pin the Models dialog could not move, because the dialog
+;; writes the global. A project that had one lost every pick ("always loses the
+;; model selection"). There is no per-project model any more; the global is the
+;; only source, for every project.
 
 (defn- session-model
-  "The model id a session runs: the project's own, else the global default."
-  [project]
-  (some-> (or (projects/project-model project) (config/eca-model))
-          str str/trim not-empty))
+  "The model id a session runs — the machine-wide default (`config/eca-model`)."
+  [_project]
+  (some-> (config/eca-model) str str/trim not-empty))
 
 (defn- model-status
   "The `:model` event payload — the model id AND where it runs.
@@ -169,9 +220,13 @@
   `:choice` is the NAME the user gave this url+model pair, when they gave one.
   It is reported separately from `:label` rather than folded into it: the label is
   also what logs and old clients read, and the name is only worth showing to a
-  client that knows what a choice is."
-  [model-id source]
-  (let [r (try (resolve-llm model-id source nil) (catch Throwable _ nil))
+  client that knows what a choice is.
+
+  `pinned-url` is the SESSION's own transport (see `resolve-llm`): passing it here
+  is what makes a resumed session's status line describe the endpoint it actually
+  runs on instead of the machine-wide default."
+  [model-id source & [pinned-url]]
+  (let [r (try (resolve-llm model-id source nil pinned-url) (catch Throwable _ nil))
         url (:url r)
         prov (or (some-> source str str/trim not-empty)
                  (try (models/provider-for-endpoint url) (catch Throwable _ nil)))
@@ -219,7 +274,7 @@
       (resolve-llm model nil nil)
       {:url url
        :model model
-       :key (provider-key prov)})))
+       :key (provider-key prov url)})))
 
 
 (defn- abs-path
@@ -248,35 +303,187 @@
   (not= "0" (System/getenv "GROG_MCP_ENABLED")))
 
 (defn- make-session!
-  [{:keys [project console quit! on-state]}]
+  [{:keys [project console quit! on-state resume-record]}]
   (let [project (or project "default")
-        id (str project "#" (System/nanoTime))
+        ;; A SESSION ID IS STABLE NOW. It used to be `<project>#<nanoTime>`,
+        ;; which named an OPEN, not a session — so nothing could ever be
+        ;; resumed, and a reconnecting client got a *different* session for the
+        ;; same project. A UUID rides on the prefix the log pane already reads
+        ;; (`grog.chat/session-tag`), so attribution is unchanged.
+        id (or (:id resume-record) (session-store/new-id project))
         queue (LinkedBlockingQueue.)
         ;; tools `tool_search` attached in this session, carried turn to turn.
         ;; An atom of a VECTOR, not a bare vector: the turn's reset must be a
         ;; mutation the send fn can see, since it closes over the atom.
-        !loaded-tools (atom [])
-        model (session-model project)
-        mstatus (model-status model nil)
+        !loaded-tools (atom (vec (or (:loaded-tools resume-record) [])))
+        model (or (:model resume-record) (session-model project))
+        ;; THE PARKED ENDPOINT COMES BACK WITH THE PARKED MODEL. A record stores
+        ;; both halves of the choice (`:model` AND `:url`), and resolving the id
+        ;; against the machine-wide config instead — which is what this used to
+        ;; do — handed a resumed session its old model id pointed at whatever
+        ;; endpoint grog.edn named by then. That is the crosstalk a user sees as
+        ;; "my parked tab came back on someone else's model": the id was right and
+        ;; the transport was wrong, so the turn ran a model the endpoint does not
+        ;; serve. A resume passes the record's url as the PIN; a fresh session has
+        ;; no record and falls through to the config seed.
+        pin-url (:url resume-record)
+        mstatus (model-status model nil pin-url)
         state (chat/make-state {:project project
                                 ;; the same id the server stamps on the wire —
                                 ;; see `chat/session-tag` for why the log needs it
                                 :session-id id
-                                :chat-id (projects/active-project-chat-id)
-                                :model (:model mstatus)
+                                ;; THIS SESSION'S PROJECT's chat id, not the
+                                ;; process-global active project's. The global
+                                ;; resolves whatever tab the user looked at last,
+                                ;; so two sessions on different projects were
+                                ;; handed the SAME chat id — two conversations
+                                ;; claiming one identity. A chat id identifies a
+                                ;; conversation, so it must come from the project
+                                ;; the session actually belongs to.
+                                :chat-id (or (:chat-id resume-record)
+                                             (projects/project-chat-id project))
+                                ;; a RESUMED session keeps the model it parked
+                                ;; with: the choice is part of what a park
+                                ;; preserves, not a fresh default.
+                                :model (or (:model mstatus) (:model resume-record))
                                 :model-label (:label mstatus)
                                 :provider (:provider mstatus)
                                 :url (:url mstatus)})
-        {:keys [connected running?]} state
+        {:keys [connected running? trust]} state
         cwd (or (some-> (projects/project-dir project) str) (System/getProperty "user.dir"))
-        !messages (atom [])
+        ;; THE CONVERSATION COMES BACK. This atom IS what makes a parked session
+        ;; worth parking: the next `run-turn!` replays it.
+        !messages (atom (session-store/messages resume-record))
         !mcp (atom nil)
         !cancel (atom false)
         !steer (atom [])
         !tasks (atom [])
         !approvals (atom {})
         !questions (atom {})
+        ;; trust rides in the record too — a resumed session comes back as it was
+        ;; left. Only ever restored to what the file says; a park never turns
+        ;; auto-approve ON by accident.
+        _ (when resume-record (reset! trust (boolean (:trust resume-record))))
+        ;; THE AUTO-PARK CLOCK. Separate from `:updated-at` on the record on
+        ;; purpose: the record is written at every turn end, so deriving idleness
+        ;; from it would make a session look freshly used every time it finished
+        ;; a turn. This is touched only by things that mean someone is engaged.
+        !last-active (atom (System/currentTimeMillis))
+        ;; HOW MANY CLIENTS ARE LOOKING AT THIS SESSION RIGHT NOW.
+        ;;
+        ;; This is a WATCH count, not a subscriber count, and the distinction is
+        ;; load-bearing. The spine itself subscribes to every session it opens (it
+        ;; has to: that is how events reach the broadcast hub), so a subscriber
+        ;; count is 1 from birth and never falls — which made auto-park see every
+        ;; session as watched and park NONE of them. A watch is a CLIENT saying
+        ;; "this one is mine at the moment", over the wire, and it is the only
+        ;; signal that actually tracks a human's attention.
+        !watchers (atom 0)
+        touch! (fn [] (reset! !last-active (System/currentTimeMillis)))
+        ;; CLAIM THE PROJECT LOCK. A project's state — memory db, dialog,
+        ;; per-project server configs, generated rules — is a shared-on-disk
+        ;; resource, and two writers corrupt each other. `grog.session` has
+        ;; implemented this lock all along (`claim!`/`holder`), but nothing in the
+        ;; loop adapter ever CALLED it: only `release!` ran, on detach. So the lock
+        ;; file was never written, `holder` never reported anything, and two
+        ;; sessions could work one project's state dir concurrently with nothing
+        ;; noticing. Claiming here (the one place a session is born) and releasing
+        ;; in `detach-fn!` makes the pair symmetric and the protection real.
+        ;;
+        ;; A FOREIGN HOLDER IS REPORTED, NOT FATAL: the user may well have meant to
+        ;; open the same project twice (two tabs on one repo is a normal way to
+        ;; work), and killing the open would be a worse failure than the risk it
+        ;; avoids. `claim!` takes the lock over a stale/foreign one either way, so
+        ;; the LAST opener owns it — the honest resolution for two tabs in one
+        ;; process, and a loud line in the transcript for two grog processes.
+        _ (let [held (try (session/holder project) (catch Throwable _ nil))]
+            (when held
+              (line! state (str "[grog] this project is also open in "
+                                (session/holder-desc held)
+                                " — two sessions writing one project's state can "
+                                "corrupt it; close the other one if you did not mean this")))
+            (try (session/claim! project) (catch Throwable _ nil)))
+        ;; metadata for the park list: turns + the last thing said each way
+        !turns (atom (long (or (:turns resume-record) 0)))
+        !last-user (atom (:last-user resume-record))
+        !last-assistant (atom (:last-assistant resume-record))
+        !created-at (atom (long (or (:created-at resume-record)
+                                    (System/currentTimeMillis))))
         _ (when on-state (on-state state))
+
+        ;; --- the record: park, resume, destroy ----------------------------
+        ;;
+        ;; A PARKED session is a FILE, not a thread. What a park keeps lives in
+        ;; `grok.session-store`; what is closed here (the MCP transport, the
+        ;; worker) is plumbing a resume rebuilds from the record. DESTROY is the
+        ;; separate, explicit operation — a park must never be a quiet delete.
+
+        pending-kind
+        (fn []
+          (cond (seq @!approvals) :approval
+                (seq @!questions) :question
+                :else nil))
+
+        ;; WHERE the record says this session is, derived from the live atoms so
+        ;; there is exactly one answer. The FILE is a view of these, never a
+        ;; second source of truth.
+        record-status
+        (fn []
+          (cond
+            @running?      :running
+            (pending-kind) :needs-input
+            :else          :parked))
+
+        snapshot-record
+        (fn []
+          (session-store/record
+           {:id id :project project
+            :snapshot (chat/snapshot state)
+            :messages @!messages
+            :loaded-tools @!loaded-tools
+            :turns @!turns
+            :last-user @!last-user
+            :last-assistant @!last-assistant
+            :status (record-status)
+            :pending (pending-kind)
+            :created-at @!created-at}))
+
+        persist!
+        (fn []
+          (try (session-store/save! (snapshot-record))
+               (catch Throwable e
+                 (sdbg! state "session record write failed:" (.getMessage e))
+                 ;; SAY IT IN THE TRANSCRIPT. A session that silently cannot be
+                 ;; resumed is a promise the app is not keeping, and the user
+                 ;; would find out by losing a conversation.
+                 (line! state (str "[grog] could not save this session's state ("
+                                   (.getMessage e) ") — it will not survive a restart")))))
+
+        ;; DETACH — "I am done looking at this tab", not "throw this away".
+        ;; Side effects only; the CALLER decides whether this process drops it
+        ;; from its registry (`close` does, a mid-turn park does not).
+        detach-fn!
+        (fn [reason]
+          (when-let [c @!mcp] (try (mcp/stop! c) (catch Throwable _ nil)))
+          (reset! !mcp nil)
+          (reset! connected false)
+          (session/release! project)
+          (persist!)
+          (sdbg! state "detached:" (name (or reason :client)) "status=" (name (record-status)))
+          nil)
+
+        ;; DESTROY — the only path that removes the record.
+        destroy-fn!
+        (fn []
+          ;; inline the stop (stop-fn! is bound further down): a destroy must
+          ;; not leave a turn running against a conversation that is about to go
+          (reset! !cancel true)
+          (doseq [[_ {:keys [p]}] @!approvals] (deliver p :reject))
+          (doseq [[_ p] @!questions] (deliver p {:cancelled true :answer nil}))
+          (detach-fn! :destroy)
+          (try (session-store/delete! project id) (catch Throwable _ nil))
+          (sdbg! state "session record deleted")
+          nil)
 
         ;; --- the two blocking bridges -------------------------------------
         approve!
@@ -321,6 +528,7 @@
           (let [qid (str (random-uuid))
                 p (promise)]
             (swap! !questions assoc qid p)
+            (touch!)
             (chat/publish! state {:type :question
                                   :prompt (str prompt)
                                   :options (when (seq options) (vec options))
@@ -344,7 +552,7 @@
                            (catch Throwable _ nil))
                     recs (when d (try (d) (catch Throwable _ nil)))]
                 (if (and (nil? skill-id) (seq recs))
-                  (str "available skills: " (str/join ", " (map :id recs)))
+                  (str "available skills: " (str/join ", " (map :id (vals (:by-id recs)))))
                   (str "no skill loader available for " (pr-str skill-id)
                        " (grog.skills exposes no renderer)"))))))
 
@@ -449,8 +657,19 @@
             ;; wire protocol: a segment the loop took the trouble to emit, and
             ;; which a REMOTE client would need, silently disappearing because
             ;; this client happened to have a faster path.
+            ;;
+            ;; ITS OWN CONTENT TYPE, NOT "text". The measured rate is a DIAGNOSTIC
+            ;; that happens to ride the content channel, not part of the answer —
+            ;; and sending it as "text" said the opposite. The renderer maps
+            ;; "text" -> :answer, so the line was painted in the ANSWER colour and
+            ;; arrived as another :answer chunk, which the transcript's
+            ;; consecutive-run coalescing merged straight INTO the answer blob.
+            ;; That is where "no newline before the score" came from: it was never
+            ;; a separate segment, so there was no boundary to space. `"rate"` gets
+            ;; its own kind on the renderer side and is styled and spaced as the
+            ;; aside it is.
             :rate     (chat/publish! state {:type :content
-                                            :content {:type "text" :text (str (:text seg))}})
+                                            :content {:type "rate" :text (str (:text seg))}})
             :usage    (when-let [u (try (edn/read-string (str (:text seg)))
                                         (catch Throwable _ nil))]
                         (when (map? u) (swap! (:usage state) merge u)))
@@ -464,7 +683,15 @@
           (reset! !steer [])
           (swap! (:usage state) assoc :turn-tokens 0 :turn-cost 0.0)
           (reset! (:last-sent state) (str text))
-          (try (project-dialog/append-turn! :user (str text)) (catch Throwable _ nil))
+          (touch!)
+          ;; the park list's one-line memory of what this session is about. Short
+          ;; on purpose: a list of sessions has room for a glance, not a prompt.
+          (reset! !last-user (let [t (str/trim (str text))]
+                               (when (seq t) (subs t 0 (min 200 (count t))))))
+          ;; THIS SESSION'S project, named explicitly — not the process-global
+          ;; active one. See `project-dialog/append-turn!`: resolving the global
+          ;; is how a BETA session's turn landed in ALPHA's dialog file.
+          (try (project-dialog/append-turn! :user (str text) project) (catch Throwable _ nil))
           (try
             (let [t0 (System/currentTimeMillis)
                   ;; SAY SO when a retry happens — a five-minute silence followed by
@@ -572,6 +799,15 @@
               (reset! !messages (:messages res))
               ;; remember which tools `tool_search` attached, for the NEXT turn
               (when (seq (:loaded-tools res)) (reset! !loaded-tools (vec (:loaded-tools res))))
+              ;; A STOPPED TURN SAYS SO, AND SAYS WHERE. Without this the turn ended
+              ;; identically to a finished one: no line, no marker, `running?` cleared
+              ;; — so a user who pressed Stop could not tell whether it had been
+              ;; honoured or whether the answer they then saw was the model's last
+              ;; word. The partial answer already streamed to the transcript (it
+              ;; arrived live), and this line draws the cut line under it.
+              (when (= :cancelled (:status res))
+                (line! state (str "[grog] stopped by you after " (:steps res) " step(s)"
+                                  " — the answer above is partial, and nothing else was run.")))
               ;; USAGE / the cost meter. The status bar renders an ECA-shaped
               ;; content map with CAMELCASE keys — and only when `:sessionTokens`
               ;; is present (`usage-text`/the status bar gate on it). The loop's
@@ -606,8 +842,10 @@
                                                     :sessionTokens sess-tok}
                                              cost (assoc :lastMessageCost (fmt cost))
                                              sess-cost (assoc :sessionCost (fmt sess-cost)))})))
+              (swap! !turns inc)
               (when-let [reply (not-empty (str/trim (str (:text res))))]
-                (try (project-dialog/append-turn! :assistant reply) (catch Throwable _ nil)))
+                (reset! !last-assistant (subs reply 0 (min 200 (count reply))))
+                (try (project-dialog/append-turn! :assistant reply project) (catch Throwable _ nil)))
               (sdbg! state "loop turn:" (:status res) "steps=" (:steps res)
                     "ms=" (- (System/currentTimeMillis) t0)))
             (catch Throwable e
@@ -650,22 +888,63 @@
                                             :content {:type "text"
                                                       :text (str p "\n\n*[cut off by the stall above — "
                                                                    "this is the partial answer]*")}})
-                      (try (project-dialog/append-turn! :assistant p) (catch Throwable _ nil))))
+                      (try (project-dialog/append-turn! :assistant p project) (catch Throwable _ nil))))
+
+                  ;; A 401 IS ALMOST NEVER "THE KEY IS WRONG". Saying only that
+                  ;; sent a user hunting a credential that was fine, while the
+                  ;; real faults were a dashboard URL and a key belonging to
+                  ;; another host (2026-11-10). The transport knows WHICH endpoint
+                  ;; and model it called; name them, then name the two things
+                  ;; worth checking in the order they actually cause this.
+                  (= 401 (:status d))
+                  (let [ep (:endpoint d)
+                        mdl (:model d)
+                        sent (provider-key (some-> @(:provider state))
+                                           (some-> @(:url state)))]
+                    (line! state (str "[grog] the endpoint REFUSED the request (HTTP 401): "
+                                      ep (when mdl (str " (model " mdl ")"))))
+                    (line! state (if sent
+                                   (str "[grog] grog DID send a key (from the keyring). Check it is "
+                                        "THIS host's key — a `<PROVIDER>_API_KEY` secret — and not "
+                                        "another account's `LLM_API_KEY`. grog will not send "
+                                        "`LLM_API_KEY` to a host it was not configured for.")
+                                   (str "[grog] grog sent NO key: none is stored for this endpoint. "
+                                        "Add one with `/secret set <PROVIDER>_API_KEY <key>`.")))
+                    (line! state (str "[grog] also check the url is an API root and not a dashboard "
+                                      "page: it must look like `https://host/v1`, with NO `#section` "
+                                      "anchor at the end.")))
 
                   :else
                   (line! state (str "[grog] loop error: " (.getMessage e))))))
             (finally
               (reset! running? false)
-              (chat/publish! state {:type :status :value "idle"})))
+              (touch!)
+              (chat/publish! state {:type :status :value "idle"})
+              ;; THE RECORD IS WRITTEN AT TURN END, not per token: this is the
+              ;; only moment the conversation is both settled and interesting.
+              ;; It runs in `finally` so a turn that FAILED is still resumable —
+              ;; losing the conversation because the last turn errored is the
+              ;; worst time to lose it.
+              (persist!)))
           @(:history state))
 
         stop-fn!
         (fn []
+          ;; THE FLAG IS NOW ENOUGH. `run-turn!` hands this atom to the transport,
+          ;; which polls it per SSE line AND has a watchdog thread that closes the
+          ;; in-flight response when the stream has gone quiet — so the stop lands
+          ;; mid-completion instead of at the next step boundary. (Before that, this
+          ;; fn set a flag nothing read for the length of a whole generation: stop
+          ;; "worked" only in the sense that the eventual answer was labelled
+          ;; cancelled.)
           (reset! !cancel true)
           ;; `!approvals` now maps id -> {:p promise :name …}; deliver the promise
           (doseq [[_ {:keys [p]}] @!approvals] (deliver p :reject))
           (doseq [[_ p] @!questions] (deliver p {:cancelled true :answer nil}))
-          (reset! running? false))
+          (reset! running? false)
+          ;; SAY SO. A Stop that produces no visible line is indistinguishable from a
+          ;; click that missed — which is how this bug survived being reported.
+          (line! state "[grog] stopping — the answer in flight will be cut off here"))
 
         clear-fn!
         (fn []
@@ -705,44 +984,60 @@
 
         set-model-fn
         (fn [nm source & [opts]]
-          (let [global? (boolean (:global opts))
-                url (some-> (:url opts) str str/trim not-empty)
-                mid (some-> nm str str/trim not-empty)]
-            ;; A pick made against a transport persists that transport too, so the
-            ;; model keeps its own endpoint (`[:llm :url]`) instead of silently
-            ;; inheriting a stale one. Applied on the next start (config is
-            ;; file-snapshot).
-            (when url
-              (try (models/save-model-url! url)
-                   (catch Throwable e (sdbg! state "save model url failed:" (.getMessage e)))))
+          (let [url (some-> (:url opts) str str/trim not-empty)
+                mid (some-> nm str str/trim not-empty)
+                ;; A PICK IS PER-SESSION BY DEFAULT (2026-11-10). It used to be
+                ;; "one model for the whole machine": every pick wrote grog.edn's
+                ;; `:llm :model`/`:llm :url`, so picking a model in ONE tab
+                ;; rewrote the default that every OTHER tab — and every project,
+                ;; and every parked session — starts on. That is the reported
+                ;; crosstalk: tab A switched model, tab B (or a resume, or a new
+                ;; project) came up on A's model. There is no honest way for one
+                ;; tab's choice to be another tab's default, so the default is
+                ;; now changed only when a caller ASKS for it (`:global true` —
+                ;; the "make this the default" action), and a plain pick updates
+                ;; THIS session's own pinned transport and nothing else.
+                global? (boolean (:global opts))]
+            ;; A pick made against a transport records that transport ON THE
+            ;; SESSION, so the model keeps its own endpoint instead of silently
+            ;; inheriting a stale one. The session is the authority here; the
+            ;; config is only written when the user asks to make it the default.
+            (when (and mid global?)
+              ;; THE MACHINE-WIDE DEFAULT, deliberately and only on request.
+              (when url
+                (try (models/save-model-url! url)
+                     (catch Throwable e (sdbg! state "save model url failed:" (.getMessage e)))))
+              (try
+                (models/save-eca-model! mid)
+                (catch Throwable e (sdbg! state "save model failed:" (.getMessage e)))))
+            ;; RECENTS are a per-machine SHORTLIST of what you switch between, not
+            ;; a statement about what is running — so every pick lands here
+            ;; whether or not it was global. `source` is the picker's PLACE, which
+            ;; is not a provider — record the resolved provider instead so the
+            ;; entry can be LABELLED without re-deriving it.
             (when mid
               (try
-                (if global?
-                  (models/save-eca-model! mid)
-                  (projects/set-project-model! project mid))
-                (catch Throwable e (sdbg! state "save model failed:" (.getMessage e))))
-              ;; RECENTS: every pick lands at the front of the LRU shortlist, so
-              ;; the models you actually switch between are one click away next
-              ;; time. `source` is the picker's PLACE, which is not a provider —
-              ;; record the resolved provider instead so the entry can be
-              ;; LABELLED without re-deriving it.
-              (try
-                (let [r (resolve-llm mid source nil)]
+                (let [r (resolve-llm mid source nil url)]
                   (models/push-recent! (:url r) (:model r)
                                        (models/provider-prefix-for-url (:url r))))
                 (catch Throwable e (sdbg! state "recents push failed:" (.getMessage e)))))
             (when mid
-              (let [ms (model-status mid source)]
+              ;; `url` is passed as the PIN so the resolution lands on the
+              ;; transport this pick named (or the session's existing one), never
+              ;; on whatever the machine-wide config says.
+              (let [ms (model-status mid source url)]
                 (reset! (:model state) (:model ms))
                 (reset! (:model-label state) (:label ms))
                 (reset! (:provider state) (:provider ms))
                 (reset! (:url state) (:url ms))
                 (chat/publish! state (assoc ms :type :model))
-                (let [r (resolve-llm mid source nil)]
-                  (line! state (str (if global? "global " "project ")
-                                    "model set: " (:model ms)
+                (let [r (resolve-llm mid source nil url)]
+                  (line! state (str "model set: " (:model ms)
                                     " → " (:url r) " · " (:model r)
-                                    (when-not (:key r) "  [NO KEY — set one with /secret]"))))))))
+                                    (when-not (:key r) "  [NO KEY — set one with /secret]")
+                                    (when-not global?
+                                      "  [this session only — use the Models dialog's"
+                                      " \"make default\" to change it for every project]"))))))))
         set-model-1 (fn [nm] (set-model-fn nm nil))
 
         set-trust-fn
@@ -764,7 +1059,20 @@
                 head (some-> (first toks) str str/lower-case)]
             (cond
               (= "reset" (str/lower-case tail))
-              (line! state "No session override to clear — grog runs the configured model. Use /model <n> or /model <name>.")
+              ;; A SESSION REALLY DOES HAVE ITS OWN MODEL NOW (2026-11-10), so
+              ;; "reset" has something to do: drop this tab back onto the
+              ;; machine-wide default. It used to answer "no session override to
+              ;; clear", which was true when every pick wrote grog.edn and false
+              ;; the moment picks became per-session.
+              (let [ms (model-status (session-model project) nil nil)]
+                (reset! (:model state) (:model ms))
+                (reset! (:model-label state) (:label ms))
+                (reset! (:provider state) (:provider ms))
+                (reset! (:url state) (:url ms))
+                (chat/publish! state (assoc ms :type :model))
+                (line! state (str "reset to the saved default: "
+                                  (or (:model ms) "(none configured)")
+                                  (when-let [u (:url ms)] (str " → " u)))))
 
               ;; the NAMED list is editable from the composer too, so the console
               ;; and the Models dialog cannot drift: `/model new <endpoint>` builds
@@ -818,29 +1126,36 @@
                   ;; set-model-fn persists the pick, updates the session state and
                   ;; pushes the recents entry. `source` is nil: the id carries its
                   ;; own provider, or keeps the configured transport.
+                  ;;
+                  ;; No `:global` is passed, and none is needed — the pick and the
+                  ;; write are the same thing now (there is no project manifest to
+                  ;; write instead).
                   (set-model-fn (:model c) nil
                                 (cond-> {}
-                                  (:url c) (assoc :url (:url c))
-                                  ;; a numbered recent or a NAMED model was, by
-                                  ;; definition, a deliberate choice — write it
-                                  ;; globally so it survives a project switch.
-                                  (or (:from-recent? c) (:named? c)) (assoc :global true)))))))))
-
-        disconnect-fn!
-        (fn []
-          (when-let [c @!mcp] (try (mcp/stop! c) (catch Throwable _ nil)))
-          (reset! !mcp nil)
-          (reset! connected false)
-          (session/release! project)
-          (swap! !sessions dissoc id)
-          (when-not @!shutting-down
-            (try (projects/write-last-used! project) (catch Throwable _ nil)))
-          nil)
+                                  (:url c) (assoc :url (:url c))))))))))
 
         sess-map
         {:id id :project project :state state :queue queue
          :approvals !approvals :questions !questions :steer !steer :messages !messages
-         :connect! connect-fn! :disconnect! disconnect-fn! :stop! stop-fn!
+         ;; the metadata the SESSIONS LIST renders. Exposed as atoms (not values)
+         ;; so the list can read a live session's row without touching the file:
+         ;; a live row must be at least as informative as a parked one, or the
+         ;; list gets worse the more of your work is actually running.
+         :last-user !last-user :last-assistant !last-assistant
+         :turns !turns :created-at !created-at
+         :connect! connect-fn! :detach! detach-fn! :destroy! destroy-fn!
+         ;; `:stop!` IS THE STOP BUTTON. It is not bookkeeping to be tidied away:
+         ;; `LoopClient.stop!` calls `((:stop! s))`, and if this key is absent that
+         ;; is `(nil)` — an NPE with the message "Cannot invoke
+         ;; clojure.lang.IFn.invoke()", surfaced to the user as "[grog] stop
+         ;; failed" on every click. The rewrite of this map (session metadata for
+         ;; the sessions list) dropped it, and no test covered the map's SHAPE —
+         ;; `stop-cancel-test.clj` drives `stop-fn!` directly, which is precisely
+         ;; the layer below the broken one. See section 9 of that file.
+         :stop! stop-fn!
+         :persist! persist! :record-status record-status :running? running?
+         ;; the auto-park inputs — see `grog.auto-park/parkable?`
+         :last-active !last-active :watchers !watchers :touch! touch!
          :set-model! set-model-fn :set-trust! set-trust-fn}]
     (.start (chat/chat-worker! state queue
                                {:send send-fn
@@ -855,19 +1170,113 @@
 (defrecord LoopClient []
   client/Client
   (open [_ opts]
-    (let [s (make-session! opts)]
-      (swap! !sessions assoc (:id s) s)
-      {:id (:id s) :project (:project s) :state (:state s)}))
+    ;; REUSE, DO NOT DUPLICATE. Before this, every `open` on a project already
+    ;; held minted a SECOND session for it (`server.clj` had to dedupe by project
+    ;; name to hide that), and a client that reconnected got a fresh, empty
+    ;; conversation. A project's live session is found, not remade.
+    (if-let [existing (some #(when (= (str (:project %)) (str (:project opts)))
+                               %)
+                            (vals @!sessions))]
+      {:id (:id existing) :project (:project existing) :state (:state existing)
+       :reused? true}
+      (let [s (make-session! opts)]
+        (swap! !sessions assoc (:id s) s)
+        ;; a new session is on disk from the moment it exists, so the sessions
+        ;; list is never missing one that is actually running
+        (try ((:persist! s)) (catch Throwable _ nil))
+        {:id (:id s) :project (:project s) :state (:state s)})))
+
+  ;; CLOSE = DETACH. The record stays: closing a tab is "I am done looking at
+  ;; this", and until now it was a quiet destroy that also leaked the worker
+  ;; thread. Removing the file is `destroy`, and only `destroy`.
   (close [_ id]
-    (when-let [s (get @!sessions id)] ((:disconnect! s))))
-  (sessions [_]
-    (mapv (fn [s] (assoc (chat/snapshot (:state s)) :id (:id s))) (vals @!sessions)))
-  (session [_ id]
     (when-let [s (get @!sessions id)]
-      (assoc (chat/snapshot (:state s)) :id (:id s))))
+      ((:detach! s) :client-close)
+      (swap! !sessions dissoc id)
+      (when-not @!shutting-down
+        (try (projects/write-last-used! (:project s)) (catch Throwable _ nil))))
+    nil)
+
+  (destroy [_ id]
+    (when-let [s (get @!sessions id)]
+      ((:destroy! s))
+      (swap! !sessions dissoc id))
+    ;; a parked session has no entry in memory, so kill the file directly
+    (when-not (get @!sessions id)
+      (when-let [rec (session-store/find-record id)]
+        (session-store/delete! (:project rec) id)))
+    nil)
+
+  (resume [_ id]
+    (let [rec (session-store/find-record id)]
+      (when-not rec
+        (throw (ex-info (str "no saved session " id) {:id id})))
+      (if-let [live (get @!sessions id)]
+        ;; already awake in this process: say so rather than loading a second copy
+        {:id (:id live) :project (:project live) :state (:state live) :reused? true}
+        (let [s (make-session! {:project (:project rec) :resume-record rec})]
+          (swap! !sessions assoc (:id s) s)
+          ((:persist! s))
+          {:id (:id s) :project (:project s) :state (:state s) :resumed? true}))))
+
+  ;; EVERY session this spine knows: the live ones (state derived from the live
+  ;; atoms) merged with the parked records on disk (state derived, and checked
+  ;; against the writing process — see `session-store/observed-state`).
+  (sessions [_]
+    (let [live (into {} (map (fn [[id s]]
+                               (let [snap (chat/snapshot (:state s))]
+                                 [id (cond-> (select-keys snap [:model :model-label :provider
+                                                                :trust :usage])
+                                       true       (assoc :id id
+                                                         :project (:project s)
+                                                         :state (name ((:record-status s)))
+                                                         :live? true
+                                                         :messages-count (count @(:messages s))
+                                                         :turns (long @(:turns s))
+                                                         :created-at @(:created-at s)
+                                                         :updated-at (System/currentTimeMillis)
+                                                         :last-user @(:last-user s)
+                                                         :last-assistant @(:last-assistant s)))]))
+                             @!sessions))
+          parked (->> (session-store/list-all)
+                      (remove (fn [r] (contains? live (str (:id r)))))
+                      (map (fn [r] (assoc (session-store/summarize r false)
+                                          :live? false))))]
+      (into (vec parked) (vals live))))
+
+  (session [_ id]
+    (if-let [s (get @!sessions id)]
+      (assoc (chat/snapshot (:state s)) :id id :state (name ((:record-status s))))
+      (when-let [rec (session-store/find-record id)]
+        (session-store/summarize rec false))))
+
+  ;; the conversation of a session that is NOT awake — what a fresh client needs
+  ;; to paint a tab it just attached to (an asleep session cannot be
+  ;; subscribed to: there is no subscriber set until it is resumed).
+  (history [_ id]
+    (if-let [s (get @!sessions id)]
+      (vec @(:messages s))
+      (some-> (session-store/find-record id) session-store/messages)))
+
+  ;; PARK: a session that is not doing anything can be unloaded from memory.
+  ;; Refused (not silently ignored) while a turn runs or a human is being waited
+  ;; on — parking those would either kill work in flight or lose the question.
+  (park [_ id]
+    (if-let [s (get @!sessions id)]
+      (let [st ((:record-status s))]
+        (if (or (= :running st) (= :needs-input st))
+          {:ok false :id id :state (name st)
+           :error (if (= :running st)
+                    "a turn is running in this session — stop it, or wait"
+                    "this session is waiting on an answer — answer it, or stop the turn")}
+          (do ((:detach! s) :park)
+              (swap! !sessions dissoc id)
+              {:ok true :id id :state "parked"})))
+      ;; already parked: idle re-park, not an error
+      {:ok true :id id :state "parked" :already? true}))
+
   (connect! [_ id] ((:connect! (sess id))))
-  (disconnect! [_ id]
-    (if-let [s (get @!sessions id)] ((:disconnect! s)) nil))
+  (disconnect! [this id] (client/close this id))
   (prompt! [_ id text]
     (.put ^LinkedBlockingQueue (:queue (sess id)) {:text (str text)}))
   (prompt! [_ id text contexts]
@@ -878,7 +1287,17 @@
     (let [s (sess id)]
       (swap! (:steer s) conj (str text))
       (line! (:state s) (str "[steer] " (str text)))))
-  (stop! [_ id] ((:stop! (sess id))))
+  ;; TOLERANT, like `answer!` below and for the same reason: a Stop is a human
+  ;; pressing a button on a tab, and the session behind that tab may be gone —
+  ;; auto-parked down to a record on disk, or closed by another client. `sess`
+  ;; THROWS ("unknown session") on exactly that, which the renderer turns into
+  ;; "stop failed" on the status line. But there is nothing to fail: a session
+  ;; that is not in memory has no turn in flight, so it is already stopped. A
+  ;; stop that reports an error when it has in fact succeeded is how the button
+  ;; earned its reputation.
+  (stop! [_ id]
+    (when-let [s (get @!sessions id)]
+      ((:stop! s))))
   (answer! [_ id {:keys [approval-id decision]}]
     (when-let [s (get @!sessions id)]
       ;; tolerant: a closed tab or a double click must never blow up a turn
@@ -888,10 +1307,87 @@
   (set-model! [_ id model source] ((:set-model! (sess id)) model source))
   (set-model! [_ id model source opts] ((:set-model! (sess id)) model source opts))
   (set-trust! [_ id on?] ((:set-trust! (sess id)) on?))
+  ;; A SUBSCRIBER IS NOT A WATCHER — see `!watchers`. The spine subscribes to
+  ;; every session it opens, so counting subscribers here would report a
+  ;; permanently-watched session and disable auto-park entirely (which is exactly
+  ;; what the first version did). Watching is its own RPC.
   (subscribe! [_ id f] (chat/subscribe! (:state (sess id)) f))
-  (unsubscribe! [_ id f] (chat/unsubscribe! (:state (sess id)) f)))
+  (unsubscribe! [_ id f]
+    (when-let [s (get @!sessions id)]
+      (chat/unsubscribe! (:state s) f)))
+
+  ;; A PARKED SESSION CANNOT BE WATCHED — there is no live state to watch, and the
+  ;; conversation is on disk. `watch` on an unknown id therefore says 0 rather
+  ;; than throwing: a client switching tabs while the reaper is parking must not
+  ;; take the UI down over a race it cannot lose gracefully.
+  (watch! [_ id]
+    (if-let [s (get @!sessions id)]
+      (do (swap! (:watchers s) inc)
+          (when-let [t (:touch! s)] (t))
+          (long @(:watchers s)))
+      0))
+
+  (unwatch! [_ id]
+    (if-let [s (get @!sessions id)]
+      (do (swap! (:watchers s) (fn [n] (max 0 (dec (long (or n 0))))))
+          (long @(:watchers s)))
+      0)))
 
 (defn install!
   "Install this adapter as the active `grog.client` implementation."
   []
   (client/set-impl! (->LoopClient)))
+
+(defn live?
+  "Is `id` an AWAKE session in this process? The question `revive!` needs to ask
+  before deciding a session is only asleep.
+
+  A parked session has a record on disk and no entry in `!sessions`, so this is
+  exactly the live/parked distinction — the same one `:live?` reports in
+  `sessions`, read directly instead of by scanning the whole list."
+  [id]
+  (contains? @!sessions id))
+
+(defn live-sessions
+  "Every live session in this spine, as the maps the auto-park reaper reads
+  (`:id :record-status :last-active :watchers`). A snapshot copy, so a reaper
+  tick cannot hold a lock while a turn runs.
+
+  Deliberately NOT `client/sessions`: that one merges in the parked records from
+  disk, which the reaper has no business walking on every tick."
+  []
+  (mapv (fn [[id s]]
+          {:id id
+           :project (:project s)
+           :record-status (:record-status s)
+           :last-active (some-> (:last-active s) deref)
+           :watchers (long (or (some-> (:watchers s) deref) 0))
+           :running? (some-> (:running? s) deref boolean)})
+        @!sessions))
+
+(defn park-session!
+  "Park one session by id — the seam the auto-park reaper calls. Returns the
+  same shape `client/park!` does, so a refusal is visible rather than assumed.
+
+  It must NOT construct a fresh `LoopClient` and call through it: the record
+  delegates to `(park (need) id)`, `need` installs/returns the ACTIVE adapter,
+  and a reaper running inside a spine that installed a different one would take
+  a different path (and, when it is the same, the extra indirection is pure
+  risk). Hit the session map directly — this fn is IN the adapter."
+  [id]
+  (let [s (get @!sessions id)]
+    (cond
+      (nil? s) {:ok true :id id :state "parked" :already? true}
+
+      (let [st ((:record-status s))] (or (= :running st) (= :needs-input st)))
+      (let [st ((:record-status s))]
+        {:ok false :id id :state (name st)
+         :error (if (= :running st)
+                  "a turn is running in this session — stop it, or wait"
+                  "this session is waiting on an answer — answer it, or stop the turn")})
+
+      :else
+      (do ((:detach! s) :auto-park)
+          (swap! !sessions dissoc id)
+          {:ok true :id id :state "parked"}))))
+

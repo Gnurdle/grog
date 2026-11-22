@@ -32,10 +32,10 @@ The location is **platform-aware** and can be overridden with **`GROG_CONFIG_HOM
 | All (Linux / macOS / Windows) | `${XDG_CONFIG_HOME:-~/.config}/grog/grog.edn` → usually `~/.config/grog/grog.edn` (Windows: `C:\Users\you\.config\grog\grog.edn`) |
 | Any (override) | `$GROG_CONFIG_HOME/grog.edn` |
 
-> **Windows:** grog uses `~/.config/grog` (same as ECA's own `~/.config/eca`).
+> **Windows:** grog uses `~/.config/grog` (the same path shape on every OS).
 
-Generated files (ECA config, IMAP/Odoo metadata, approved-tools) live **in the
-same config home directory**, so moving to a new machine is "copy one folder +
+Generated files (IMAP/Odoo/GitLab metadata, approved-tools, per-project memory,
+the endpoint) live **in the same config home directory**, so moving to a new machine is "copy one folder +
 set one env var". Secret VALUES are not there — they live in the OS keyring.
 
 > `~/.config/grog/grog.edn` is honored even when `$GROG_CONFIG_HOME` points
@@ -89,9 +89,8 @@ welcome back. It never displaces your own work.
 
 The bootstrap page shows again on any fresh config home, and it reports *grog's*
 readiness only: the "three steps" retire once **grog** has its own key (or points
-at a local endpoint). A key that lives only in ECA's own config does **not** count —
-onboarding exists to set up *grog's* secret store, so a fresh grog still walks you
-through it even if an inherited ECA key could reach a model.
+at a local endpoint). grog reads `LLM_API_KEY` from its own keyring and nothing
+else, so an inherited key from some other tool does not count.
 
 > Guided setup is much easier with a capable model. On a small local model, expect
 > to lean on `grog doctor` and the docs rather than the model's reasoning. The
@@ -342,10 +341,30 @@ A **recents** shortlist sits under the named list: models you ran but never name
 each carrying its own endpoint. Picking one switches the transport with it; save
 it as a name to keep it.
 
-> A named model lives in `grog.edn` under `:llm :choices`, so the console, the
-> GUI and a `project.edn` `:model` pin all read the same record. A project that
-> pins its own model says so in the dialog — picking a name there changes the
-> global default, not that project's pin.
+> A named model lives in `grog.edn` under `:llm :choices`, so the console and the
+> GUI read the same record. There is **one model per machine**: a pick in the
+> Models dialog changes what every project runs. (An older grog let a `project.edn`
+> `:model` pin a project to its own model; that key is now ignored — delete it if
+> you find one.)
+
+### 4.8 The send key — Enter, or Ctrl+Enter
+
+The composer ships with **Ctrl+Enter** sending and **Enter** inserting a newline,
+which suits a box you paste stack traces and multi-paragraph prompts into. If you
+would rather have the one-line chat habit, **⚙ Settings → send key** has one
+checkbox: tick it and the roles swap — **Enter** sends, **Ctrl+Enter** is a
+newline.
+
+Three things worth knowing:
+
+- **Shift+Enter is always a newline**, in both modes. It is the escape hatch that
+  makes either setting safe to hold down.
+- **The hints follow the setting.** The composer's placeholder, the hint line
+  under it, `/help` and the onboarding step all name the key that actually sends,
+  so they cannot tell you to press something that no longer works.
+- **It is saved locally**, per client — like the font size and per-message-type
+  styling, because "how this window's keyboard behaves" is a property of the
+  window, not of the machine's config.
 
 ---
 
@@ -367,14 +386,10 @@ it as a name to keep it.
   Storage) is kept in `%LOCALAPPDATA%\grog` — **Local** AppData, not Roaming, so
   it never bloats a roaming/domain profile. This is not grog's config; that
   stays in `~/.config/grog`.
-- **If the chat shows `ECA connect failed`**: grog resolves the `eca` binary
-  **at every launch** — `:eca :binary` (if set), else PATH, else
-  `~/.vscode/extensions` (`editor-code-assistant.eca-*`, the VS Code extension),
-  else scoop shims, npm global, and last the installer's own copy in
-  `%LOCALAPPDATA%\eca`. An ECA you install later is therefore picked up on the
-  next launch, and the installer never downloads a second copy when one is
-  already present. If it's somewhere else, set `:eca :binary` to the full path
-  (e.g. `C:\Users\you\scoop\shims\eca.exe`).
+- **The backend is the spine**: the client attaches to a running spine, or spawns
+  one. If the window says no spine is listening, start one
+  (`scripts/grog-server --daemon`, or the systemd user unit) or unset
+  `GROG_SPINE_NO_SPAWN`. grog no longer launches ECA.
 - **Secret backend**: Windows Credential Manager.
 - **Tip**: set `GROG_CONFIG_HOME` once in the user environment if you'd rather
   keep config in a single folder you copy around.
@@ -392,17 +407,12 @@ it as a name to keep it.
 
 ## 6. Advanced: env-var interpolation
 
-You can reference environment variables inside `grog.edn` values with
-`${NAME}` or `${NAME:-default}`:
+The **MCP server instance files** (Odoo/GitLab/IMAP) support `${NAME}` /
+`${NAME:-default}` interpolation, and a leading `~` expands to home.
 
-```clojure
-{:llm {:url "https://openrouter.ai/api/v1"
-       :model "openrouter/deepseek/deepseek-v4-flash-0731"
-       :api-key "${OPENROUTER_API_KEY}"}}
-```
-
-This is a convenient alternative to `/secret`, especially for scripts/CI. It
-works for the `:llm` block and MCP/Odoo/IMAP environment config.
+There is **no `${ENV}` interpolation in the `:llm` block** — `:llm` has no
+`:api-key` field at all. Put the key in the OS keyring with
+`/secret set LLM_API_KEY <key>`.
 
 > Prefer `/secret` for interactive machines — it avoids the key sitting in yet
 > another file and never prints it to logs.
@@ -416,13 +426,14 @@ works for the `:llm` block and MCP/Odoo/IMAP environment config.
 | "grog: LLM request failed: connection refused" | Is your local server running? Is `:llm :url` correct (`http://localhost:11434/v1`)? |
 | A local server on a non-default port is not reached | Put the port in its URL — `/provider strata 8081`, or edit the model's **url** field in the Models dialog (§4.6). The catalogue only knows each kind's default port. |
 | Two local servers of the same kind (two Strata launches) | Give each one its own URL/port; the status line then reads `strata:8081` so you can tell which one you are on. |
-| 401 Unauthorized | Missing/incorrect key. `/secret set LLM_API_KEY …` or set `:api-key`, then restart. |
+| 401 Unauthorized | Missing/incorrect key. `/secret set LLM_API_KEY …`, then restart. |
 | "No API key found" in failure hint | Same as above. |
 | "OS keyring did not respond within 4s" | On Linux: ensure a Secret Service is running and unlocked; `/secret` reports the keyring unreachable until it is. |
 | `with_api_key` says "secret not set in store" | Store it with `/secret set <ACCOUNT> …` and confirm the account is in `:with-api-key :allowed-secrets`. |
 | Config changes "not applied" | grog reads config at startup. After editing `grog.edn`, restart (or use `/soul reload` where applicable). |
 | Windows: no config found | Your user `grog.edn` should be under `C:\Users\you\.config\grog\` (not AppData). |
 | Where are my secrets? | Only in the OS keyring — `/secret backend` reports it; values are never written to a file. |
+| **"This UI is out of date"** / *wire protocol mismatch* | The desktop app and the grog spine are different builds. This is deliberate: a mismatched pair is refused rather than served, because the answers would mean something else. Run `bb dist`, then relaunch the app (or, if the sheet says the **spine** is stale, restart `grog-server`). Nothing behind the sheet works, and it will not "reconnect" — a protocol mismatch never recovers on its own. |
 | Where's my client log? | `<base>.<pid>.log` — base is `$GROG_LOG` else `~/grog` (`%USERPROFILE%\grog`). The newest file is the running instance; the client prints its path at startup (`[grog-client] log file: …`). |
 
 ---
@@ -457,7 +468,7 @@ In your config home (every OS: `~/.config/grog` — Windows is the same):
 |---|---|
 | `grog.edn` | your config (user-level) |
 | `secret-ledger.edn` | names of secrets **grog itself wrote** (never values) — lets `/reset` remove exactly those |
-| `eca-config.generated.json` | merged ECA config (JSON — consumed by the ECA binary, which parses JSON) |
+| `eca-config.generated.json` | merged MCP-host config (JSON) — **legacy**, produced for external MCP hosts; grog's own loop does not read it |
 | `odoo-instances.edn` / `imap-accounts.edn` | MCP metadata for Odoo/IMAP servers (EDN; `.json` also read) |
 | `approved-tools.edn` | permanently-allowed tool names |
 

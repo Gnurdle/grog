@@ -785,12 +785,12 @@
                                   " top-level keys=" (count base)
                                   " providers=" (count (:providers base {}))
                                   " defaultModel=" (pr-str (:defaultModel base)))))
-         ;; PER PROJECT: a project's own `:model` (project.edn) beats the global
-         ;; default, so each project can run a different model and the generated
-         ;; config reflects it.
-         proj-model (projects/project-model project)
-         raw-model (or proj-model
-                       (config/eca-model)
+         ;; ONE MODEL FOR THE MACHINE (2026-11-09). A project's own `:model` used
+         ;; to beat the global default here, which made the generated config
+         ;; disagree with the Models dialog (the dialog writes the global). The
+         ;; global is now the only source; a stale `:model` in an old manifest is
+         ;; ignored.
+         raw-model (or (config/eca-model)
                        (when-let [m (:defaultModel base)] m))
          ;; ECA resolves models as `provider/name`, so the default model must be
          ;; provider-qualified (`ollama/…`, `openrouter/…`). A bare local id such
@@ -803,7 +803,7 @@
          ;; provider's name (`deepseek/deepseek-v4.1-flash`) is not read as a
          ;; provider of that name. The catalog that would otherwise disambiguate
          ;; it only arrives once ECA is already running.
-         src (when (or proj-model (config/eca-model-source))
+         src (when (config/eca-model-source)
                (models/provider-prefix-for-url llm-url))
          model (models/qualify-eca-model raw-model src llm-url)
          _ (eca-config-debug! "raw model=" (pr-str raw-model)

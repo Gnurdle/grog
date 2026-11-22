@@ -3,11 +3,18 @@
 ;;
 ;;   bb scripts/build_dist.clj [--target windows|linux|all] [--skip-jars]
 ;;                             [--skip-web] [--no-package] [--bundle]
-;;                             [--version X.Y.Z]
+;;                             [--version X.Y.Z] [--no-prune]
 ;;
 ;; The installers ship NO speech model: voice input needs whisper.cpp's engine
 ;; (the user's package manager) plus a ggml model the user supplies — see
 ;; models/README.md for where the client looks for one.
+;;
+;; RETENTION IS PART OF THE BUILD. Every run prunes ./dist down to the newest
+;; `keep-versions` (2) releases — an old version is reproducible from its tag, and
+;; a full artifact set is ~780 MB, so an unpruned dist/ reaches tens of gigabytes
+;; on a workstation (it reached 4.0 GB here). `--no-prune` keeps everything. The
+;; version being built is always pinned into the window, so releasing an older
+;; version cannot delete its own output. See `prune-dist!`.
 ;;
 ;; --target defaults to `all` (--win nsis AND --linux) — a plain `bb dist`
 ;; builds the WHOLE release. It used to default to the host OS, so running it
@@ -478,6 +485,91 @@
           (say "  enable: (cd clients/web && npm install)   ; adds electron-builder")
           (say "  the bundle above is already runnable (the user runs npm install once)")))))
 
+(def ^:private keep-versions
+  "How many released VERSIONS to keep in ./dist. Two, because the useful question
+  `dist/` answers is almost never \"what did I ship in 0.4.3\" — it is \"what can I
+  install RIGHT NOW\", plus the one before it so a bad build can be rolled back
+  without a rebuild. Every extra version costs ~780 MB (installer + AppImage +
+  blockmap + tarball across both OSes), and an unbounded dist/ quietly becomes
+  tens of gigabytes on a workstation.
+
+  Old versions are cheap to reproduce (the tag is in git and `bb dist` rebuilds
+  them), so a version that falls out of this window is DELETED rather than
+  archived here. Keep it on the release page, which is what it is for."
+  2)
+
+(def ^:private artifact-version-re
+  "A dist entry belonging to a VERSION. Deliberately matches every non-current
+  naming electron-builder and this script use, so retention cannot silently stop
+  seeing a file and let it leak forever:
+
+    grog-0.4.6-setup.exe            grog-0.4.6-setup.exe.blockmap
+    grog-0.4.6-x86_64.AppImage      grog-0.4.6-x64.tar.gz
+    grog-0.4.6-x64.zip              grog-0.4.6-linux-x64.tar.gz
+    grog-0.4.6-1.2.3.x86_64.rpm     grog-0.4.6-amd64.deb
+    grog-0.4.6-manifest.edn
+
+  A LONGER VERSION MUST NOT BE READ AS A PREFIX OF A SHORTER ONE: `grog-0.4.60-…`
+  belongs to 0.4.60, not 0.4.6. It does not, because the version group is greedy
+  (`\\d+` takes the whole `60`) AND the tail must begin with `-` or `.` — so the
+  match cannot stop early at `0.4.6` and then treat `0` as the start of the tail.
+  Getting this wrong would let one version's prune delete another version's
+  files, which `dist-prune-test.clj` section 5 pins."
+  #"(?s)^grog-(\d+\.\d+\.\d+)(?:[-.].*)?$")
+
+(defn- version-key
+  "Sort key for a version string, numerically per component. A plain string sort
+  would put 0.4.10 before 0.4.9, which is exactly the pair most likely to be
+  adjacent when pruning."
+  [v]
+  (mapv #(long (parse-long %)) (str/split (str v) #"\.")))
+
+(defn- prune-dist!
+  "Delete every artifact in ./dist belonging to a version OUTSIDE the newest
+  `keep-versions`. Returns {:kept [..] :deleted [..]}.
+
+  THE CURRENT BUILD IS ALWAYS KEPT, even if it would sort out of the window —
+  `bb dist --version 0.3.0` on a tree where 0.4.6 is newest must not delete the
+  thing it was just asked to build. It counts as one of the kept versions, so the
+  window stays `keep-versions` wide in total.
+
+  Version-less entries (builder-debug.yml, the unpacked trees, a stray file) are
+  never touched: they are not releases, and `linux-unpacked`/`win-unpacked` are
+  reused by the next build (deleting them would just make the next `bb dist`
+  slower with no space reclaimed for long)."
+  [version]
+  (let [dist (fs/file root "dist")]
+    (if-not (fs/directory? dist)
+      {:kept [] :deleted []}
+      (let [entries (->> (fs/list-dir dist)
+                         (keep (fn [f]
+                                 (when (fs/regular-file? f)
+                                   (when-let [[_ v] (re-matches artifact-version-re
+                                                              (str (fs/file-name f)))]
+                                     {:file f :name (str (fs/file-name f)) :version v}))))
+                         vec)
+            versions (->> entries (map :version) set)
+            ;; newest first; the requested version is pinned into the window
+            ordered (->> versions
+                         (sort-by version-key)
+                         reverse
+                         (sort-by #(not= (str %) (str version))))  ;; stable: current first
+            keep-set (set (take keep-versions ordered))
+            doomed (remove #(contains? keep-set (:version %)) entries)]
+        (doseq [{:keys [file]} doomed]
+          (try (fs/delete-if-exists file)
+               (catch Exception e (say "  could not delete" (str file) "-" (.getMessage e)))))
+        {:kept (vec (sort (map str keep-set)))
+         :deleted (mapv :name doomed)}))))
+
+(defn- report-prune! [{:keys [kept deleted]}]
+  (when (seq deleted)
+    (say "")
+    (say (str "pruned " (count deleted) " old artifact(s) — keeping the newest "
+              keep-versions " versions" (when (seq kept) (str " (" (str/join ", " kept) ")"))))
+    (doseq [n deleted] (say "  -" n))))
+
+
 (defn -main [& args]
   (let [version (resolve-version args)
         ;; Default is BOTH installers. It used to default to the HOST os, so
@@ -536,7 +628,15 @@
                         " (" (count artifacts) ") in " (str dist) ":"))
               (doseq [a artifacts] (say "  " (fs/file-name a)))
               (say "  .exe -> Windows, .AppImage -> Linux"))
-          (say "done."))))))
+          (say "done."))
+        ;; RETENTION RUNS LAST, after the report, so the artifacts just built are
+        ;; listed before anything is deleted. It runs on EVERY build (including
+        ;; --no-package and --skip-jars) because the alternative — only pruning
+        ;; when someone remembers — is how the directory got to 3 GB. The current
+        ;; version is pinned into the window, so a build of an OLD version is
+        ;; never cleaned up by its own run.
+        (when-not (some #{"--no-prune"} args)
+          (report-prune! (prune-dist! version)))))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (apply -main *command-line-args*))

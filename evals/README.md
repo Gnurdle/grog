@@ -14,7 +14,7 @@ Distinguish it from what already exists:
 
 | | verifies | determinism | cost |
 |---|---|---|---|
-| unit tests (`clojure -M:test`, `scripts/*-test.clj`, CI's offline tests) | grog's **code** | deterministic | free |
+| unit tests (`scripts/*-test.clj`, `(cd grog_mcp && clojure -M:test)`, CI's offline tests) | grog's **code** | deterministic | free |
 | **evals** (here) | the **agent's behaviour** | pass *rate* over repeats | tokens |
 
 ## Run it
@@ -31,7 +31,7 @@ Flags: `--case ID` (repeatable) · `--engine grog|mock` · `--variant honest|che
 · `--runs N` · `--url/--model/--key` · `--strict` (non-zero exit on any required
 failure) · `--keep` (artifacts) · `--quiet`.
 
-Artifacts go to `/tmp/grog-evals/<case>-<stamp>/` (the scratch rule: nothing lands
+Artifacts go to `/tmp/grog-evals/<case>-<run#>/` (the scratch rule: nothing lands
 in the project tree), and the last summary is always written to
 `/tmp/grog-evals/last-run.edn`.
 

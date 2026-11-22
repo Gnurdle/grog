@@ -106,8 +106,8 @@
   `skill.edn` and/or `SKILL.md`). Those four are grog's own local toolbelt, enabled whenever
   `:skills :roots` is set; `/skills` lists them in chat, `/skills <id>` prints one. When you are
   running on the **agent loop** instead, the session tool is just **`skill`** — that loads one by
-  id (`skill` with no id lists them) — and the installed one-liners are injected into the system
-  prompt; there is no `save_skill` there, so a skill is written the plain way, as the two files
+  id (`skill` with no id lists them) — and the installed one-liners are NOT injected into the
+  system prompt (the loop's prompt is fixed; call the `skill` tool to see them). There is no `save_skill` there, so a skill is written the plain way, as the two files
   (`skill.edn` + `SKILL.md`) under the FIRST root, with `write_file`/`edit_file`. Never a note
   in the store *instead* of a skill when the thing is a reusable procedure. A one-off that stays
   a one-off is a capability you will rebuild from scratch next session. **Growing the toolset,

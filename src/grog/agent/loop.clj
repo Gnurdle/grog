@@ -52,7 +52,7 @@
 
 (def ^:private default-max-steps
   "UNCAP, BY DEFAULT. `nil` means the loop runs until the model returns text —
-  exactly what `config/chat-tool-loop-limit`'s docstring and README.md:87 promise
+  exactly what `config/chat-tool-loop-limit`'s docstring and README.md:53-55 promise
   ('unlimited by default … uncapped unless you set :cli :chat-tool-loop-limit').
 
   It used to be 12, and the client coerced an unset knob into it
@@ -551,13 +551,22 @@
               ;; smaller than the last, and bounded — and the retry is decided
               ;; OUTSIDE the catch, because `recur` may not cross a `try`.
               {:keys [text reasoning tool-calls malformed usage
-                      elapsed-ms first-frame-ms frames]}
+                      elapsed-ms first-frame-ms frames cancelled?]}
               (loop [attempt 1]
                 (let [outcome
                       (try
                         (transport/stream-chat! (assoc llm
                                                        :messages @!msgs
                                                        :tools step-tools
+                                                       ;; THE STOP BUTTON, FINALLY WIRED. Until this
+                                                       ;; line, `!cancel` was only read at the TOP of
+                                                       ;; the step loop — so a stop during a
+                                                       ;; completion changed nothing until the whole
+                                                       ;; generation had been streamed, paid for and
+                                                       ;; labelled cancelled. The transport now closes
+                                                       ;; the in-flight read and returns
+                                                       ;; `:cancelled? true` promptly.
+                                                       :cancel !cancel
                                                        :on-delta (fn [c] (emit {:kind :answer :text c}))
                                                        :on-reasoning (fn [c] (emit {:kind :thinking :text c}))))
                         (catch Throwable e
@@ -638,6 +647,14 @@
                                    (/ (double gen-ms) 1000.0))})))
           (doseq [m malformed]
             (emit {:kind :tool :text (str "[bad arguments] " (:why m) " raw=" (:raw m))}))
+          (if (true? cancelled?)
+            ;; A STEP THE USER STOPPED. `text` is the partial answer, and the client
+            ;; has already streamed it (`on-delta` fired as it arrived), so it is NOT
+            ;; re-emitted here and NOT returned as `:text` — a truncated answer must
+            ;; not be recorded or replayed as if the model had finished it. `:messages`
+            ;; is left untouched by this step for the same reason.
+            {:status :cancelled :messages @!msgs :steps (dec step) :tool-log @!log
+             :usage @!usage :loaded-tools (vec @!loaded)}
           (if (empty? tool-calls)
             (do (emit {:kind :usage :text (pr-str (or @!usage {}))})
                 ;; THE ANSWER IS PART OF THE CONVERSATION. `:messages` is what the
@@ -682,6 +699,14 @@
                                    (if (:invalid-json c) :reject (gate! (:name c) (:arguments c))))
                       {rtext :text rerr :error? rimg :image rattached :attached rdropped :dropped}
                       (cond
+                        ;; A STOP DURING THE TOOL PHASE. The step's tool calls are
+                        ;; already decided, but running them is ACTION on the user's
+                        ;; files and accounts — exactly what they pressed Stop to
+                        ;; prevent. Reported as not-run so the transcript says why.
+                        @!cancel
+                        {:text "tool call NOT RUN — the user stopped this turn. Do not retry it; wait for the next instruction."
+                         :error? true}
+
                         (= :refuse decision)
                         {:text (str "tool call REFUSED — this is identical call number " seen " to "
                                     (:name c) " this turn (same arguments). Repeating it will "
@@ -735,4 +760,4 @@
                                       {:type "image_url"
                                        :image_url {:url (str "data:" (:media_type rimg)
                                                              ";base64," (:base64 rimg))}}]}))))
-              (recur (inc step)))))))))
+              (recur (inc step))))))))))

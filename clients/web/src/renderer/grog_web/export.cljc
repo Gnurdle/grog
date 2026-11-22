@@ -122,6 +122,10 @@
       (:line :usage) (log-block run)
       :image    (image-block (first run))
       :snark    (str "<div class=\"snark\">" (esc (str/join "\n" (map :text run))) "</div>")
+      ;; THE MEASURED RATE. In the thinking colour, as its own block, matching the
+      ;; live transcript — an exported dump that quietly folded this into the
+      ;; answer (or into a tool log) would misrepresent where the prose ended.
+      :rate     (str "<div class=\"think rate\">" (esc (str/join "\n" (map :text run))) "</div>")
       :user     (str "<div class=\"turn user\"><span class=\"who\">user</span>"
                      "<div class=\"body md\">" (md-html (str/join "\n\n" (map :text run))) "</div></div>")
       :answer   (str "<div class=\"turn answer\"><span class=\"who\">grog</span>"

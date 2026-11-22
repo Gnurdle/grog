@@ -180,6 +180,7 @@
      :errors @errors
      :roots (vec (cfg/skills-roots))}))
 
+
 (defn- skill-body-text!
   [rec max-chars]
   (let [^File home (:skill-home rec)
@@ -193,6 +194,68 @@
           {:ok true :body combined :truncated false}
           {:ok true :body (subs combined 0 max-chars) :truncated true
            :truncated_from_chars n})))))
+
+;; ---------------------------------------------------------------------------
+;; The agent loop's loader
+;; ---------------------------------------------------------------------------
+
+(def ^:private prompt-body-max-chars
+  "Upper bound on a SKILL.md handed to the agent loop. A skill is instructions, not a
+  corpus; a 200k-char body would spend the whole context budget on one read."
+  20000)
+
+(defn render-skill-for-prompt
+  "The skill loader the AGENT LOOP resolves by name (`client/loop.clj`).
+
+  `id` blank/nil → a LISTING: `available skills: a, b, c`.
+  `id` given     → that skill's SKILL.md body, truncated.
+
+  RETURNS TEXT ALWAYS — never nil and never blank. This signature exists because the
+  loop has called `grog.skills/render-skill-for-prompt` since 0ee93df (2026-10-19) and
+  the var was never defined: `requiring-resolve` threw, the loop's `catch` swallowed
+  it, and every call fell through to a fallback that (a) told the agent no loader
+  existed and (b) printed an empty listing because `(map :id recs)` walked the RESULT
+  MAP instead of its `:by-id` values. Both branches were broken and nothing tested
+  them, so a nine-day-old dead loader shipped twice (v0.4, v0.4.9). A loader that
+  answers nil is indistinguishable from a missing one; a loader that answers nothing is
+  a lie the model cannot detect. So: always text, and the text says what went wrong.
+
+  Distinguish the DIAGNOSTIC cases by message, so an agent can act on them:
+    - no skills configured    → says so (the `:skills :roots` list is empty)
+    - discovered none         → says so (roots exist, nothing found)
+    - no such id              → lists what IS available, rather than just refusing
+    - unreadable skill        → names the skill and the read error"
+  [id]
+  (if-not (cfg/skills-configured?)
+    "skills are not configured (no :skills :roots in grog.edn) — nothing to load"
+    (let [{:keys [by-id errors]} (discover-skill-records!)
+          ids (sort (map :id (vals by-id)))
+          ;; An id arrives from the MODEL, and that means it can be a keyword, a
+          ;; string, or even a quoted string. `(str :alpha)` is ":alpha", which
+          ;; silently misses a real skill called `alpha` — the same class of
+          ;; near-miss as the `~` path that resolved to a bogus directory
+          ;; (grog.skills/resolve-skill-path!). So normalise instead of str-ing.
+          wanted (when-not (str/blank? (str id))
+                   (-> (str id) (str/replace #"^:" "") (str/replace #"^\"|\"$" "") str/trim))]
+      (if-not wanted
+        (if (seq ids)
+          (str "available skills: " (str/join ", " ids)
+               (when (seq errors)
+                 (str " (" (count errors) " path(s) failed to load; list_skills has :errors)")))
+          (str "no skills discovered under :skills :roots "
+               (pr-str (:roots (discover-skill-records!)))))
+        (if-let [rec (get by-id wanted)]
+          (let [{:keys [body error]} (skill-body-text! rec prompt-body-max-chars)]
+            (if (seq body)
+              body
+              (str "skill " (pr-str wanted) " exists but could not be read: "
+                   (or error "unknown error")
+                   " — the directory or SKILL.md is missing/empty")))
+          (str "no such skill: " (pr-str wanted)
+               (if (seq ids)
+                 (str " — available: " (str/join ", " ids))
+                 " — no skills are discoverable at all")))))))
+
 
 (defn list-skills-tool-spec []
   {:type "function"

@@ -40,4 +40,10 @@ contextBridge.exposeInMainWorld("grogAPI", {
   // dump the whole session to a standalone .html (renderer builds it, main
   // writes ~/grog-sessions/… and opens it)
   exportHtml: (payload) => ipcRenderer.invoke("grog:export-html", payload),
+  // EXIT. Closing the last tab means the app is done, not that the app should
+  // refuse — so the renderer asks for the window to close and lets
+  // `window-all-closed` run the one teardown (`shutdown()`), which is where the
+  // spine ownership rule lives. Deliberately NOT `app.quit()` from the renderer:
+  // a second exit path is a second place to leak (or kill) a spine.
+  quit: () => ipcRenderer.invoke("grog:quit"),
 });

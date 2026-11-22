@@ -36,16 +36,18 @@ example can confuse the runtime — delete them from `~/.config/grog` instead:
 
 - Location: `${XDG_CONFIG_HOME:-~/.config}/grog/grog.edn` on every OS
   (Windows uses the same `~/.config/grog`), or override with `$GROG_CONFIG_HOME`.
-- Merge order, later wins: classpath `resources/grog.edn` → config-home
-  `grog.edn` → legacy `~/.config/grog/grog.edn`. There is no `./grog.edn`
-  (run-dir) layer — nothing may override the user's config.
+- Merge order, later wins: classpath `resources/grog.edn` → legacy
+  `~/.config/grog/grog.edn` → **config-home `grog.edn`**. The config home
+  WINS (the legacy file is skipped when it is the same file). There is no
+  `./grog.edn` (run-dir) layer — nothing may override the user's config.
 
 ## Notes
 
 - Secrets live **only in the OS keyring** (`/secret set <ACCOUNT> <value>`) — a
   secret VALUE is never written to a config file.
 - File paths support a leading `~` (home-relative) in most servers, and
-  `${ENV}` / `${ENV:-default}` interpolation in many EDN fields.
+  `${ENV}` / `${ENV:-default}` interpolation in **the MCP server instance files**
+  (odoo/gitlab/imap). In grog core it applies only to `:eca :binary`.
 - After changing any server config, **restart grog** (MCP tool lists and config
   are snapshotted at session start).
 
@@ -80,7 +82,7 @@ same file — add a key when you need it.
                          :api-key nil}}}    ; named alternate endpoints
 
 ;; --- ECA (the agent) ---
-:binary "C:\\Users\\you\\scoop\\shims\\eca.exe"   ; if `eca` isn't on PATH
+:eca {:binary "C:\\Users\\you\\scoop\\shims\\eca.exe"}  ; legacy: only if you run ECA
 :eca {:model "openrouter/deepseek/deepseek-v4.1-flash"}
 ;;   ^ OPTIONAL — there is ONE model by default (:llm :model), used by both
 ;;     grog's own calls and the agent. Set :eca :model only to run the AGENT on

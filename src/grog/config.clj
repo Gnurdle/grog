@@ -163,23 +163,45 @@
                  (secrets/refresh-known-accounts! c)
                  c)))))
 
-(defonce ^:private !llm-override (atom nil))
+(def ^:dynamic *llm-override*
+  "The `:llm` override for the CURRENT session only.
+
+  It used to be a `defonce` atom described as \"session-scoped\" — while being one
+  process-wide cell. So `/model` in one session changed what every session in that
+  process resolved, including a turn already running on another thread: the same
+  crosstalk the GUI had, in the console. A dynamic var is scoped by the binding,
+  so a session's override reaches its own turns and nothing else.
+
+  `nil` = no override; the file-based `:llm` config is the whole answer. Bind it
+  around a session's work — `(binding [*llm-override* {:model … :url …}] …)` —
+  rather than setting it and hoping nothing else reads it."
+  nil)
 
 (defn set-llm-override!
-  "Apply a session-scoped override map on top of the file-based `:llm` config.
-   Use `(clear-llm-override!)` to revert to the on-disk config."
+  "Set the CURRENT session's `:llm` override (see `*llm-override*`).
+
+  This mutates the dynamic binding in force, so it affects only the session whose
+  thread is bound to it. Called from outside a `binding` it throws rather than
+  silently writing a global — a no-op that looks like a switch is exactly the bug
+  this replaced."
   [m]
-  (reset! !llm-override m))
+  (when-not (thread-bound? #'*llm-override*)
+    (throw (ex-info (str "set-llm-override!: no session binding in force — bind "
+                         "*llm-override* around this session's work so one session's "
+                         "model choice cannot leak into another")
+                    {:override m})))
+  (set! *llm-override* m))
 
 (defn clear-llm-override!
-  "Remove any session-scoped `:llm` override set by `/model`."
+  "Clear the CURRENT session's `:llm` override."
   []
-  (reset! !llm-override nil))
+  (when (thread-bound? #'*llm-override*)
+    (set! *llm-override* nil)))
 
 (defn effective-llm-cfg
-  "File-based `:llm` config deep-merged with any session override."
+  "File-based `:llm` config deep-merged with THIS session's override."
   []
-  (deep-merge (get-in (grog) [:llm] {}) (or @!llm-override {})))
+  (deep-merge (get-in (grog) [:llm] {}) (or *llm-override* {})))
 
 (defn repo-root
   "The grog project/repo root (where deps.edn, SOUL.md, skills/ etc. live).

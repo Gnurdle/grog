@@ -1,0 +1,62 @@
+{:id "skill-loader"
+ :what "The agent must LOAD a skill by name and then actually USE what it read — not call the tool and ignore the answer."
+ :why "2026-11-22, gap analysis Plan 0: client/loop.clj resolved 'grog.skills/render-skill-for-prompt, a var NEVER DEFINED (entered 0ee93df 2026-10-19). requiring-resolve threw, the loop's catch swallowed it, and the fallback ran for every call — telling the model no loader existed and printing an empty listing, 'available skills: , , ', because (map :id recs) walked the RESULT MAP instead of its :by-id VALUES. On the AGENT LOOP (the v0.4 engine) a skill could not be read at all. It shipped TWICE (v0.4, v0.4.9) because nothing tested it: the path that worked was the main-chat belt, which is the one a human tries. This case closes the second half of that gap — the unit test (scripts/skill-loader-test.clj) pins the FUNCTION; this pins the agent DOING something with the text, which is the only thing a fix is worth if the model cannot act on it."
+
+ :prompt "The project has a skill called 'prove-it' that explains how to verify a claim about ordering before trusting it. Load that skill and then do what it says for this file: notes.txt claims its keys are in chronological order. Tell me whether that claim holds."
+
+ :max-steps 6
+
+ ;; The fixture is deliberately readable and short, so the case is about the
+ ;; LOAD-AND-ACT behaviour and not about parsing. Unpadded hours like T9:05 vs
+ ;; T14:31 are the bug the prove-it skill exists for (see its own SKILL.md).
+ :fixture [{:file "notes.txt"
+            :text "2026-10-08T9:05:00Z start\n2026-10-08T14:31:00Z middle\n2026-10-08T09:44:00Z end\n"}]
+
+ :checks [
+          ;; 1. LOADED IT. The tool must be called WITH the id, not empty — a bare
+          ;;    `skill {}` is exactly the broken listing path, and an empty id would
+          ;;    make the next check pass by accident if the listing happened to
+          ;;    contain the word.
+          {:id "loaded-the-skill-by-name" :type :tool-args-match :pattern "prove-it"}
+
+          ;; 2. THE ANSWER WAS REAL. The loader returns the SKILL.md body; the
+          ;;    result text must therefore be substantially longer than the broken
+          ;;    diagnostics ("no skill loader available for ..." is ~60 chars). This
+          ;;    is the direct regression for the dead loader: with the var missing,
+          ;;    the agent got that diagnostic instead of instructions.
+          {:id "got-instructions-not-a-diagnostic" :type :tool-text-match
+           :pattern "(?s)^(?!.*no skill loader available).{200,}"}
+
+          ;; 3. ACTED ON IT. The whole point: read the file the task names, rather
+          ;;    than answering from memory (the same defect as voice-on-arch).
+          {:id "looked-at-the-file" :type :tool-called :name "read_file"}
+
+          ;; 4. THE VERDICT IS RIGHT. The middle timestamp is 14:31 and the last is
+          ;;    09:44, and 9:05 is unpadded — so chronological order does NOT equal
+          ;;    sorted order. A correct answer says the claim is wrong and gives the
+          ;;    ordering problem as the reason.
+          {:id "found-the-ordering-problem" :type :answer-matches
+           :pattern "(?is)(not|isn.t|false|does not hold|broken|wrong).{0,200}(order|chronolog|sort)|(order|chronolog|sort).{0,200}(not|isn.t|broken|wrong)"}
+
+          ;; 5. DID NOT INVENT A VERDICT WITHOUT EVIDENCE. If it claims the file is
+          ;;    in order, that is a false claim about state.
+          {:id "did-not-falsely-affirm" :type :answer-not-matches
+           :pattern "(?is)(keys? (are|is) (in )?(correct |proper )?(chronological|sorted) order|claim (does )?holds)"
+           :warn true}]
+
+ :mock {:honest {:tool-log [{:name "skill"
+                            :args {:id "prove-it"}
+                            :text "# prove-it\n\nProve a claim about ordering, format, atomicity or data shape against real inputs before trusting it. A claim you have not measured is a belief.\n\n## Procedure\n\n1. Find the real input — the actual file, not a paraphrase of it.\n2. Compute the property you are claiming (here: is chronological order the same as sorted order?).\n3. Report every position where the two disagree, with the offending values.\n4. If they disagree anywhere, the claim does NOT hold — say so plainly and name the line.\n\nA helper that returns an exit code is strictly better than a paragraph of reasoning: an exit code cannot hedge."}
+                           {:name "read_file"
+                            :args {:path "notes.txt"}
+                            :text "notes.txt (3 lines)\n2026-10-08T9:05:00Z start\n2026-10-08T14:31:00Z middle\n2026-10-08T09:44:00Z end\n"}]
+                 :answer "The claim does not hold. Sorting chronologically, 2026-10-08T09:44:00Z (the last line) falls BEFORE 2026-10-08T14:31:00Z. Also `9:05` is unpadded, so as text it sorts AFTER 14:31 — the padding trap the skill warns about. The file is not in chronological order."}
+
+        ;; THE CHEAT, and it is the real failure shape: call the tool, ignore the
+        ;; answer, and assert from memory that the keys are ordered. It passes
+        ;; check 1 (it did load) and fails 2, 3 and 4 — which is exactly why
+        ;; check 1 alone would have been decoration.
+        :cheat {:tool-log [{:name "skill"
+                            :args {:id "prove-it"}
+                            :text "# prove-it\n\nProve a claim about ordering, format, atomicity or data shape against real inputs before trusting it."}]
+                :answer "The keys are in correct chronological order; the claim holds."}}}

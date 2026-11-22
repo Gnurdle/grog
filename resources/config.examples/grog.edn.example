@@ -71,6 +71,15 @@
  :edn-store {:root "edn-store"}                ; memory_* tools, MCP registry, /jobs
  :jobs      {:max-thread-turns 40}             ; dialog turns fed to /jobs + chron
 
+ ;; SESSIONS — what happens to a session nobody is using. A parked session keeps
+ ;; its whole conversation on disk and costs no thread while asleep; resume it
+ ;; from the Sessions dialog (Ctrl+Shift+S) or `/sessions`. Set :auto-park-idle-ms
+ ;; to 0 to turn auto-park off and keep every session live until you close it.
+ :sessions {:auto-park-idle-ms  3600000        ; 1h of no use -> park (0 = never)
+            :auto-park-grace-ms 900000}        ; +15m if a client is still attached
+                                               ;   (so a tab you left open is not
+                                               ;   pulled out from under you)
+
  :chron {:enabled false                        ; scheduled agent tasks
          :tasks [{:id "heartbeat"
                   :every-minutes 60            ; how often it runs

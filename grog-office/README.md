@@ -11,7 +11,7 @@ render.
 clojure -M:mcp -m grog-office.main
 ```
 
-Wire into ECA (already done in `grog/src/grog/eca_config.clj` `grog-mcp-servers`):
+Wiring (already done in `src/grog/eca_config.clj` `grog-mcp-servers`, which emits ONE `grog-mcp` entry):
 
 ```json
 { "mcpServers": {
@@ -26,7 +26,7 @@ Wire into ECA (already done in `grog/src/grog/eca_config.clj` `grog-mcp-servers`
 
 Every call is keyed by a server-side **handle** from `import_document`; blocks
 are addressed by a stable **`block_id`** (`para.N` / `table.M`) that maps 1:1 to
-the `.map.edn` calibration rows.
+the calibration rows it was built from.
 
 | Tool | Purpose |
 |------|---------|

@@ -24,8 +24,11 @@
   code carries no test-only hooks.
 
   Run: `npm run test:renderer` (CI: the \"Offline JS tests\" step)."
-  (:require [re-frame.core :as rf]
-            [grog-web.core :as core]))
+  (:require [clojure.string :as str]
+            [re-frame.core :as rf]
+            [reagent.dom.server :as rdom-server]
+            [grog-web.core :as core]
+            [grog-web.export :as export]))
 
 ;; --- node has no DOM: stub exactly what the send path touches ----------------
 
@@ -41,6 +44,8 @@
   an error."
   ([] (stub! {}))
   ([answers]
+   (stub! answers {}))
+  ([answers quit-stub]
    (set! (.-window js/globalThis)
          #js {:grogAPI #js {:call (fn [method payload]
                                     ;; `method` is already a JS string, and CLJS
@@ -51,7 +56,14 @@
                                         (if (instance? js/Error a)
                                           (js/Promise.reject a)
                                           (js/Promise.resolve (clj->js a)))
-                                        (js/Promise.resolve nil))))}
+                                        (js/Promise.resolve nil))))
+                           ;; `quit` is a TOP-LEVEL grogAPI member (not a `call`
+                           ;; method), because exiting is not an RPC to the spine
+                           ;; — it is a request to close the window. A stub that
+                           ;; counts asks proves the renderer actually asked, which
+                           ;; is the only part of "the app exits" a renderer test
+                           ;; can observe.
+                           :quit (fn [] (when quit-stub (quit-stub)) (js/Promise.resolve true))}
               :localStorage #js {:getItem (fn [_] nil) :setItem (fn [_ _] nil)}})))
 
 ;; --- seeding ----------------------------------------------------------------
@@ -319,11 +331,11 @@
                (check! "first the name is resolved by the spine, never in the client"
                        "pick-choice" (first (first @sent)))
                (check! "then the RESOLVED pair is written — url and model together"
-                       ["set-model" {:id "s#1" :model "qwen3-32b" :global true
+                       ["set-model" {:id "s#1" :model "qwen3-32b"
                                      :url "http://localhost:8081/v1"}]
                        (first (filter #(= "set-model" (first %)) @sent)))
-               (check! "a dialog pick is machine-level, so it writes the default (global)"
-                       true (get-in @sent [1 1 :global]))))
+               (check! "a dialog pick no longer sends :global — there is one model, so"
+                       nil (get-in @sent [1 1 :global]))))
 
       ;; A name that cannot be picked — a row saved with no model id yet — must
       ;; explain itself IN THE FORM, since that is where the user is looking.
@@ -359,7 +371,7 @@
                (settle)))
       (.then (fn [_]
                (check! "one set-model, carrying BOTH halves"
-                       ["set-model" {:id "s#1" :model "a-local-model" :global true
+                       ["set-model" {:id "s#1" :model "a-local-model"
                                      :url "http://localhost:8080/v1"}]
                        (first @sent))))
 
@@ -695,6 +707,29 @@
                (check! "the usage report reaches the session the status bar renders"
                        4321 (long (:sessionTokens (get-in (sub) [:sessions "s#1" :usage]))))))
 
+      ;; THE STATUS BAR, WHERE IT ACTUALLY RENDERS. The checks above prove the
+      ;; MEASUREMENTS; this proves what the reader sees: while streaming, the
+      ;; session's token total stays up AND the rate appears beside it, labelled
+      ;; `t/s`. Driven here because this is the only place a real rate exists —
+      ;; `live-rate` reads an atom that only real deltas fill.
+      (.then (fn [_]
+               (println "\nthe status bar during a stream:")
+               (let [text-of (fn [html]
+                               (-> html
+                                   (str/replace #"<[^>]*>" " ")
+                                   (str/replace #"\s+" " ")))
+                     html (rdom-server/render-to-string [core/status-bar])
+                     txt (text-of html)]
+                 (check! "the token total is visible WHILE STREAMING"
+                         true (boolean (re-find #"4321 tok" txt)))
+                 (check! "the live rate appears beside it"
+                         true (boolean (re-find #"⚡" txt)))
+                 (check! "the rate is labelled t/s"
+                         true (boolean (re-find #"t/s" txt)))
+                 (check! "…and NOT labelled tok/s (the total keeps that unit)"
+                         false (boolean (re-find #"tok/s" txt)))
+                 (println "     rendered:" txt))))
+
       ;; and the turn ending stops the counter, so no stale rate is left on screen
       (.then (fn [_]
                (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value false}])
@@ -702,6 +737,1073 @@
       (.then (fn [_]
                (check! "ending the turn clears the live rate (no stale number)"
                        nil (core/live-rate "s#1"))))
+
+      ;; ---------------------------------------------------------------------
+      ;; THE MEASURED RATE LINE — its own segment, in the thinking colour.
+      ;;
+      ;; Reported 2026-11-14: "at the end of an answer, you need to inject a
+      ;; newline before you print the token score. And that score should be in
+      ;; the thinking color, not the answer color."
+      ;;
+      ;; Both symptoms had ONE cause: the spine published the loop's measured
+      ;; `:rate` segment as content type "text", which the renderer maps to
+      ;; `:answer`. So the line (a) was styled with the answer colour, and (b)
+      ;; arrived as another :answer chunk, which `append-segment` coalesced into
+      ;; the answer blob — there was never a separate segment, so there was no
+      ;; boundary to space. A colour fix alone would have left it glued to the
+      ;; prose; a separator alone would have left it in the wrong colour. This
+      ;; pins BOTH, and pins that the answer text is still intact.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe measured rate line is its own segment, in the thinking colour:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1"
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}}])
+               (tick)))
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "content"
+                                       :content {:type "text" :text "the answer."}}])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "content"
+                                       :content {:type "rate"
+                                                 :text "12.3 tok/s (11.0 avg · 45 tok in 3.7s)"}}])
+               (tick)))
+      (.then (fn [_]
+               (let [t (transcript)]
+                 (check! "the answer and the rate are TWO segments, not one blob"
+                         2 (count t))
+                 (check! "…the rate did not get glued onto the answer's text"
+                         "the answer." (:text (first t)))
+                 (check! "…and it arrives as its own :rate kind (not :answer)"
+                         [:answer :rate] (mapv :kind t))
+                 (check! "the rate line still carries its measured numbers"
+                         true (boolean (re-find #"12\.3 tok/s" (str (:text (second t)))))))))
+      ;; A SECOND rate report (the loop emits one per step) must be its own
+      ;; segment too — and must never merge into the previous rate line, or a
+      ;; multi-step turn would read as one long run-on aside.
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "content"
+                                       :content {:type "rate" :text "9.9 tok/s (10.1 avg)"}}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a second rate report is not coalesced into the first"
+                       3 (count (transcript)))
+               (check! "…and neither rate line is an :answer"
+                       [:answer :rate :rate] (mapv :kind (transcript)))))
+      ;; THE COLOUR. `segment-view` is private; assert the CONTRACT it implements
+      ;; by checking the data it is given, since the class is chosen from :kind:
+      ;; anything but :answer/:thinking falls through to the verbatim branch. The
+      ;; rate branch is the thing added, so what is checkable here is that :rate
+      ;; is not :answer (above) — the render check below proves the markup.
+      (.then (fn [_]
+               (let [h (core/segment-view "s#1" {:kind :rate :text "12.3 tok/s"})
+                     flat (pr-str h)]
+                 (check! "the rate renders with the THINKING colour class, not the answer one"
+                         true (and (re-find #"seg-think" flat) (not (re-find #"seg-answer" flat))))
+                 (check! "…and its role label says rate" true (boolean (re-find #"rate" flat))))))
+
+      ;; THE EXPORTED HTML DUMP is a second renderer of the same segments, so it
+      ;; needs the same treatment or an exported conversation would disagree with
+      ;; what was on screen — the rate swallowed into the answer body, in the
+      ;; answer colour. `->standalone-html` is pure, so this needs no DOM.
+      (.then (fn [_]
+               (println "\nthe exported dump keeps the rate separate too:")
+               (let [html (export/->standalone-html
+                           {:project "p"
+                            :segments [{:kind :answer :text "the answer."}
+                                       {:kind :rate :text "12.3 tok/s (11.0 avg)"}]})]
+                 (check! "the rate is its own block, in the thinking colour"
+                         true (boolean (re-find #"<div class=\"think rate\">12\.3 tok/s" html)))
+                 (check! "…and it is NOT inside the answer body"
+                         false (boolean (re-find #"(?s)<div class=\"body md\">(?:(?!</div></div>).)*tok/s"
+                                                 html))))))
+
+      ;; ---------------------------------------------------------------------
+      ;; "IS IT MY TURN IN THAT TAB?" — the tab indicator for a FINISHED turn.
+      ;;
+      ;; Reported as a want, not a bug: "the blinky shows the model is busy, but
+      ;; I also want to know when I've left a tab working and it has got to the
+      ;; point where it is done and ready for the next prompt." So what is
+      ;; asserted here is exactly the trigger and the reset: a turn that ends in a
+      ;; tab you are NOT looking at raises the flag, looking at that tab drops it,
+      ;; and nothing else raises it — an old `:status idle` (which the spine
+      ;; publishes for a session that never ran at all) must not badge a tab, and
+      ;; neither must a turn that ends while you are watching it.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe \"your turn\" tab indicator:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 ;; s#2 is the tab you are LOOKING at; s#1 is the one you left
+                 ;; working in the background, which is the whole scenario.
+                 {:home-project "grog" :active "s#2" :order ["s#1" "s#2"]
+                  :sessions {"s#1" {:id "s#1" :project "elsewhere" :input "" :attachments []}
+                             "s#2" {:id "s#2" :project "grog" :input "" :attachments []}}}])
+               (tick)))
+      (.then (fn [_]
+               (check! "nothing is flagged before any work happens"
+                       nil (get-in (sub) [:sessions "s#1" :your-turn?]))))
+
+      ;; A turn starting in the background tab clears any old flag (a second turn
+      ;; means it is no longer waiting on you) and does NOT raise one.
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value true}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a background turn running is not 'your turn'"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))
+               (check! "…and the tab is busy, which the dot already said"
+                       true (get-in (sub) [:sessions "s#1" :running?]))))
+
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value false}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a turn that FINISHES in a tab you are not looking at flags it"
+                       true (get-in (sub) [:sessions "s#1" :your-turn?]))
+               (check! "and the busy state is over, so it cannot look busy"
+                       false (get-in (sub) [:sessions "s#1" :running?]))
+               (check! "the tab you ARE on is not flagged by the other tab's finish"
+                       nil (get-in (sub) [:sessions "s#2" :your-turn?]))))
+
+      ;; LOOKING AT IT ANSWERS IT. This is the reset the whole indicator rests on:
+      ;; the flag is about the tab you have not read.
+      (.then (fn [_]
+               (rf/dispatch-sync [:select-tab "s#1"])
+               (tick)))
+      (.then (fn [_]
+               (check! "opening that tab clears its flag"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))
+               (check! "…and the tab really is the active one"
+                       "s#1" (:active (sub)))))
+
+      ;; A turn that ends while you are WATCHING it is not a call to come back —
+      ;; you are already there, with the answer arriving in front of you.
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value true}])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value false}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a turn ending in the tab you are reading does not flag it"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))))
+
+      ;; The OLD turn-finished signal is `:status idle`, and a fresh session's
+      ;; snapshot arrives with the spine's status already set. If that were still
+      ;; treated as "the turn ended", every snapshot would badge every tab.
+      (.then (fn [_]
+               (rf/dispatch-sync [:select-tab "s#2"])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "status" :value "idle"}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a bare `status idle` (no turn ever ran) does not flag a tab"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))
+               (check! "…but the status itself is still recorded for the status line"
+                       "idle" (get-in (sub) [:sessions "s#1" :status]))))
+
+      ;; A QUESTION is the model waiting on you for an ANSWER, not a finished
+      ;; turn — it has its own (brown) indicator, and stacking both would make two
+      ;; tabs look like they want different things when they want the same thing.
+      (.then (fn [_]
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value true}])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "question"
+                                       :value true :prompt "which branch?"
+                                       :questionId "q1"}])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value false}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a turn that ends in a QUESTION does not double-flag the tab"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))
+               (check! "…it is flagged as a question instead"
+                       true (contains? @(rf/subscribe [:pending-questions]) "s#1"))))
+
+      ;; and a new turn clears the flag even if it was never looked at: the model
+      ;; is off working again, so the tab is not asking for a human any more.
+      (.then (fn [_]
+               (rf/dispatch-sync [:answer-question "s#1" "main"])
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value false}])
+               (tick)))
+      (.then (fn [_]
+               (check! "with the question answered, finishing DOES flag it"
+                       true (get-in (sub) [:sessions "s#1" :your-turn?]))
+               (rf/dispatch-sync [:ev {:sessionId "s#1" :type "running" :value true}])
+               (tick)))
+      (.then (fn [_]
+               (check! "and a new turn lowers the flag again"
+                       false (boolean (get-in (sub) [:sessions "s#1" :your-turn?])))))
+
+      ;; ---------------------------------------------------------------------
+      ;; A SESSION THAT AUTO-PARK UNLOADED AND THE SPINE WOKE BACK UP.
+      ;;
+      ;; Reported as: "I seem to get `unknown session` after things have been
+      ;; sitting for a while." Auto-park unloads an idle session and keeps its
+      ;; record — correct — but the client kept the tab and the id, so the next
+      ;; prompt hit a session the spine had forgotten. The spine now revives it
+      ;; on use and says so; what is asserted here is that the renderer paints
+      ;; that line in the RIGHT tab, as a plain status line rather than an error,
+      ;; and does not invent a tab for a session this window does not hold.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\na parked session that was revived:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1" :order ["s#1"]
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input ""
+                                    :attachments [] :parked? true}}}])
+               (rf/dispatch-sync [:notify {:method "revived"
+                                           :params {:sessionId "s#1"
+                                                    :project "grog"
+                                                    :messages-count 12}}])
+               (tick)))
+      (.then (fn [_]
+               (let [segs (transcript)
+                     last-seg (peek segs)]
+                 (check! "the revive is noted in the tab's transcript"
+                         true (boolean (re-find #"parked while idle" (str (:text last-seg)))))
+                 (check! "…as a plain status line, not an error"
+                         :line (:kind last-seg))
+                 (check! "…and it says how much came back"
+                         true (boolean (re-find #"12 messages" (str (:text last-seg)))))
+                 (check! "the tab is no longer marked parked"
+                         false (boolean (get-in (sub) [:sessions "s#1" :parked?])))
+                 (check! "nothing was added to a tab that does not exist here"
+                         nil (get-in (sub) [:sessions "s#2"])))))
+
+      ;; The spine broadcasts to EVERY client, so a revive in a tab another
+      ;; window owns arrives here too. It must not fabricate a tab for it.
+      (.then (fn [_]
+               (rf/dispatch-sync [:notify {:method "revived"
+                                           :params {:sessionId "other#7"
+                                                    :project "other"
+                                                    :messages-count 3}}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a revive for a session this window does not hold is ignored"
+                       nil (get-in (sub) [:sessions "other#7"]))
+               (check! "…and the tab order is unchanged"
+                       ["s#1"] (:order (sub)))))
+
+;; ---------------------------------------------------------------------
+      ;; THE SESSIONS LIST — state per session, including the ones with no tab.
+      ;;
+      ;; This is the GUI half of "park a session and come back to it". The
+      ;; interesting rows are the ones this window does NOT hold: a parked
+      ;; conversation, and an INTERRUPTED turn (a record that claims `running`
+      ;; from a process that is gone). What is asserted here is the contract the
+      ;; spine's list has to satisfy for the dialog to be honest, and the two
+      ;; destructive-adjacent actions: park is undoable, destroy asks.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe sessions list:")
+               (reset! sent [])
+               (stub! {"sessions" [{:id "a#1" :project "alpha" :state "running"
+                                    :live? true :model "qwen3-32b" :last-user "refactor the parser"}
+                                   {:id "b#2" :project "beta" :state "needs-input"
+                                    :live? true :last-user "which branch?"}
+                                   {:id "c#3" :project "gamma" :state "parked"
+                                    :live? false :last-user "explain the build"
+                                    :messages-count 24}
+                                   {:id "d#4" :project "delta" :state "interrupted"
+                                    :live? false :last-user "run the tests"}]})
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1"
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}}])
+               (rf/dispatch-sync [:dialog-open :sessions ""])
+               (settle)))
+      (.then (fn [_]
+               (check! "the list comes from the SPINE, not from the open tabs"
+                       ["sessions"] (mapv first @sent))
+               (check! "all four states are carried through, unrounded"
+                       ["running" "needs-input" "parked" "interrupted"]
+                       (mapv :state @(rf/subscribe [:session-list])))
+               (check! "a parked session is NOT lost for having no tab"
+                       true (boolean (some #(= "parked" (:state %))
+                                           @(rf/subscribe [:session-list]))))))
+      ;; The list must SURVIVE the dialog being closed (it is the spine's data),
+      ;; and a failed fetch must SAY so instead of showing a stale empty list.
+      (.then (fn [_]
+               (stub! {"sessions" (js/Error. "spine went away")})
+               (rf/dispatch-sync [:sessions-load])
+               (settle)))
+      (.then (fn [_]
+               (check! "a failed list load says why, in the dialog"
+                       true (boolean (re-find #"spine went away"
+                                              (str @(rf/subscribe [:sessions-msg])))))))
+
+      ;; RESUME is how a parked row becomes a tab: one call, then the same
+      ;; `:open-ok` path a project pick takes, so there is one way a tab is born.
+      (.then (fn [_]
+               (reset! sent [])
+               (stub! {"resume" {:id "c#3" :project "gamma" :status "idle"
+                                 :model "qwen3-32b" :trust false :running? false
+                                 :version "grog 0.4.3"}})
+               (rf/dispatch-sync [:session-attach "c#3"])
+               (settle)))
+      (.then (fn [_]
+               (check! "a parked session is resumed, by id"
+                       [["resume" {:id "c#3"}]] (filterv #(= "resume" (first %)) @sent))
+               ;; `watch` is a SEPARATE, deliberate call: resuming a session makes it
+               ;; the tab the user is looking at, and auto-park keys off that signal.
+               ;; Asserted separately rather than folded into the list above, so a
+               ;; future call added here does not silently read as a broken resume.
+               (check! "…and it is watched, so auto-park leaves it alone"
+                       [["watch" {:id "c#3"}]] (filterv #(= "watch" (first %)) @sent))
+               (check! "and it lands in the tab order as a real tab"
+                       true (boolean (some #{"c#3"} @(rf/subscribe [:order]))))))
+
+      ;; A RESUMED tab must paint the conversation it came back with, or the
+      ;; feature reads as "it forgot everything" — the spine's events are a live
+      ;; stream and there is no replay in the hub.
+      (.then (fn [_]
+               (println "\na resumed tab repaints its conversation:")
+               (reset! sent [])
+               (stub! {"resume" {:id "r#9" :project "rho" :status "idle"
+                                 :running? false :trust false
+                                 :resumed? true :messages-count 3
+                                 :version "grog 0.4.3"}
+                       "history" [{:role "system" :content "you are grog"}
+                                  {:role "user" :content "what is in the rpms dir?"}
+                                  {:role "assistant" :content "three: a, b, c"}
+                                  {:role "tool" :content "a.rpm b.rpm c.rpm"}]})
+               (rf/dispatch-sync [:session-attach "r#9"])
+               (settle)))
+      (.then (fn [_]
+               (check! "the stored conversation is asked for by id"
+                       [["history" {:id "r#9"}]] (filter #(= "history" (first %)) @sent))
+               (let [segs (get-in @(rf/subscribe [:db]) [:sessions "r#9" :transcript])]
+                 ;; user + assistant: 2. The `system` and `tool` rows are
+                 ;; dropped by `history->segments` (asserted on the next line).
+                 (check! "and painted into the tab's transcript" 2
+                         (count (filter #(#{:user :answer} (:kind %)) segs)))
+                 (check! "the system prompt and the orphaned tool result are NOT shown"
+                         [] (filter #(re-find #"you are grog|a\.rpm" (str (:text %))) segs))
+                 (check! "it is marked as a resume, so nobody reads it as live output"
+                         true (boolean (some #(re-find #"resumed" (str (:text %))) segs))))))
+
+      ;; RECONNECTING TO A SESSION THAT IS STILL LIVE. This is the case the
+      ;; `:resumed?` gate silently excluded: the spine sets that flag only when
+      ;; it loads a session FROM DISK, so a session still awake in the spine —
+      ;; the one a reconnect, the sessions dialog, or `open` on a running project
+      ;; all attach to — reported a message count and was still not painted. The
+      ;; user got a blank tab over a conversation that was right there.
+      (.then (fn [_]
+               (println "\nreconnecting to a LIVE session repaints it too:")
+               (reset! sent [])
+               (stub! {"resume" {:id "l#5" :project "live" :status "idle"
+                                 :running? false :trust false
+                                 ;; NO `:resumed?` — it never left memory.
+                                 :messages-count 2
+                                 :version "grog 0.4.3"}
+                       "history" [{:role "user" :content "still there?"}
+                                  {:role "assistant" :content "yes, still running"}]})
+               (rf/dispatch-sync [:session-attach "l#5"])
+               (settle)))
+      (.then (fn [_]
+               (check! "a live session with history IS asked for its conversation"
+                       [["history" {:id "l#5"}]] (filter #(= "history" (first %)) @sent))
+               (let [segs (get-in @(rf/subscribe [:db]) [:sessions "l#5" :transcript])]
+                 (check! "…and it is painted, not left blank" 2
+                         (count (filter #(#{:user :answer} (:kind %)) segs)))
+                 (check! "…with the actual words that were said"
+                         true (boolean (some #(re-find #"still running" (str (:text %))) segs))))))
+
+      ;; A BRAND-NEW session has no conversation, so it must not pay an RPC for
+      ;; one. This is what the count is for — the gate is not "always ask".
+      (.then (fn [_]
+               (println "\na brand-new session does not ask for history:")
+               (reset! sent [])
+               (stub! {"resume" {:id "n#1" :project "new" :status "idle"
+                                 :running? false :trust false
+                                 :messages-count 0
+                                 :version "grog 0.4.3"}})
+               (rf/dispatch-sync [:session-attach "n#1"])
+               (settle)))
+      (.then (fn [_]
+               (check! "no history call for an empty session"
+                       [] (filter #(= "history" (first %)) @sent))
+               (check! "…and the tab still opens"
+                       true (boolean (some #{"n#1"} @(rf/subscribe [:order]))))))
+
+      ;; Live output beats the file: if a turn landed while the history read was
+      ;; in flight, pasting the stored conversation over it would REWIND the
+      ;; screen — the worst possible outcome of a "restore" feature.
+      ;; A SECOND history answer must be ignored now that the tab has real
+      ;; content. (Seeding a fresh db here would wipe the sessions the later
+      ;; checks use — which is how this check first failed, on its own harness.)
+      (.then (fn [_]
+               (rf/dispatch-sync [:history-loaded "r#9"
+                                  [{:role "user" :content "a STALE question"}
+                                   {:role "assistant" :content "a stale answer"}]])
+               (settle)))
+      (.then (fn [_]
+               (check! "a tab that already has output keeps it (no rewind from a late replay)"
+                       false (boolean (some #(re-find #"STALE"
+                                                      (str (:text %)))
+                                            (get-in @(rf/subscribe [:db])
+                                                    [:sessions "r#9" :transcript]))))))
+
+      ;; Attaching a session this window ALREADY holds must be a switch, not a
+      ;; second load — the spine would return the live one anyway, but sending
+      ;; the call would flash the tab through a needless RPC.
+      (.then (fn [_]
+               (reset! sent [])
+               (rf/dispatch-sync [:session-attach "s#1"])
+               (settle)))
+      (.then (fn [_]
+               (check! "attaching an OPEN tab sends nothing (it is a switch)"
+                       [] @sent)))
+
+      ;; PARK: undoable, so no confirm — but a refusal must be shown, because a
+      ;; park that silently does nothing reads as a dead button.
+      (.then (fn [_]
+               (reset! sent [])
+               (stub! {"park" {:ok false :id "a#1" :state "running"
+                               :error "a turn is running in this session — stop it, or wait"}})
+               (rf/dispatch-sync [:session-park "a#1"])
+               (settle)))
+      (.then (fn [_]
+               (check! "a refused park explains itself"
+                       true (boolean (re-find #"turn is running"
+                                              (str @(rf/subscribe [:sessions-msg])))))
+               (check! "and the tab is NOT dropped on a refusal"
+                       true (contains? @(rf/subscribe [:sessions]) "s#1"))))
+      (.then (fn [_]
+               (reset! sent [])
+               (stub! {"park" {:ok true :id "s#1" :state "parked"}})
+               (rf/dispatch-sync [:session-park "s#1"])
+               (settle)))
+      (.then (fn [_]
+               (check! "an accepted park closes the tab (the session lives on disk)"
+                       [["park" {:id "s#1"}]] (filterv #(= "park" (first %)) @sent))
+               ;; A PARKED session cannot be watched — there is no live state to
+               ;; watch — so the client says so explicitly. Without this the spine
+               ;; keeps a stale watch count and auto-park refuses to reap it.
+               (check! "…and the spine is told it is no longer being watched"
+                       [["unwatch" {:id "s#1"}]] (filterv #(= "unwatch" (first %)) @sent))
+               (check! "…and the tab is gone from the strip"
+                       false (contains? @(rf/subscribe [:sessions]) "s#1"))))
+
+      ;; DESTROY is the ONE irreversible action in this dialog, so it asks. The
+      ;; assertion is on the ASK, not the outcome: a confirm that fires anyway is
+      ;; only visible here.
+      (.then (fn [_]
+               (println "\ndestroy asks first:")
+               (reset! sent [])
+               (stub!)
+               (rf/dispatch-sync [:session-destroy "c#3" false])
+               (settle)))
+      (.then (fn [_]
+               (check! "nothing was destroyed before the confirmation"
+                       [] (filter #(= "destroy" (first %)) @sent))
+               (check! "the row is waiting for a yes/no"
+                       "c#3" @(rf/subscribe [:session-confirm-destroy]))))
+      (.then (fn [_]
+               (reset! sent [])
+               (rf/dispatch-sync [:session-destroy "c#3" true])
+               (settle)))
+      (.then (fn [_]
+               (check! "confirming destroys it, by id"
+                       [["destroy" {:id "c#3"}]] (filter #(= "destroy" (first %)) @sent))
+               (check! "and the confirm state is cleared"
+                       nil @(rf/subscribe [:session-confirm-destroy]))))
+
+      ;; THE SESSION LIST'S ROW TEXT. The complaint: "too much truncation of the
+      ;; text — impossible to see what's going on". Every row used to clip the
+      ;; one line that says WHAT the conversation is about, so two sessions of the
+      ;; same project were two identical rows. What is asserted here is the STATE
+      ;; that decides it (none of the dialog is visible to a headless test): a row
+      ;; starts closed, toggles open, and "expand all" opens every one.
+      (.then (fn [_]
+               (println "\nthe session list row opens:")
+               (reset! sent [])
+               (stub!)
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "grog" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}
+                                   :dialog :sessions
+                                   :session-list [{:id "a#1" :project "grog" :state "parked"}
+                                                  {:id "b#2" :project "grog" :state "parked"}]}])
+               (settle)))
+      (.then (fn [_]
+               (check! "rows start CLOSED — the list is scannable first"
+                       #{} @(rf/subscribe [:session-expanded]))
+               (rf/dispatch-sync [:session-expand-toggle "a#1"])))
+      (.then (fn [_]
+               (check! "clicking a row opens just that one"
+                       #{"a#1"} @(rf/subscribe [:session-expanded]))
+               (rf/dispatch-sync [:session-expand-all ["a#1" "b#2"]])))
+      (.then (fn [_]
+               (check! "expand all opens every row"
+                       #{"a#1" "b#2"} @(rf/subscribe [:session-expanded]))
+               (rf/dispatch-sync [:session-expand-toggle "a#1"])))
+      (.then (fn [_]
+               (check! "…and a row toggles back CLOSED"
+                       #{"b#2"} @(rf/subscribe [:session-expanded]))
+               (rf/dispatch-sync [:session-expand-all []])))
+      (.then (fn [_]
+               (check! "collapse all closes them all"
+                       #{} @(rf/subscribe [:session-expanded]))))
+
+      ;; --- the wire protocol refusal ----------------------------------------
+      ;;
+      ;; A stale UI is REFUSED by the spine (`grog.wire`), and the client turns
+      ;; that into a modal. What matters here is not the modal's markup but the
+      ;; DECISION it encodes: the refusal must take over the screen (so a user
+      ;; cannot be looking at a session UI whose every request is failing), the
+      ;; facts arrive from Electron main under `wire-refused`, and — the one that
+      ;; actually bit us — a refused client must NOT be told to "reconnect",
+      ;; because reconnecting a protocol mismatch loops forever.
+      (.then (fn [_]
+               (println "\na wire refusal takes over the screen:")
+               (reset! sent [])
+               (stub!)
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "grog" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}}])))
+      (.then (fn [_]
+               (check! "with no refusal the shell is normal" nil @(rf/subscribe [:wire-refused]))
+               (rf/dispatch-sync [:notify {:method "wire-refused"
+                                           :params {:message "grog: wire protocol mismatch — this UI is stale"
+                                                    :spineWire 2 :clientWire 1}}])
+               (settle)))
+      (.then (fn [_]
+               (let [r @(rf/subscribe [:wire-refused])]
+                 (check! "the refusal is recorded, with BOTH wire numbers"
+                         {:spine 2 :client 1}
+                         {:spine (:spine-wire r) :client (:client-wire r)})
+                 (check! "and it carries the sentence the user must read"
+                         true (boolean (:message r)))
+                 ;; THE INSTRUCTION MATTERS: a user whose SPINE is behind must not
+                 ;; be told to update the UI, and vice versa.
+                 (check! "a newer spine than this UI is labelled a stale UI"
+                         "client" (if (< (:client-wire r) (:spine-wire r)) "client" "spine"))
+                 ;; the modal is a HARD STOP: `shell` renders it instead of the
+                 ;; session surface, which is what "takes over the screen" means
+                 ;; without a DOM. Assert on the subscription the shell reads.
+                 (check! "the shell gates on it (so it renders over the session UI)"
+                         true (contains? @(rf/subscribe [:db]) :wire-refused)))))
+      (.then (fn [_]
+               (check! "a refusal is NOT a reconnect: no retry is requested"
+                       nil (get-in @(rf/subscribe [:db]) [:retry :attempts]))))
+
+      ;; ---------------------------------------------------------------------
+      ;; COLD RESTORE — the tabs come back, the connections do not.
+      ;;
+      ;; The ask: "reopening the last tabs would be fine, I just don't want to
+      ;; automatically reconnect. they should just be ready to go, not live live
+      ;; connections." So the assertion that matters most here is a NEGATIVE one:
+      ;; restoring must send `session` and `history` and NOTHING ELSE — no
+      ;; `resume`, no `watch`, no `connect`. Those three are exactly what would
+      ;; turn a restored tab into a live session.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\ncold restore: tabs come back, connections do not:")
+               (reset! sent [])
+               (stub! {"session" {:id "c#1" :project "alpha" :state "parked"
+                                  :model "m" :model-label "openrouter · m"
+                                  :provider "openrouter" :url "http://x/v1"
+                                  :trust false :messages-count 2}
+                       "history" [{:role "user" :content "what were we doing?"}
+                                  {:role "assistant" :content "restoring your tabs"}]})
+               (rf/dispatch-sync [:renderer-test/seed {:sessions {} :order [] :active nil}])
+               (rf/dispatch-sync [:restore-tabs {:order ["c#1"] :active "c#1"}])
+               (settle)))
+      (.then (fn [_]
+               (let [methods (mapv first @sent)
+                     db (sub)]
+                 (check! "the tab is rebuilt from its record" ["c#1"] (:order db))
+                 (check! "…and is the active one" "c#1" (:active db))
+                 (check! "…and its conversation is painted" 2
+                         (count (filter #(#{:user :answer} (:kind %))
+                                        (get-in db [:sessions "c#1" :transcript]))))
+                 (check! "it is marked ASLEEP, not running"
+                         true (get-in db [:sessions "c#1" :asleep?]))
+                 (check! "…and not busy" false (get-in db [:sessions "c#1" :running?]))
+                 ;; THE POINT OF THE WHOLE FEATURE:
+                 (check! "NO resume — the session is not loaded into the spine"
+                         [] (filterv #(= "resume" %) methods))
+                 (check! "NO watch — nothing is claiming to be looking at it"
+                         [] (filterv #(= "watch" %) methods))
+                 (check! "NO connect — no live transport is opened"
+                         [] (filterv #(= "connect" %) methods))
+                 (check! "it read the record and the conversation, and stopped there"
+                         ["session" "history"] (vec (distinct methods))))))
+
+      ;; `:opened?` must be set by the restore, or the next `server-status`
+      ;; notification runs `:retry-open` → `:reopen` → `resume`, and every tab we
+      ;; just restored cold quietly goes live. That is the failure this guards.
+      (.then (fn [_]
+               (check! "the open latch is set, so a reconnect cannot revive them"
+                       true (:opened? (sub)))
+               (reset! sent [])
+               (rf/dispatch-sync [:retry-open nil])
+               (settle)))
+      (.then (fn [_]
+               (check! "…so a later server-status does NOT resume anything"
+                       [] (filterv #(= "resume" %) (mapv first @sent)))))
+
+      ;; A tab whose record is gone must be DROPPED, not restored blank: a tab you
+      ;; cannot type into is worse than no tab.
+      (.then (fn [_]
+               (println "\na restored tab with no record is dropped:")
+               (reset! sent [])
+               (stub! {"session" (js/Error. "no saved session gone#9")})
+               (rf/dispatch-sync [:renderer-test/seed {:sessions {} :order [] :active nil}])
+               (rf/dispatch-sync [:restore-tabs {:order ["gone#9"] :active "gone#9"}])
+               (settle)))
+      (.then (fn [_]
+               (check! "no tab is created for a missing record"
+                       [] (:order (sub)))
+               (check! "…and none is left half-built"
+                       nil (get-in (sub) [:sessions "gone#9"]))))
+
+      ;; Starting a turn is what wakes a restored tab, so the label must drop.
+      (.then (fn [_]
+               (println "\nsending a prompt wakes a restored tab:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:sessions {"c#1" {:id "c#1" :project "alpha" :input ""
+                                    :attachments [] :asleep? true}}
+                  :order ["c#1"] :active "c#1"}])
+               (rf/dispatch-sync [:ev {:sessionId "c#1" :type "running" :value true}])
+               (tick)))
+      (.then (fn [_]
+               (check! "a turn starting clears the asleep marker"
+                       false (boolean (get-in (sub) [:sessions "c#1" :asleep?])))
+               (check! "…and the tab is busy"
+                       true (get-in (sub) [:sessions "c#1" :running?]))))
+
+      ;; ---------------------------------------------------------------------
+      ;; THE TAB SET IS SAVED, AND — the subtle half — IT IS NOT WIPED DURING
+      ;; STARTUP. A global interceptor that writes on every event would save the
+      ;; EMPTY `:order` that `:init` and `:restore-tabs` both run with, deleting
+      ;; the very set it is about to read. The feature would work once and then
+      ;; never again, which is the kind of bug that looks like "it just stopped".
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe tab set is saved, but not wiped during startup:")
+               (let [store (atom {})]
+                 (set! (.-window js/globalThis)
+                       #js {:grogAPI #js {:call (fn [_ _] (js/Promise.resolve nil))}
+                            :localStorage #js {:getItem (fn [k] (get @store k))
+                                               :setItem (fn [k v] (swap! store assoc k v))
+                                               :removeItem (fn [k] (swap! store dissoc k))}})
+                 (reset! store {})
+                 ;; A REAL TAB SET, as a previous session would have left it.
+                 (swap! store assoc "grog-web.tabs"
+                        (js/JSON.stringify #js {:order #js ["a#1" "b#2"] :active "b#2"}))
+                 ;; `:init` must NOT clobber it.
+                 (rf/dispatch-sync [:init])
+                 (settle)
+                 (check! ":init does not erase the saved tabs"
+                         true (boolean (get @store "grog-web.tabs")))
+                 (check! "…and the saved set still has both tabs"
+                         true (boolean (re-find #"a#1" (str (get @store "grog-web.tabs")))))
+                 ;; and a normal change IS saved
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:sessions {"z#9" {:id "z#9" :project "z" :input ""
+                                                       :attachments []}}
+                                     :order ["z#9"] :active "z#9" :opened? true}])
+                 (settle)
+                 (check! "a real tab change IS persisted"
+                         true (boolean (re-find #"z#9" (str (get @store "grog-web.tabs"))))))))
+
+      ;; ---------------------------------------------------------------------
+      ;; THE SEND KEY. One setting, two behaviours, and FOUR surfaces that all
+      ;; have to agree about it: the composer's keydown, its placeholder, the
+      ;; hint line under it, and /help. A hint that says "Ctrl+Enter sends"
+      ;; while Enter sends is worse than no hint — the user trusts it, presses
+      ;; Ctrl+Enter expecting a newline, and their message vanishes.
+      ;;
+      ;; `send-key?` is the single predicate, so it is tested directly (a REAL
+      ;; keyboard event shape, not a keyword), and then each surface is checked
+      ;; for the label it renders.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe send key setting (Enter vs Ctrl+Enter):")
+               (let [ev (fn [k & {:keys [ctrl shift meta]}]
+                          #js {:key k
+                               :ctrlKey (boolean ctrl)
+                               :shiftKey (boolean shift)
+                               :metaKey (boolean meta)})]
+                 (rf/dispatch-sync [:load-enter-sends false])
+                 (check! "default: Enter alone does NOT send"
+                         false (core/send-key? false (ev "Enter")))
+                 (check! "default: Ctrl+Enter sends"
+                         true (core/send-key? false (ev "Enter" :ctrl true)))
+                 (check! "default: Cmd+Enter sends too (macOS users reach for it)"
+                         true (core/send-key? false (ev "Enter" :meta true)))
+                 (check! "default: Shift+Enter is a newline, never a send"
+                         false (core/send-key? false (ev "Enter" :shift true)))
+                 (check! "default: Ctrl+Shift+Enter is a newline, not a send"
+                         false (core/send-key? false (ev "Enter" :ctrl true :shift true)))
+                 (check! "default: other keys never send"
+                         false (core/send-key? false (ev "a")))
+                 (check! "default: the label says Ctrl+Enter"
+                         "Ctrl+Enter" (core/send-key-label false))
+
+                 (rf/dispatch-sync [:load-enter-sends true])
+                 (check! "flipped: Enter alone DOES send"
+                         true (core/send-key? true (ev "Enter")))
+                 (check! "flipped: Ctrl+Enter is now a NEWLINE (the roles reversed)"
+                         false (core/send-key? true (ev "Enter" :ctrl true)))
+                 (check! "flipped: Cmd+Enter is a newline too"
+                         false (core/send-key? true (ev "Enter" :meta true)))
+                 (check! "flipped: Shift+Enter is STILL a newline (the escape hatch)"
+                         false (core/send-key? true (ev "Enter" :shift true)))
+                 (check! "flipped: other keys never send"
+                         false (core/send-key? true (ev "a")))
+                 (check! "flipped: the label says Enter"
+                         "Enter" (core/send-key-label true))
+
+                 ;; the setting is a SUBSCRIPTION the UI reads, and it round-trips
+                 (rf/dispatch-sync [:set-enter-sends true])
+                 (check! "the setting is readable from the app db"
+                         true @(rf/subscribe [:enter-sends?]))
+                 (check! "and turning it back off works"
+                         false (do (rf/dispatch-sync [:set-enter-sends false])
+                                    @(rf/subscribe [:enter-sends?]))))))
+
+      ;; the HINTS must follow the setting — all four of them.
+      (.then (fn [_]
+               (let [seen (atom [])]
+                 ;; capture every rendered hint by rendering the composer to a
+                 ;; string is not possible headlessly, so assert on the two
+                 ;; sources the UI reads: the /help text and the label fn.
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:home-project "p" :active "s#1"
+                                     :sessions {"s#1" {:id "s#1" :project "p"
+                                                       :input "" :attachments []}}
+                                     :order ["s#1"] :opened? true}])
+                 (rf/dispatch-sync [:load-enter-sends false])
+                 (rf/dispatch-sync [:help "s#1"])
+                 (let [t (transcript)
+                       text (apply str (map :text t))]
+                   (check! "/help promises Ctrl+Enter when that is what sends"
+                           true (boolean (re-find #"Ctrl\+Enter" text)))
+                   (check! "/help says Enter is a newline in that mode"
+                           true (boolean (re-find #"Enter is a newline" text))))
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:home-project "p" :active "s#1"
+                                     :sessions {"s#1" {:id "s#1" :project "p"
+                                                       :input "" :attachments []}}
+                                     :order ["s#1"] :opened? true}])
+                 (rf/dispatch-sync [:load-enter-sends true])
+                 (rf/dispatch-sync [:help "s#1"])
+                 (let [t (transcript)
+                       text (apply str (map :text t))]
+                   ;; THE BUG THIS CATCHES: a help page still naming Ctrl+Enter
+                   ;; as "send" after the roles were reversed.
+                   (check! "/help switches to Enter when the setting is flipped"
+                           true (boolean (re-find #"`Enter` — send" text)))
+                   (check! "/help now says Ctrl+Enter is the newline"
+                           true (boolean (re-find #"Ctrl\+Enter is a newline" text)))))))
+
+      ;; THE SETTINGS CONTROL ITSELF, RENDERED. Asserting on `send-key?` proves
+      ;; the behaviour; it does not prove there is a control, or that its label
+      ;; says the right thing. The label is the part that loses a user's message
+      ;; when it is wrong, so it is rendered for real through reagent's server
+      ;; renderer and searched.
+      (.then (fn [_]
+               (println "\nthe settings control, rendered:")
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "p" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "p"
+                                                     :input "" :attachments []}}
+                                   :order ["s#1"] :opened? true}])
+               (rf/dispatch-sync [:dialog-open :settings ""])
+               (rf/dispatch-sync [:load-enter-sends false])
+               (let [html (rdom-server/render-to-string [core/settings-dialog])]
+                 (check! "Settings actually renders a send-key checkbox"
+                         true (boolean (re-find #"type=\"checkbox\"" html)))
+                 (check! "the checkbox is labelled with the swap in words"
+                         true (boolean (re-find #"Enter sends" html)))
+                 (check! "unchecked, the note says Ctrl+Enter sends"
+                         true (boolean (re-find #"Ctrl\+Enter sends" html)))
+                 ;; THE RENDERED HTML, not the hiccup: reagent emits a truthy
+                 ;; `:checked` as the bare attribute `checked=""`. Verified by
+                 ;; dumping the real output — the earlier `:checked true` guess
+                 ;; matched the DEBUG PRINT of the hiccup, not the HTML, and so
+                 ;; would have passed while asserting nothing.
+                 (check! "unchecked, the checkbox carries no checked attribute"
+                         false (boolean (re-find #"checked=\"\"" html))))
+               (rf/dispatch-sync [:load-enter-sends true])
+               (let [html (rdom-server/render-to-string [core/settings-dialog])]
+                 ;; the note is the only surface that must CHANGE with the box;
+                 ;; it names the mode the user is NOT in, so it has to flip too.
+                 (check! "flipped, the note stops claiming Ctrl+Enter sends"
+                         false (boolean (re-find #"Ctrl\+Enter sends" html)))
+                 (check! "flipped, the checkbox renders as checked"
+                         true (boolean (re-find #"checked=\"\"" html))))))
+
+      ;; ---------------------------------------------------------------------
+      ;; THE STATUS BAR'S HEIGHT IS CONSTANT.
+      ;;
+      ;; The complaint was concrete: the bar "keeps jumping from one to two
+      ;; lines", and that is disruptive because it shoves the composer and the
+      ;; transcript up and down WHILE THE USER IS READING. It was one wrapping
+      ;; flex row, so the live rate appearing, a long endpoint, or a token meter
+      ;; arriving each re-flowed it.
+      ;;
+      ;; A height claim cannot be asserted by inspecting events, so the real
+      ;; component is rendered through reagent's server renderer in the states
+      ;; that used to change the height, and the ROW COUNT is compared. Two
+      ;; always-present rows and truncation on the long fields is the fix; if
+      ;; someone adds a third wrapping row or drops a `shrink-0`, this fails.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe status bar's height does not change:")
+               (let [rows (fn [html]
+                            ;; the bar's direct children are its rows; count the
+                            ;; `flex items-center gap-` row divs the bar emits.
+                            (count (re-seq #"<div class=\"flex items-center gap-" html)))
+                     render-with (fn [sess-map extra]
+                                   (rf/dispatch-sync
+                                    [:renderer-test/seed
+                                     (merge {:home-project "p" :active "s:1"
+                                             :sessions {"s:1" (merge {:id "s:1" :project "p"
+                                                                      :input "" :attachments []}
+                                                                     sess-map)}
+                                             :order ["s:1"] :opened? true}
+                                            extra)])
+                                   (rdom-server/render-to-string [core/status-bar]))
+                     render-in (fn [sess-map] (render-with sess-map {}))
+                     ;; THE VISIBLE TEXT ONLY. Attributes are stripped first,
+                     ;; because the endpoint's TOOLTIP deliberately carries the
+                     ;; full url (scheme and all) — a whole-HTML search found
+                     ;; that and called correct behaviour a bug.
+                     text-of (fn [html]
+                               (-> html
+                                   (str/replace #"<[^>]*>" " ")
+                                   (str/replace #"\s+" " ")))
+                     ;; 1. idle, nothing else — the minimum
+                     a (render-in {:url "https://openrouter.ai/api/v1"
+                                   :model "deepseek/deepseek-v4.1-flash"
+                                   :running? false :trust false})
+                     ;; 2. exactly the state that used to add a line: streaming,
+                     ;;    with a rate and a token meter
+                     b (render-in {:url "https://openrouter.ai/api/v1"
+                                   :model "deepseek/deepseek-v4.1-flash"
+                                   :running? true :trust true
+                                   :usage {:sessionTokens 12345 :sessionCost 0.1234}
+                                   :usage-tick 3})
+                     ;; 3. the long-endpoint case that used to wrap
+                     c (render-in {:url "https://ogo5tq3ztal9m8-8080.proxy.runpod.net/v1"
+                                   :model "Qwen/Qwen3.5-72B-Instruct-AWQ-with-a-very-long-name"
+                                   :model-choice "workstation-the-second"
+                                   :running? true :trust true
+                                   :usage {:sessionTokens 999999 :sessionCost 12.3456}
+                                   :usage-tick 9})]
+                 (check! "an idle bar is two rows" 2 (rows a))
+                 (check! "a streaming bar is STILL two rows (no new line appears)"
+                         2 (rows b))
+                 (check! "a long url + long model is STILL two rows (nothing wraps)"
+                         2 (rows c))
+                 (check! "all three states agree on the row count"
+                         true (= (rows a) (rows b) (rows c)))
+                 ;; the two requested removals/renames, in the rendered output
+                 (check! "\"server attached\" is gone — the dot carries it"
+                         false (boolean (re-find #"server attached" a)))
+                 ;; `:renderer-test/seed` REPLACES the whole app-db (it merges
+                 ;; over a fixed base), so `:connected?` has to ride IN the seed —
+                 ;; dispatching it beforehand would be wiped. Learned the hard
+                 ;; way: the green check failed while the app was fine.
+                 (check! "the dot is still there, and still green when connected"
+                         true (boolean (re-find #"bg-emerald-400"
+                                                (render-with {:url "http://x/v1" :model "m"}
+                                                             {:connected? true})))
+                         )
+                 (check! "the dot is red when not connected"
+                         true (boolean (re-find #"bg-rose-500"
+                                                (render-in {:url "http://x/v1" :model "m"}
+                                                           ))))
+                 (check! "the url comes BEFORE the model"
+                         true (boolean (re-find #"openrouter\.ai/api/v1.*deepseek/deepseek"
+                                                a)))
+                 (check! "no \"model:\" prefix"
+                         false (boolean (re-find #"model:" a)))
+                 (check! "the scheme is stripped from the VISIBLE url, host remains"
+                         false (boolean (re-find #"https://openrouter" (text-of a))))
+                 (check! "the long fields truncate instead of wrapping"
+                         true (boolean (re-find #"truncate" c)))
+                 (check! "trust and the state word are still present"
+                         true (and (boolean (re-find #"YOLO ON" b))
+                                   (boolean (re-find #"streaming" b))))
+
+                 ;; ---------------------------------------------------------------
+                 ;; THE TOKEN TOTAL IS ALWAYS THERE; THE RATE ONLY WHILE SPINNING.
+                 ;;
+                 ;; Asked for 2026-11-15: "for the 'streaming' status, you should
+                 ;; keep the total token count visible always, bring in the tok/s
+                 ;; (and label it t/s) when it's spinning."
+                 ;;
+                 ;; The total is a RUNNING session figure, so it belongs on screen
+                 ;; in every state. The old gate (`when (and u (:sessionTokens u))`)
+                 ;; hid it until the first usage report arrived — and the spine
+                 ;; only sends that at turn END — so a fresh conversation showed
+                 ;; no token count at all while its first answer was being written.
+                 ;;
+                 ;; The rate is the opposite kind of number: it describes something
+                 ;; happening NOW, so it appears only while the model generates and
+                 ;; goes the moment the turn ends. A stale rate left up is a number
+                 ;; pretending to describe a stopped process.
+                 ;;
+                 ;; The rate is NOT seeded into the db: `live-rate` reads a private
+                 ;; atom that only real deltas populate (`tick-rate!`), so a seeded
+                 ;; db would render no rate at all and the check would fail for the
+                 ;; fixture's reason rather than the code's. See the live-counter
+                 ;; section above, which drives it through `:ev` as a stream does.
+                 ;; ---------------------------------------------------------------
+                 (let [idle-fresh (render-in {:url "http://x/v1" :model "m"
+                                              :running? false :trust false})
+                       idle-with (render-in {:url "http://x/v1" :model "m"
+                                             :running? false :trust false
+                                             :usage {:sessionTokens 4242}
+                                             :usage-tick 1})]
+                   (check! "a session with NO usage report still shows a token total (0 tok)"
+                           true (boolean (re-find #"0 tok" (text-of idle-fresh))))
+                   (check! "…and the total is present while IDLE"
+                           true (boolean (re-find #"4242 tok" (text-of idle-with))))
+                   (check! "NO rate while idle (nothing is generating)"
+                           false (boolean (re-find #"t/s" (text-of idle-with))))))))
+
+      ;; ---------------------------------------------------------------------
+      ;; THE TOTAL BELONGS TO THE WHOLE CONVERSATION, NOT TO THIS TAB'S LIFETIME.
+      ;;
+      ;; Reported 2026-11-15: "keep the total for the entire conversation too."
+      ;; Two defects made that false, and both had to be fixed for the number to
+      ;; survive a tab being reopened:
+      ;;
+      ;;   (a) `:open-ok` — the ONE way a tab is born — built the session map from
+      ;;       the snapshot but never copied `:usage` across. Every opened and
+      ;;       resumed tab therefore started at zero spend, no matter what the
+      ;;       conversation had already cost, and only recovered at the next turn
+      ;;       end (when a `usage` EVENT finally arrived).
+      ;;
+      ;;   (b) Even with (a) fixed the number would have read `0 tok`, because the
+      ;;       snapshot spells usage KEBAB-case (`:session-tokens` — it is Clojure
+      ;;       data from `chat/snapshot`) while `usage-text` reads the camelCase
+      ;;       keys of the event shape (`:sessionTokens`). Two spellings that meet
+      ;;       in one reader is a bug waiting for the second caller, and this was
+      ;;       the second caller.
+      ;;
+      ;; So this drives the REAL `:open-ok` handler with a spine-shaped snapshot
+      ;; and reads the bar back.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe total survives reopening the tab:")
+               (rf/dispatch-sync
+                [:renderer-test/seed {:home-project "p" :active nil :sessions {} :order []}])
+               (rf/dispatch-sync
+                [:open-ok {:id "conv:1" :project "p"
+                           :model "m" :status "idle" :trust false :running? false
+                           ;; EXACTLY what the spine sends: kebab-case, from
+                           ;; `chat/snapshot` -> the session record.
+                           :usage {:turn-tokens 500 :turn-cost 0.01
+                                   :session-tokens 432100 :session-cost 1.23}}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/status-bar])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "a REOPENED tab shows the conversation's running total"
+                         true (boolean (re-find #"432100 tok" txt)))
+                 (check! "…and its cost"
+                         true (boolean (re-find #"\$1\.23" txt)))
+                 (println "     rendered:" txt))))
+
+      (.then (fn [_]
+               (println "\nclosing a tab, and closing the LAST tab:")
+               ;; A FRESH STUB, not just a cleared `sent`: the previous block left
+               ;; its own stub in place and this one must record only its own calls.
+               (stub! {})
+               (reset! sent [])
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order ["s#1" "s#2"] :active "s#2"
+                                   :sessions {"s#1" {:id "s#1" :project "one"}
+                                              "s#2" {:id "s#2" :project "two"}}}])
+               (rf/dispatch-sync [:close-active "s#2"])))
+
+      (.then (fn [_]
+               (check! "closing a tab detaches it on the spine"
+                       [["close" {:id "s#2"}]] (filterv #(= "close" (first %)) @sent))
+               (check! "…the tab is gone from the strip"
+                       ["s#1"] @(rf/subscribe [:order]))
+               (check! "…and the survivor becomes active"
+                       "s#1" @(rf/subscribe [:active]))))
+
+      (.then (fn [_]
+               (let [quits (atom 0)]
+                 (reset! sent [])
+                 (stub! {} (fn [] (swap! quits inc)))
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:order ["s#1"] :active "s#1"
+                                     :sessions {"s#1" {:id "s#1" :project "only"}}}])
+                 (rf/dispatch-sync [:close-active "s#1"])
+                 (check! "closing the LAST tab asks the client to quit"
+                         1 @quits)
+                 (check! "…and the tab really was closed first"
+                         [] @(rf/subscribe [:order]))
+                 (check! "…and the conversation is still detached on the spine"
+                         [["close" {:id "s#1"}]] (filterv #(= "close" (first %)) @sent)))))
+
+      (.then (fn [_]
+               (let [quits (atom 0)]
+                 (stub! {} (fn [] (swap! quits inc)))
+                 (reset! sent [])
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:order ["s#1"] :active "s#1"
+                                     :sessions {"s#1" {:id "s#1" :project "one"}}}])
+                 (rf/dispatch-sync [:close-active "ghost#9"])
+                 (check! "closing an unknown tab changes nothing"
+                         ["s#1"] @(rf/subscribe [:order]))
+                 (check! "…and does not quit"
+                         0 @quits))))
+
+      (.then (fn [_]
+               (println "\nthe tab list reaches every tab:")
+               (let [many (mapv #(str "m#" %) (range 1 12))]
+                 (stub!)
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:order many :active "m#1"
+                                     :sessions (into {} (for [id many]
+                                                          [id {:id id :project (str "proj-" id)}]))}])
+                 (rf/dispatch-sync [:dialog-open :tabs ""]))
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/tabs-dialog])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the tab list opens from the overflow control"
+                         :tabs (:dialog (sub)))
+                 (check! "EVERY tab appears, including the ones off the right edge"
+                         true (boolean (and (re-find #"proj-m#1" txt)
+                                            (re-find #"proj-m#11" txt))))
+                 (check! "…and it says how many there are"
+                         true (boolean (re-find #"11 conversations" txt))))))
+      (.then (fn [_]
+               (rf/dispatch-sync [:select-tab "m#7"])
+               (check! "picking a tab from the list closes the list"
+                         nil (:dialog (sub)))
+               (check! "…and that tab is now active"
+                         "m#7" @(rf/subscribe [:active]))))
+
+      (.then (fn [_]
+               (let [many (mapv #(str "n#" %) (range 1 13))]
+                 (rf/dispatch-sync [:renderer-test/seed
+                                    {:order many :active "n#1"
+                                     :sessions (into {} (for [id many]
+                                                          [id {:id id :project (str "p-" id)}]))}])
+                 (let [html (rdom-server/render-to-string [core/tab-strip])
+                       txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                   (check! "the strip PAINTS all 12 tabs (none is dropped)"
+                           true (boolean (and (re-find #"p-n#1" txt)
+                                              (re-find #"p-n#12" txt))))
+                   (check! "…inside a horizontally scrollable region"
+                           true (boolean (re-find #"overflow-x-auto" html)))
+                   (check! "…with a count for the overflow"
+                           true (boolean (re-find #"\+5" txt)))
+                   (check! "…and a way to reach the full list"
+                           true (boolean (re-find #"All 12 conversations" html)))))))
+
       (.then (fn [_]
                (println)
                (if (seq @failures)

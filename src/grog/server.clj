@@ -38,8 +38,11 @@
                                         transport so an id is qualified against
                                         that provider, never mistaken for a
                                         native provider of the same name.
-                                        :global writes grog.edn's `:llm :model`
-                                        instead of the project manifest)
+                                        PER SESSION by default: the pick changes
+                                        the session named in `:id` and nothing
+                                        else. `:global true` is the make-this-
+                                        the-default action and is the ONLY way
+                                        a pick writes grog.edn's `:llm :model`.)
     set-trust       {:id .. :on ..}                     -> nil
     providers       {}                                  -> {:providers [catalogue ..]
                                                             :current {:url .. :provider .. :port ..}
@@ -135,12 +138,16 @@
   streams are redirected to stderr so no stray println can corrupt the stream.
   In socket mode stdout is free, and everything (logs included) goes to stderr."
   (:require [cheshire.core :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [grog.chat :as chat]
             [grog.bootstrap :as bootstrap]
             [grog.client :as client]
             [grog.client.loop :as loop-client]
             [grog.config :as config]
+            [grog.auto-park :as auto-park]
+            [grog.endpoint :as endpoint]
+            [grog.registry :as registry]
             [grog.docs :as docs]
             [grog.mcp-http :as mcp-http]
             [grog.mcps :as mcps]
@@ -148,8 +155,10 @@
             [grog.projects :as projects]
             [grog.providers :as providers]
             [grog.reap :as reap]
+            [grog.session-store :as session-store]
             [grog.soul :as soul]
-            [grog.version :as version])
+            [grog.version :as version]
+            [grog.wire :as wire])
   (:import (java.io BufferedReader BufferedWriter File InputStreamReader
                     OutputStreamWriter PrintWriter)
            (java.net StandardProtocolFamily UnixDomainSocketAddress)
@@ -284,44 +293,150 @@
 ;; --- sessions --------------------------------------------------------------
 
 (defn- session-by-project
-  "The existing session snapshot for `project`, or nil. Sessions are
-  server-global, so an attaching client finds the one already running."
+  "The LIVE session for `project`, or nil. Sessions are server-global, so an
+  attaching client finds the one already running.
+
+  LIVE ONLY, and that is the whole correctness of this function.
+  `client/sessions` returns live sessions AND parked records read off disk, so
+  the original version found a PARKED session for the project and handed its
+  snapshot straight back from `open` — with no session in memory and no
+  subscription wired. The client got an id it could never prompt, and the tab
+  looked open and died on the first message. (Caught by
+  scripts/spine-bank-test.clj: `open` on a project whose previous session had
+  been auto-parked returned a parked row.)
+
+  A parked session for the project is resumed explicitly, by ID, through the
+  `resume` RPC — which is what the client's own resume path already does. `open`
+  means give me a working session, and a record on disk is not one."
   [project]
-  (some #(when (= (str project) (str (:project %))) %) (client/sessions)))
+  (some #(when (and (= (str project) (str (:project %)))
+                    ;; `:live?` is what separates an in-memory session from a
+                    ;; record read off disk — see the `sessions` adapter method.
+                    (true? (:live? %)))
+           %)
+        (client/sessions)))
+
+(defn- wire-forwarder!
+  "Subscribe `id`'s event stream to `broadcast!`, so its output reaches clients.
+
+  `questions` is the server-global registry of pending chat/askQuestion
+  promises, keyed by the question id that goes out on the wire; the reader thread
+  blocks (inside the subscriber) on the promise until `answer-question` arrives
+  or `question-timeout-ms` elapses.
+
+  WHY THIS IS A FUNCTION. It used to live inline in `open-session!`, so only a
+  session created by `open` was ever wired. A RESUMED session — the restore path,
+  and the one a relaunch takes for every tab — was left with a subscriber set of
+  ZERO: its events reached no client at all, so a restored tab was connected,
+  promptable, and silently mute (measured: `open` → 1 subscriber, `resume` → 0).
+  Both paths must wire the same forwarder, so it lives here and both call it."
+  [broadcast! questions id]
+  (client/subscribe!
+   id
+   (fn [ev]
+     (if (= :question (:type ev))
+       (let [qid (str (java.util.UUID/randomUUID))
+             answer-fn (:answer ev)
+             p (promise)]
+         (swap! questions assoc qid p)
+         (broadcast! "question"
+                     (assoc (dissoc ev :answer)
+                            :sessionId id
+                            :questionId qid))
+         (let [res (deref p question-timeout-ms ::timeout)]
+           (swap! questions dissoc qid)
+           (answer-fn (if (= ::timeout res)
+                        {:cancelled true :answer nil}
+                        res))))
+       (broadcast! "event" (assoc ev :sessionId id))))))
 
 (defn- open-session!
   "open + wire the broadcast event forwarder. The console publisher resolves the
-  state lazily through the :on-state hook (open! creates the state).
-
-  `questions` is the server-global registry of pending chat/askQuestion
-  promises, keyed by the question id that goes out on the wire; the ECA reader
-  thread blocks (inside the subscriber) on the promise until `answer-question`
-  arrives or `question-timeout-ms` elapses."
+  state lazily through the :on-state hook (open! creates the state)."
   [broadcast! questions {:keys [project]}]
   (let [st (atom nil)
         opened (client/open! {:project project
                               :on-state (fn [state] (reset! st state))
                               :console (fn [] (console-publisher st))})
         id (:id opened)]
-    (client/subscribe!
-     id
-     (fn [ev]
-       (if (= :question (:type ev))
-         (let [qid (str (java.util.UUID/randomUUID))
-               answer-fn (:answer ev)
-               p (promise)]
-           (swap! questions assoc qid p)
-           (broadcast! "question"
-                       (assoc (dissoc ev :answer)
-                              :sessionId id
-                              :questionId qid))
-           (let [res (deref p question-timeout-ms ::timeout)]
-             (swap! questions dissoc qid)
-             (answer-fn (if (= ::timeout res)
-                          {:cancelled true :answer nil}
-                          res))))
-         (broadcast! "event" (assoc ev :sessionId id)))))
+    (wire-forwarder! broadcast! questions id)
     (client/session id)))
+
+(defn- revive!
+  "Bring an auto-parked session back, because a client just used it.
+
+  THE BUG THIS EXISTS FOR. Auto-park unloads an idle session from memory and
+  leaves its record on disk — by design, and it is a good design. What was
+  missing is the OTHER half: nothing told the client. A tab left open past the
+  idle threshold kept its id and its watch count for a session the spine had
+  already forgotten, so the next thing typed was answered with
+  `grog.client.loop: unknown session` — an internal-sounding error that reads as
+  a dead conversation rather than a parked one. Measured against a real spine
+  (scripts/repro-unknown-session.clj): parked at ~t+45s, prompt refused at
+  t+80s, record intact, `resume` on the same id succeeds.
+
+  So a parked session is not an error, it is ASLEEP, and using it wakes it. This
+  is the one place that knows how to do that, and it reuses `resume` — the same
+  path the sessions dialog and a relaunch take — rather than growing a second
+  way to rebuild a session.
+
+  It returns `{:id … :resumed? true}` on success and nil when there is no record
+  at all (a genuinely unknown id must still fail: inventing a session for a typo
+  would hide the real problem).
+
+  WIRING IS NOT OPTIONAL. `resume` builds a NEW in-memory session, so it has no
+  event forwarder and no client watching it; both are re-established here, or
+  the revived tab would be connected, promptable and silently mute."
+  [broadcast! questions id]
+  (when-let [rec (try (session-store/find-record id) (catch Throwable _ nil))]
+    (let [r (client/resume! id)]
+      (when (:resumed? r)
+        (wire-forwarder! broadcast! questions (:id r))
+        ;; the client's watch was on the session that went to sleep; the reaper
+        ;; reads the watch count of the LIVE session, so restore it or a revived
+        ;; tab is reaped again on the next tick.
+        (try (client/watch! (:id r)) (catch Throwable _ nil))
+        (log! "[grog-server] revived parked session" (:id r)
+              "for project" (:project rec))
+        ;; SAY IT IN THE TAB. The revive is silent by design (the user's next
+        ;; keystroke just works), but a conversation that was unloaded and
+        ;; reloaded is a fact worth one line — otherwise the transcript has a
+        ;; gap nobody can explain, and "did I lose anything?" is unanswerable.
+        (try (broadcast! "revived" {:sessionId (:id r)
+                                    :project (:project rec)
+                                    :messages-count (count (or (:messages rec) []))})
+             (catch Throwable _ nil)))
+      r)))
+
+(def ^:private session-methods
+  "The methods that ACT ON a session, and so must find it awake.
+
+  READS ARE NOT IN HERE, AND THAT IS THE POINT. `history` and `session` both
+  serve an ASLEEP session perfectly well — `history` reads the record off disk
+  and `session` summarizes it — so waking on a read would defeat the whole
+  purpose of a COLD restore: a client that reopens its tabs on launch must be
+  able to paint them from disk without turning every one of them into a live
+  session. Putting `history` here made restoring ten tabs load ten sessions.
+
+  Deliberately absent: `resume` (it is the revive path itself), `park` and
+  `close` (asking to put a session down must never wake it), `destroy` (it is
+  deleting the record — reviving first would be absurd), and `watch`/`unwatch`
+  (a watch on a session that is asleep answers 0 by design; the client is
+  switching tabs and must not be able to force a load)."
+  #{"prompt" "steer" "connect" "set-model" "set-trust" "save-image"})
+
+(defn- ensure-live!
+  "If `method` acts on a session that auto-park has unloaded, wake it first.
+
+  This is the automatic half of the fix for `unknown session`: the user does not
+  have to know a session was parked, or press anything, to keep typing in a tab
+  they left open. Returns the revive result (or nil when nothing was needed)."
+  [broadcast! questions method params]
+  (let [id (:id params)]
+    (when (and (contains? session-methods (str method))
+               (some? id)
+               (not (loop-client/live? id)))
+      (revive! broadcast! questions id))))
 
 ;; --- request handling ------------------------------------------------------
 
@@ -376,16 +491,70 @@
      ;; see grog.mcps (no secret-store probes on this path).
      :mcps (mcps/available)}))
 
+(def ^:dynamic *conn-token*
+  "The token THIS connection must present, or nil when the transport is already
+  authenticated by its own means (a Unix socket: mode 0600, owner-only). Bound
+  by the accept loop, so the check lives in `handle-request` and every method —
+  present and future — is covered by construction."
+  nil)
+
+(defn- auth-error
+  "The JSON-RPC error for a request that did not prove it may talk to us, or nil.
+
+  A Unix-domain socket connection is ALREADY authenticated by its filesystem
+  mode, so `conn-auth` (bound per connection when it needs a token) is nil and
+  nothing is checked. A TCP connection always needs one — see
+  `grog.endpoint`'s docstring for why this is not optional."
+  [required-token frame]
+  (when (and required-token
+             (not (endpoint/authorized? required-token (:token frame))))
+    {:code -32001
+     :message (str "unauthorized: this spine requires a token. Read it from "
+                   (.getPath (endpoint/rendezvous-file))
+                   " (\":token\") and send it as \"token\" on every request — "
+                   "or use the Unix socket, which needs none.")}))
+
 (defn- handle-request
   "Dispatch one JSON-RPC request. `send!` writes the response back to the
-  originating connection; `broadcast!` fans notifications out to all."
-  [send! broadcast! questions {:keys [id method params]}]
+  originating connection; `broadcast!` fans notifications out to all.
+
+  `frame` is the whole parsed request, because the AUTH TOKEN and the WIRE
+  PROTOCOL VERSION ride beside `method`/`params` rather than inside them — one
+  frame, self-authenticating and self-identifying, and impossible to forget when
+  a method is added."
+  [send! broadcast! questions {:keys [id method params] :as frame}]
   (let [params (or params {})
+        ;; EVERY RESPONSE CARRIES THE SPINE'S WIRE VERSION — including a refusal.
+        ;; That is what lets a NEW client talking to an OLD spine notice from its
+        ;; side too: an old spine ignores the field, so its absence (or a lower
+        ;; number) is a readable signal instead of a mystery.
         respond! (fn [result error]
-                   (send! (cond-> {:jsonrpc "2.0" :id id}
+                   (send! (cond-> {:jsonrpc "2.0" :id id :wire wire/protocol-version}
                             (some? result) (assoc :result result)
                             error (assoc :error error))))]
-    (try
+    (if-let [e (auth-error *conn-token* frame)]
+      ;; fail CLOSED, and say how to fix it: an auth failure a user cannot act
+      ;; on is indistinguishable from a broken app.
+      (respond! nil e)
+      ;; THE WIRE CHECK COMES BEFORE ANY DISPATCH, and it fails CLOSED for the
+      ;; same reason auth does — except the stake is higher, because a protocol
+      ;; mismatch does not fail, it MISLEADS. Serving a stale UI means every
+      ;; request succeeds and the answers mean something else (a per-session
+      ;; model pick rendered as a global one; a resumed tab painted blank over a
+      ;; full conversation). Refusing is the only honest answer.
+      (if-let [e (wire/refusal frame)]
+        (do (log! "[grog-server] refused a client:" (get-in e [:data :stale])
+                  "wire" (pr-str (get-in e [:data :your-wire]))
+                  "vs" wire/protocol-version)
+            (respond! nil e))
+      (try
+      ;; A SESSION THAT IS ONLY ASLEEP IS NOT AN ERROR. Auto-park unloads an idle
+      ;; session and keeps its record; a client that still has the tab open has
+      ;; no way to know. Wake it before dispatching anything that acts on it, so
+      ;; the user's next keystroke just works instead of raising `unknown
+      ;; session`. This runs BEFORE the case so every session method benefits,
+      ;; including ones added later that are listed in `session-methods`.
+      (ensure-live! broadcast! questions method params)
       (let [result
             (case method
               "open" (let [snap (or (session-by-project (:project params))
@@ -427,8 +596,65 @@
               ;; project and exists on nobody else's machine). On a genuinely
               ;; fresh install this seeds the getting-started project.
               "startup" (merge (bootstrap/startup-info)
-                               {:bootstrap (bootstrap-info)})
+                               {:bootstrap (bootstrap-info)
+                                ;; the handshake's answer, in the payload as well
+                                ;; as on the frame: a client that got this far is
+                                ;; compatible, but it can also SEE the number it
+                                ;; matched and log it.
+                                :wire wire/protocol-version})
+              ;; DETACH ≠ DESTROY. `close` drops the session from this spine
+              ;; but KEEPS its record on disk (a closed tab is not a deleted
+              ;; conversation); `destroy` is the explicit removal. Before this,
+              ;; close was the only option and it quietly destroyed.
               "close" (do (client/close! (:id params)) nil)
+              "destroy" (do (client/destroy! (:id params)) nil)
+              "resume" (let [r (client/resume! (:id params))]
+                         ;; `resume` loads a saved record back into memory; the
+                         ;; caller needs the same shape `open` returns, plus the
+                         ;; snapshot fields the shadow state is built from.
+                         ;;
+                         ;; `:messages-count` IS PART OF THAT SHAPE, and it was
+                         ;; missing — which is why a restored session came back to
+                         ;; a BLANK tab with its conversation sitting on disk. The
+                         ;; renderer's ONLY signal for "this tab has history to
+                         ;; paint" is `(:resumed? snap)` AND a non-zero
+                         ;; `:messages-count`, and a resumed session reported no
+                         ;; count at all, so the gate could never pass and
+                         ;; `history` was never asked for.
+                         ;;
+                         ;; `client/session` cannot supply it: that is a LIVE
+                         ;; snapshot (`chat/snapshot`), which has no message list.
+                         ;; The record on disk does, so count it here. The
+                         ;; no-record case is left alone rather than reported as
+                         ;; zero — 0 and "unknown" are different claims, and only
+                         ;; the second should be silent.
+                         (let [n (try (count (:messages (session-store/find-record (:id r))))
+                                      (catch Throwable _ nil))]
+                           ;; AND WIRE IT. A resumed session is a NEW in-memory
+                           ;; session built from the record, so it has no event
+                           ;; forwarder: without this its output goes nowhere and
+                           ;; the restored tab is mute. Wiring is idempotent-ish
+                           ;; per session (a re-resume of a LIVE session returns
+                           ;; early — see `resume` in the adapter — but wiring
+                           ;; again only adds a second identical forwarder, so it
+                           ;; is guarded on the resume having actually happened).
+                           (when (:resumed? r)
+                             (wire-forwarder! broadcast! questions (:id r)))
+                           (merge (client/session (:id r))
+                                  {:id (:id r) :project (:project r)
+                                   :resumed? (:resumed? r)}
+                                  (when (number? n) {:messages-count n})
+                                  {:version (version/label)})))
+              "park" (client/park! (:id params))
+              "history" (client/history (:id params))
+              ;; WATCH / UNWATCH: a client saying which session it is looking at.
+              ;; This is what auto-park reads — not the subscriber count, which
+              ;; the spine itself inflates for every session it opens.
+              "watch" (client/watch! (:id params))
+              "unwatch" (client/unwatch! (:id params))
+              ;; EVERY session this spine knows about: live ones and parked
+              ;; records, each with a derived `:state` (running / needs-input /
+              ;; parked / interrupted). This is the sessions list the GUI shows.
               "sessions" (client/sessions)
               "projects" (mapv (fn [n]
                                  (let [m (projects/manifest-for n)
@@ -509,7 +735,7 @@
                                                      (not (models/local-transport?)))
                                             (str (str/replace (config/ollama-host) #"/+$" "")
                                                  "/v1"))
-                                opts (cond-> {:global (boolean (:global params))}
+                                opts (cond-> {}
                                        local-url (assoc :url local-url)
                                        (seq (:url params)) (assoc :url (:url params)))
                                 ;; NO GUESSING. The id the client sent is used
@@ -519,13 +745,25 @@
                                 ;; rather than substituting whatever the endpoint
                                 ;; happens to list first. A blank is honest; a
                                 ;; substituted id looks deliberate and is wrong.
-                                picked (some-> (:model params) str str/trim not-empty)]
+                                picked (some-> (:model params) str str/trim not-empty)
+                                ;; A PICK IS PER-SESSION unless the caller says
+                                ;; otherwise (2026-11-10). `:global true` is the
+                                ;; "make this the default" action — the Models
+                                ;; dialog offers it explicitly. A plain pick
+                                ;; changes ONLY the session named in `:id`, so
+                                ;; switching model in one tab cannot silently move
+                                ;; every other tab, every other project and every
+                                ;; parked session onto it (the reported crosstalk).
+                                global? (boolean (:global params))
+                                opts (cond-> opts global? (assoc :global true))]
                             (when picked
                               (client/set-model! (:id params) picked provider opts)
-                              ;; a global pick writes grog.edn; reload so a NEW
-                              ;; session in this process sees it (the running
-                              ;; session's state was already updated by the loop).
-                              (reload-config!))
+                              ;; A GLOBAL pick writes grog.edn; reload so a NEW
+                              ;; session in this process sees it. A per-session
+                              ;; pick wrote nothing to the file, so there is
+                              ;; nothing to reload — and reloading would only
+                              ;; churn the cache for a change that did not happen.
+                              (when global? (reload-config!)))
                             nil)
               "set-trust" (do (client/set-trust! (:id params) (boolean (:on params))) nil)
               ;; The settings provider picker. `providers` is the shipped
@@ -573,8 +811,8 @@
               ;; their ex-info MESSAGE is what the dialog shows, so a half-filled
               ;; form produces a sentence instead of a broken row. `pick-choice`
               ;; resolves a name to `[url model]` and lets the SAME `set-model`
-              ;; path below write it — one write path, so the GUI, `/model <name>`
-              ;; and the project manifest cannot drift.
+              ;; path below write it — one write path, so the GUI and `/model
+              ;; <name>` cannot drift.
               "choices" {:choices (models/choices-info)
                          :templates (models/choice-templates)
                          :current (models/slot-info nil)}
@@ -612,7 +850,7 @@
       (catch Throwable e
         (respond! nil {:code -32603
                        :message (or (.getMessage e) (str (class e)))
-                       :data {:method method}})))))
+                       :data {:method method}})))))))
 
 ;; --- transports ------------------------------------------------------------
 
@@ -640,8 +878,11 @@
 
 (defn- serve-connection!
   "Read NDJSON lines from one socket connection until it closes. The connection
-  joins the hub for the whole read loop, so it receives every notification."
-  [^SocketChannel ch hub questions]
+  joins the hub for the whole read loop, so it receives every notification.
+
+  `token` is what a request on this connection must present (nil for a Unix
+  socket — the filesystem already decided who may connect)."
+  [^SocketChannel ch hub questions token]
   (let [w (PrintWriter.
            (BufferedWriter.
             (OutputStreamWriter. (Channels/newOutputStream ch) StandardCharsets/UTF_8)))
@@ -654,8 +895,9 @@
         (when-let [line (.readLine rdr)]
           (when-not (str/blank? line)
             (try
-              (handle-request send! (:broadcast! hub) questions
-                              (json/parse-string line true))
+              (binding [*conn-token* token]
+                (handle-request send! (:broadcast! hub) questions
+                                (json/parse-string line true)))
               (catch Throwable e
                 (log! "[grog-server] bad request:" (.getMessage e)))))
           (recur)))
@@ -665,31 +907,27 @@
         (try (.close ch) (catch Throwable _ nil))))))
 
 (defn- serve-socket!
-  "Blocking accept loop. Each accepted connection gets its own thread."
-  [^ServerSocketChannel ssc hub questions]
+  "Blocking accept loop. Each accepted connection gets its own thread, and its
+  own required token (nil for a Unix socket: mode 0600 already admitted it)."
+  [^ServerSocketChannel ssc hub questions token]
   (loop []
     (let [ch (.accept ssc)]
-      (doto (Thread. #(serve-connection! ch hub questions))
+      (doto (Thread. #(serve-connection! ch hub questions token))
         (.setDaemon true)
         (.start))
       (recur))))
 
 (defn- server-bind
-  "TCP interface to bind: GROG_SERVER_BIND, else config :server :bind, else
-  0.0.0.0 (internal network; no auth)."
+  "TCP interface to bind — see `grog.endpoint/bind-address` (LOOPBACK by
+  default; `GROG_SERVER_BIND` / `:server :bind` to widen it)."
   ^String []
-  (or (let [s (System/getenv "GROG_SERVER_BIND")] (when-not (str/blank? s) s))
-      (get-in (config/grog) [:server :bind])
-      "0.0.0.0"))
+  (endpoint/bind-address))
 
 (defn- server-port
-  "TCP port: GROG_SERVER_PORT, else config :server :tcp-port, else 9640.
-  A KNOWN port — that is the point: other machines and the systemd unit all
-  find the SAME server on it."
+  "TCP port — see `grog.endpoint/port` (environment, then config, then 9640).
+  `0` means 'ask the OS', which the rendezvous then publishes as the real one."
   ^long []
-  (long (or (some-> (System/getenv "GROG_SERVER_PORT") parse-long)
-            (get-in (config/grog) [:server :tcp-port])
-            9640)))
+  (endpoint/port))
 
 (defn- bind-tcp!
   "Open + bind the TCP listener (INET family). Returns the channel; the accept
@@ -697,6 +935,39 @@
   ^ServerSocketChannel [^String host ^long port]
   (let [ssc (ServerSocketChannel/open)]
     (.bind ssc (java.net.InetSocketAddress. host (int port)))
+    ssc))
+
+(defn- bind-unix!
+  "Open + bind a Unix-domain socket. This is the transport the ns docstring has
+  promised since it was written and which was NEVER IMPLEMENTED — `open` uses
+  that family only for reading, and every bind went through `InetSocketAddress`.
+  A path that is left over from a crashed spine (no listener) is reclaimed;
+  one with a live listener is left alone and reported, so two spines cannot
+  silently share a name."
+  ^ServerSocketChannel [^String path]
+  (let [f (java.io.File. ^String path)
+        _ (when (and (.exists f)
+                     (try (let [probe (java.nio.channels.SocketChannel/open
+                                       StandardProtocolFamily/UNIX)]
+                            (.connect probe (UnixDomainSocketAddress/of path))
+                            (.close probe)
+                            true)
+                          (catch Throwable _ false)))
+            (throw (ex-info (str "another spine is already listening on " path)
+                            {:socket path})))
+        ;; stale socket file from a dead process: reclaim it
+        _ (when (.exists f) (io/delete-file f true))
+        ssc (ServerSocketChannel/open StandardProtocolFamily/UNIX)]
+    (try
+      (Files/setPosixFilePermissions (.toPath f)
+                                     (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))
+      (catch Throwable _ nil))
+    (.bind ssc (UnixDomainSocketAddress/of path))
+    ;; mode 0600 on the socket: the FILESYSTEM is the credential here
+    (try
+      (Files/setPosixFilePermissions (.toPath f)
+                                     (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))
+      (catch Throwable _ nil))
     ssc))
 
 ;; --- main ------------------------------------------------------------------
@@ -753,18 +1024,97 @@
                     (= "1" (System/getenv "GROG_SERVER_DAEMON")))
         host (server-bind)
         port (server-port)
-        disable-socket? (= "1" (System/getenv "GROG_SERVER_NO_SOCKET"))
-        ssc (when-not disable-socket?
-              (try
-                (let [c (bind-tcp! host port)]
-                  (log! "[grog-server] listening on tcp" host port)
-                  c)
-                (catch Throwable e
-                  (if daemon?
-                    (do (log! "[grog-server] FATAL: socket bind failed:" (.getMessage e))
-                        (System/exit 2))
-                    (do (log! "[grog-server] socket bind skipped:" (.getMessage e))
-                        nil)))))]
+        ;; THE STANDING SPINE NEEDS BOTH TRANSPORTS.
+        ;;
+        ;;  unix socket — the LOCAL client's path: mode 0600, so the filesystem
+        ;;    is the credential and no token is needed. This is what makes
+        ;;    "attach to the running spine" a non-event on one machine.
+        ;;  tcp — other machines and other clients (and the only thing Windows
+        ;;    had). ALWAYS TOKEN-authenticated now, because a standing spine
+        ;;    holds API keys and a shell.
+        ;;
+        ;; `GROG_SERVER_NO_SOCKET=1` disables the UNIX socket; `=tcp` disables it
+        ;; alone. `GROG_SERVER_NO_TCP=1` skips the TCP listener (loopback-only
+        ;; installs, and the test suite).
+        no-socket? (contains? #{"1" "true" "yes" "both"}
+                              (some-> (System/getenv "GROG_SERVER_NO_SOCKET")
+                                      str/lower-case))
+        no-tcp? (contains? #{"1" "true" "yes" "both"}
+                           (some-> (System/getenv "GROG_SERVER_NO_TCP") str/lower-case))
+        socket-path (when-not no-socket? (endpoint/default-socket-path))
+        unix-ssc (when socket-path
+                   (try
+                     (let [c (bind-unix! socket-path)]
+                       (log! "[grog-server] listening on unix" socket-path)
+                       c)
+                     (catch Throwable e
+                       (if daemon?
+                         (do (log! "[grog-server] FATAL: unix bind failed:" (.getMessage e))
+                             (System/exit 2))
+                         (do (log! "[grog-server] unix socket skipped:" (.getMessage e))
+                             nil)))))
+        token (endpoint/random-token)
+        ;; THE BOUND PORT, not the requested one: `port 0` asks the OS for any
+        ;; free port, and publishing the 0 we asked for instead of the one we got
+        ;; makes the rendezvous file a lie a client cannot recover from. An atom
+        ;; because the value is only known after the bind succeeds, and the
+        ;; rendezvous (below) must read what actually happened.
+        !port (atom port)
+        tcp-ssc (when-not no-tcp?
+                  (try
+                    (let [c (bind-tcp! host port)]
+                      (reset! !port (long (.getPort (.getLocalAddress ^ServerSocketChannel c))))
+                      (log! "[grog-server] listening on tcp" host @!port)
+                      c)
+                    (catch Throwable e
+                      ;; A daemon must have at least one listener; a
+                      ;; client-owned spine only cares that ITS transport is up.
+                      (if (and daemon? (nil? unix-ssc))
+                        (do (log! "[grog-server] FATAL: tcp bind failed:" (.getMessage e))
+                            (System/exit 2))
+                        (do (log! "[grog-server] tcp bind skipped:" (.getMessage e))
+                            nil)))))]
+    (when (or unix-ssc tcp-ssc)
+      (log! "[grog-server] endpoint:" (endpoint/whereami (when unix-ssc socket-path)
+                                                         (boolean tcp-ssc))))
+    ;; WHAT THIS SPINE IS, for a BANK: a name, a role, and what it can carry.
+    ;; Read from the environment so a launcher (or systemd unit template) can
+    ;; stand up N workers with no code change; all optional.
+    (let [name (not-empty (or (System/getenv "GROG_SPINE_NAME")
+                              (when daemon? "default")))
+          role (some-> (System/getenv "GROG_SPINE_ROLE") not-empty keyword)
+          labels (some->> (System/getenv "GROG_SPINE_LABELS")
+                          (#(when % (str/split % #",")))
+                          (mapv str/trim)
+                          not-empty)
+          max-sessions (some-> (System/getenv "GROG_SPINE_MAX_SESSIONS") str/trim parse-long)]
+      (when (and name (or unix-ssc tcp-ssc))
+        ;; THE RENDEZVOUS: how a client finds this spine without guessing a port,
+        ;; and how it gets the token it must present on TCP.
+        (endpoint/write-rendezvous!
+         {:socket (when unix-ssc socket-path)
+          :host (when tcp-ssc host)
+          :port (when tcp-ssc @!port)
+          :token token
+          :name name
+          :role role
+          :labels labels
+          :max-sessions max-sessions
+          :daemon? daemon?
+          :no-tcp? (boolean no-tcp?)})
+        ;; AND the directory entry, for anyone asking "what spines are up?"
+        ;; rather than "what is THE spine?" — a bank, a dashboard, a health check.
+        (registry/register!
+         name
+         {:socket (when unix-ssc socket-path)
+          :host (when tcp-ssc host)
+          :port (when tcp-ssc @!port)
+          :token token
+          :role role
+          :labels labels
+          :max-sessions max-sessions
+          :daemon? daemon?
+          :remote? false})))
     ;; clean up the socket file + sessions on the way out
     (.addShutdownHook
      (Runtime/getRuntime)
@@ -773,16 +1123,60 @@
                 (try (doseq [{:keys [id]} (client/sessions)] (client/close! id))
                      (catch Throwable _ nil))
                 (try (mcp-http/stop!) (catch Throwable _ nil))
-                (when ssc
-                  (try (.close ^ServerSocketChannel ssc) (catch Throwable _ nil))))))
-    (if daemon?
-      ;; socket daemon: accept loop owns the main thread; no stdio at all.
-      (serve-socket! ssc hub questions)
-      ;; stdio mode: stdin owns the main thread; the socket (if bound)
-      ;; is served on a daemon thread that dies with the process.
+                ;; un-publish BEFORE the listener goes: a client that reads the
+                ;; file in between must not find a path nobody is serving.
+                (try (endpoint/remove-rendezvous!) (catch Throwable _ nil))
+                (try (registry/unregister-own!) (catch Throwable _ nil))
+                (when unix-ssc
+                  (try (.close ^ServerSocketChannel unix-ssc) (catch Throwable _ nil))
+                  (try (io/delete-file (str socket-path) true) (catch Throwable _ nil)))
+                (when tcp-ssc
+                  (try (.close ^ServerSocketChannel tcp-ssc) (catch Throwable _ nil))))))
+    ;; AUTO-PARK. Started here rather than in an adapter so a spine that is
+    ;; merely ATTACHED to still reaps: the policy belongs to the process that
+    ;; owns the sessions, not to whichever client happens to be open.
+    (when (auto-park/enabled?)
+      (auto-park/start! loop-client/live-sessions
+                        (fn [id] (loop-client/park-session! id)))
+      (log! "[grog-server] auto-park on: idle" (quot (auto-park/idle-ms) 1000) "s"
+            "(+" (quot (auto-park/grace-ms) 1000) "s grace for a watched session)"))
+
+    ;; A DAEMON with no stdio channel has nothing for the main thread to do, so
+    ;; ONE accept loop owns it (the first bound transport) and the other runs on
+    ;; a daemon thread. A client-owned spine keeps stdin on the main thread, as
+    ;; before: stdin EOF is its designed shutdown.
+    (cond
+      daemon?
+      ;; ONE accept loop owns the main thread (there is no stdio to own it), and
+      ;; whichever transport is NOT on it runs on a daemon thread. A daemon with
+      ;; NO listener is an error, not a null dereference: `serve-socket!` on a
+      ;; null channel is an NPE whose stack trace says nothing about the real
+      ;; cause (a bind that was skipped), which is exactly what the launcher's
+      ;; first run reported.
+      (cond
+        unix-ssc
+        (do
+          (when tcp-ssc
+            (doto (Thread. #(serve-socket! tcp-ssc hub questions token))
+              (.setDaemon true)
+              (.start)))
+          (serve-socket! unix-ssc hub questions nil))   ; filesystem-authenticated
+
+        tcp-ssc
+        (serve-socket! tcp-ssc hub questions token)
+
+        :else
+        (do (log! "[grog-server] FATAL: daemon mode with no listener bound (unix and tcp both skipped)")
+            (System/exit 2)))
+
+      :else
       (do
-        (when ssc
-          (doto (Thread. #(serve-socket! ssc hub questions))
+        (when tcp-ssc
+          (doto (Thread. #(serve-socket! tcp-ssc hub questions token))
+            (.setDaemon true)
+            (.start)))
+        (when unix-ssc
+          (doto (Thread. #(serve-socket! unix-ssc hub questions nil))
             (.setDaemon true)
             (.start)))
         (try
@@ -792,4 +1186,7 @@
             (try (doseq [{:keys [id]} (client/sessions)] (client/close! id))
                  (catch Throwable _ nil))
             (try (mcp-http/stop!) (catch Throwable _ nil))
+            (try (endpoint/remove-rendezvous!) (catch Throwable _ nil))
+            (when unix-ssc
+              (try (io/delete-file (str socket-path) true) (catch Throwable _ nil)))
             (System/exit 0)))))))

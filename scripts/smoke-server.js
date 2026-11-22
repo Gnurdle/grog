@@ -19,6 +19,9 @@
 // never exits and the smoke run would hang). SMOKE_PROJECT picks the scratch
 // project (default ni-smoke). SMOKE_LABEL names the log at /tmp/smoke-<label>.log.
 const { spawn } = require("child_process");
+
+// MUST equal grog.wire/protocol-version; scripts/wire-version-test.clj checks it.
+const WIRE = 1;
 const fs = require("fs");
 
 const cmd = process.argv.slice(2);
@@ -43,7 +46,9 @@ const pending = new Map();
 function send(method, params) {
   const id = nextId++;
   const p = new Promise((res) => pending.set(id, res));
-  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }) + "\n");
+  // every frame declares the wire version (src/grog/wire.clj) — a client that
+  // skipped it is refused like any stale UI
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {}, wire: WIRE }) + "\n");
   say(`>>> #${id} ${method} ${JSON.stringify(params || {})}`);
   return p;
 }

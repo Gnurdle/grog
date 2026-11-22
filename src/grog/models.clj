@@ -209,12 +209,13 @@
 
 (defn save-eca-model!
   "Persist `m` as the model id (`[:llm :model]`) in grog.edn atomically — the
-  GLOBAL default for the GUI's chat.
+  model every project runs.
 
-  Called only when the user ticks \"set as global default\" in the models dialog
-  (`grog.client.loop`'s `set-model-fn` with `:global true`). A plain pick writes
-  the PROJECT manifest instead (`grog.projects/set-project-model!`), so one
-  project's choice never rewrites every other project (or every future session)."
+  This is the ONE place a model pick lands (2026-11-09). It used to be the
+  global-only branch, with a plain pick writing the project manifest instead
+  (`grog.projects/set-project-model!`); that pin outranked the global and could
+  not be cleared from the dialog, so a pinned project ignored every later pick.
+  The per-project model is gone, so this is now unconditional."
   [m]
   (save-model! m))
 
@@ -1160,14 +1161,33 @@
         s (when raw (-> raw str/lower-case (str/replace #"\s+" "-")))]
     (when (and s (re-matches choice-name-re s)) s)))
 
+(defn- url-fragment
+  "The `#fragment` of `u`, or nil when there is none / it cannot be parsed.
+
+  A FRAGMENT IS NEVER PART OF AN ENDPOINT. It is a browser-side anchor, and it is
+  the tell-tale of a url copied out of a provider's DASHBOARD address bar rather
+  than its API docs: `https://host/#monitor` is a web page. A fragment is
+  stripped before a request is sent, so `(str base \"/chat/completions\")` on such
+  a base POSTs to the BARE HOST — which answers with its own login-token auth,
+  i.e. a 401 that blames the key. That is the loop that died 2026-11-10."
+  [u]
+  (try
+    (let [x (java.net.URI. (str u))
+          f (.getRawFragment x)]
+      (when (seq f) f))
+    (catch Throwable _ nil)))
+
 (defn- choice-url
   "A normalised endpoint url for a choice, or nil for junk.
 
   Trimmed; trailing slashes removed; a scheme supplied when the user typed a bare
-  host (`localhost:8081/v1` — an overwhelmingly common edit). NOTHING ELSE is
-  rewritten: the path is exactly the user's business, because
-  `api.z.ai/api/paas/v4` and `api.groq.com/openai/v1` are not interchangeable
-  with `/v1`, and a wrong path is a 404 on the first prompt."
+  host (`localhost:8081/v1` — an overwhelmingly common edit). The PATH is not
+  rewritten: `api.z.ai/api/paas/v4` and `api.groq.com/openai/v1` are not
+  interchangeable with `/v1`, and a wrong path is a 404 on the first prompt.
+
+  A url carrying a `#fragment` is REFUSED (nil) — see `url-fragment`. Accepting
+  one saved `...#monitor` as a base and every request then went to the bare
+  host: a 401 saying \"missing or wrong API key\" however right the key was."
   [s]
   (when-let [raw (some-> s str str/trim (str/replace #"/+$" "") not-empty)]
     ;; re-FIND, not re-matches: the pattern names a PREFIX (a scheme followed by
@@ -1181,7 +1201,9 @@
                         ;; a doubled scheme (`http://http://x`) is a half-typed
                         ;; field, not an endpoint — saving it produces a
                         ;; connection failure nobody can explain.
-                        (<= (count (re-seq #"://" u)) 1))
+                        (<= (count (re-seq #"://" u)) 1)
+                        ;; a FRAGMENT makes it a web page, not an endpoint
+                        (nil? (url-fragment u)))
                u))
            (catch Throwable _ nil)))))
 
@@ -1283,9 +1305,12 @@
         u (choice-url raw-u)
         _ (when (and (some-> raw-u str str/trim not-empty) (nil? u))
             (throw (ex-info (str "that is not a URL I can use: " (pr-str raw-u)
+                                 (if (url-fragment raw-u)
+                                   " — it carries a #section anchor, so it is a WEB PAGE from a dashboard,"
+                                   "")
                                  " — e.g. \"http://localhost:8081/v1\" or \"https://openrouter.ai/api/v1\"."
                                  " (Leave it blank to mean the transport you are already on.)")
-                            {:url raw-u :reason :url})))
+                            {:url raw-u :reason (if (url-fragment raw-u) :fragment :url)})))
         mid (some-> (:model m) str str/trim not-empty)
         _ (when (placeholder-model-id? mid)
             (throw (ex-info (str "\"" mid "\" names no model — it is the placeholder some servers ship with. "

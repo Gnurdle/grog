@@ -24,7 +24,8 @@
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [grog.chat :as chat]
-            [grog.client :as client])
+            [grog.client :as client]
+            [grog.wire :as wire])
   (:import (java.io BufferedReader File InputStreamReader)))
 
 (def ^:private call-timeout-ms 300000)
@@ -126,18 +127,41 @@
 
 (defn- call
   "Send a request, block for the response (bounded). Returns :result or throws
-  the server's error."
+  the server's error.
+
+  EVERY FRAME DECLARES `:wire` and EVERY RESPONSE IS CHECKED FOR IT. The spine
+  refuses a mismatched client outright (`grog.wire`), so a stale adapter fails
+  here with a sentence instead of receiving answers in a dialect it misreads. The
+  reverse check is just as important: a CURRENT adapter talking to an OLD spine
+  gets a response with no `:wire`, which is a mismatch too — an unversioned spine
+  cannot be trusted to mean what this build means."
   [method params]
   (let [c (ensure-conn! @!cmd* @!dir*)
         id (swap! (:next-id c) inc)
         p (promise)]
     (swap! (:pending c) assoc id p)
-    (write-msg! c {:jsonrpc "2.0" :id id :method method :params params})
+    (write-msg! c {:jsonrpc "2.0" :id id :method method :params params
+                   :wire wire/protocol-version})
     (let [resp (deref p call-timeout-ms ::timeout)]
       (swap! (:pending c) dissoc id)
       (cond
         (= ::timeout resp)
         (throw (ex-info (str "grog-server: timeout on " method) {:method method}))
+
+        ;; the spine refused our declaration (stale adapter, or stale spine)
+        (= -32002 (get-in resp [:error :code]))
+        (throw (ex-info (str "grog-server: " (get-in resp [:error :message]))
+                        {:method method :wire-mismatch true
+                         :error (:error resp)}))
+
+        ;; the spine answered in another dialect (or predates versioning)
+        (not= wire/protocol-version (:wire resp))
+        (throw (ex-info (str "grog-client: this adapter speaks wire "
+                             wire/protocol-version " but the spine answered with "
+                             (pr-str (:wire resp)) " — one of the two halves is stale;"
+                             " run `bb dist` (or rebuild the adapter) and restart both.")
+                        {:method method :wire-mismatch true
+                         :spine-wire (:wire resp)}))
 
         (:error resp)
         (throw (ex-info (str "grog-server: " (or (get-in resp [:error :message]) "error"))
@@ -205,6 +229,10 @@
         (write-msg! c {:jsonrpc "2.0"
                        :id (swap! (:next-id c) inc)
                        :method "answer-question"
+                       ;; the version rides on EVERY outbound frame, this
+                       ;; fire-and-forget one included — "every frame except the
+                       ;; odd one out" is how a check rots
+                       :wire wire/protocol-version
                        :params {:question-id questionId
                                 :result (if (realized? p)
                                           (deref p)
@@ -239,8 +267,23 @@
     (try (call "close" {:id id}) (catch Throwable _ nil))
     (swap! !sessions dissoc id)
     nil)
+  (destroy [_ id]
+    (try (call "destroy" {:id id}) (catch Throwable _ nil))
+    (swap! !sessions dissoc id)
+    nil)
+  (resume [_ id]
+    (let [snap (call "resume" {:id id})
+          sid (:id snap)
+          state (shadow-state snap)]
+      (swap! !sessions assoc sid {:state state :subs (atom #{})})
+      {:id sid :project (:project snap) :state state :resumed? (:resumed? snap)}))
+  (park [_ id]
+    (let [r (call "park" {:id id})]
+      (when (:ok r) (swap! !sessions dissoc id))
+      r))
   (sessions [_] (vec (or (call "sessions" {}) [])))
   (session [_ id] (call "session" {:id id}))
+  (history [_ id] (vec (or (call "history" {:id id}) [])))
   (connect! [_ id]
     (call "connect" {:id id})
     (when-let [st (:state (get @!sessions id))]
@@ -283,7 +326,9 @@
       (swap! subs (fnil conj #{}) f)))
   (unsubscribe! [_ id f]
     (when-let [{:keys [subs]} (get @!sessions id)]
-      (swap! subs disj f))))
+      (swap! subs disj f)))
+  (watch! [_ id] (call "watch" {:id id}))
+  (unwatch! [_ id] (call "unwatch" {:id id})))
 
 (defn install!
   "Install the remote adapter. `cmd` is the server launch vector (e.g.

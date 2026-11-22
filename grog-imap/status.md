@@ -25,7 +25,7 @@ the MCP SDK (it stays reusable in ordinary JVM/Clojure/babashka apps).
 
 ## Config and secrets
 
-`GROG_IMAP_CONFIG` (a path or inline EDN/JSON) holds account **metadata** only —
+`~/.config/grog/imap.edn` (a path or inline EDN/JSON) holds account **metadata** only —
 `{:name :host :port :tls :user :sasl}` plus the NAME of the store account that
 holds the credential (`:password-secret` / `:refresh-secret`) — with strict
 selection by pre-selected account **name** against an allowlist (never a host the
@@ -37,7 +37,7 @@ application-code and MCP paths are disjoint:
 
 - **Application code** resolves the secret itself (env, Vault, OS keychain) and
   connects in-process:
-  `(imap/connect (assoc account :password (app/get-secret ...)))`. The secret
+  `(imap/connect-account! config "name" {:password (app/get-secret ...)})`. The secret
   never leaves the app process and never touches the MCP or the model.
 - **The MCP** (`main.clj`) resolves the credential itself from **grog's secret
   store** — the OS keyring (service `grog`), and only there — using the store
@@ -59,4 +59,4 @@ allowlist and the password is filled from the provider, never from the model.
 IMAP is inherently stateful (delete/move/copy/append mutate the mailbox).
 **`:read-only` defaults to `true`; mutations are opt-in**, set explicitly with
 `:read-only false` on an account. When `:read-only` is true, the
-mutation-oriented tools are hidden for, or rejected for, that account.
+mutation-oriented tools are rejected at call time for that account (never hidden).

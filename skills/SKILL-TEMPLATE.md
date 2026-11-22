@@ -6,7 +6,8 @@ A skill is a **small, self-contained, reusable capability**: a manifest
 ## Where skills live
 
 `:skills {:roots ["skills"]}` in grog.edn. Each root is resolved **relative to the
-repo root** (it may also be absolute, and `${ENV}` interpolation works).
+repo root** (it may also be absolute or use a leading `~`; `${ENV}` interpolation
+is NOT implemented for skill roots).
 `list_skills`/`read_skill` scan **all** roots; `save_skill` writes to the
 **first** one — so the order of `:roots` *is* the scope choice: the first root is
 where new skills land. Global root = helps every project; add a project root to

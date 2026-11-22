@@ -1,7 +1,7 @@
 # grog-alpaca
 
 An **MCP server** (over stdio) exposing **Alpaca** — market data and trading
-(stocks + options) — to an ECA-driven agent loop.
+(stocks + options) — to grog's agent loop (or any MCP client).
 
 Credentials live in the **OS keyring** (service `grog`); account settings live in
 `~/.config/grog/alpaca.edn`. Read-only by default — order placement is off unless
@@ -29,7 +29,7 @@ you turn it on.
 ```clojure
 {:paper true              ;; true = paper endpoints (default); false = LIVE
  :allow-orders false      ;; read-only unless true
- :stock-feed "iex"        ;; stocks: iex (free) | sip | delayed_sip
+ ;; NOTE: :stock-feed is inert — the per-call `feed` argument wins; pass it on the call.
  :options-feed "indicative" ;; options: indicative (free) | opra (paid)
  :timeout-ms 20000}
 ```
@@ -80,6 +80,7 @@ For a teammate who should **not** have to install the Clojure CLI (just a JRE 17
 
 ```bash
 ./build-uberjar.sh          # Linux/macOS  (build-uberjar.bat on Windows)
+                            # -> target/grog-alpaca.jar (library only; no Main-Class)
 ```
 
 This produces a self-contained **`target/grog-alpaca.jar`** (all deps bundled). The

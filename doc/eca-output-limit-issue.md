@@ -1,7 +1,10 @@
 # Upstream issue: output-limit guard guarantees a 400 on large-context models
 
-The fix belongs in ECA; grog has no lever for it (see "What grog can and cannot
-do" below).
+> **STALE — fixed, and no longer grog's path.** The fork grog built already
+> carries the fix (`max-output-context-ratio` 0.8 in the ECA fork's `models.clj`).
+> More importantly, **grog no longer runs ECA at all** — it runs its own loop
+> (`grog.agent.loop`), which derives the budget from the endpoint's own window and
+> distills-and-retries on overflow. Kept as a record of the bug.
 
 ## Symptom
 
@@ -71,9 +74,8 @@ that leaves no room for input, and fall back to the provider default:
   (`src/grog/core.clj`, `post-chat-stream!`) *does* send `:max_tokens` from
   `:llm :max-tokens`. That path is used by the headless CLI chat — the knob is
   real there.
-* The **ECA path** (what the desktop client uses) never sends it:
-  `grog.eca/prompt!` accepts only `:chatId :model :agent :variant :trust
-  :contexts` (`src/grog/eca.clj` ~492). So on ECA-driven turns `:llm
-  :max-tokens` is a genuine no-op — editing it changes nothing, which matches
-  the observed "my config edits did nothing".
+* The **agent loop** (what the desktop client uses now) DOES read it:
+  `grog.models/completion-reserve` sizes the answer reserve from `:llm
+  :max-tokens`, which shrinks the prompt budget. `src/grog/eca.clj` no longer
+  exists, so the dead-knob explanation below no longer applies.
 * Therefore there is **no grog-side lever** for this. The fix belongs upstream.

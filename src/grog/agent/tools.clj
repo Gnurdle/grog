@@ -25,7 +25,9 @@
             [grog.brave :as brave]
             [grog.fs.walk :as walk]
             [grog.platform :as platform])
-  (:import (java.nio.file FileSystems LinkOption Path Paths)
+  (:import (java.nio ByteBuffer CharBuffer)
+           (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
+           (java.nio.file FileSystems LinkOption Path Paths)
            (java.util.regex Pattern)
            (java.util.concurrent TimeUnit)))
 
@@ -94,84 +96,615 @@
                   (let [i (first (keep-indexed (fn [i c] (when (not= c (nth got i nil)) i)) want))]
                     (str "char " i))))))))
 
-(defn edit-file* [{:keys [cwd path original_content new_content all_occurrences]}]
-  (let [p (expand cwd path)
-        old (str original_content)
-        new (str new_content)]
-    (if (str/blank? old)
-      (bad "edit_file needs a non-empty original_content anchor")
-      (let [text (read-text p)
-            hits (loop [from 0 acc []]
-                   (if-let [i (str/index-of text old from)]
-                     (recur (+ i (count old)) (conj acc i))
-                     acc))
-            n (count hits)]
-        (cond
-          (zero? n)
-          (bad (str "anchor NOT found in " p ". Nothing was written.\n"
-                    "The anchor must match the file BYTE FOR BYTE (read the file first). "
-                    "First 900 chars of what is actually there:\n" (subs text 0 (min 900 (count text)))))
+;; ============================================================================
+;; edit_file — rewritten against the 2026-11-18 defect report (/tmp/ef.md)
+;;
+;; The report's one critical claim was that this tool "reports a verified success
+;; while writing something different from what was asked". Reproduced against the
+;; shipped build, the byte-verification itself was sound: 1 MB replacements, 4 MB
+;; files and 1999 simultaneous hits all landed EXACTLY as requested, and there is
+;; no diff/patch path anywhere in the tool, so "a patch applied only in part" is
+;; not the mechanism. What the report actually hit was a set of REAL, silent,
+;; file-damaging behaviours around that verification — every one of them now
+;; fixed here, and every one covered by a check in
+;; scripts/edit-file-verify-test.clj:
+;;
+;;   1. `new_content` ABSENT was coerced to "". Absent is not empty: the handler
+;;      spliced "" in place of the anchor, DELETED it, and reported a verified
+;;      edit. That is the true mechanism behind the report's "the appended tail
+;;      vanished" / "create! deleted from the file" incidents, and it is why so
+;;      many of their failures involved a payload built by a shell heredoc.
+;;   2. `path` ABSENT fell back to cwd, so `original_path` produced
+;;      "is a directory: /home/chopper/grog-projects" — naming the wrong problem.
+;;   3. CRLF files were uneditable: a byte-exact LF anchor never matched, which is
+;;      why every CRLF edit had to go through Python (and how the escaping damage
+;;      happened). Now EOL-tolerant, writing back in the file's own style.
+;;   4. The file was written even when the result could not be READ. An
+;;      unmatched delimiter or unterminated string was written, verified (the
+;;      bytes WERE right), and reported. Now .clj/.cljs/.cljc/.edn/project.clj
+;;      results are delimiter-checked and a regression is refused, file untouched.
+;;   5. A non-UTF-8/binary file was read with `slurp` — which replaces bad bytes
+;;      with U+FFFD — edited, written back CORRUPTED, and reported verified.
+;;   6. `all_occurrences: "false"` (a string) was truthy, so "replace the first
+;;      hit" replaced all of them.
+;;   7. Anchor-not-found answered with the first 900 characters of the file —
+;;      which in a 300-line file is the ASCII-art banner. It now reports the
+;;      nearest region with line numbers and the differing column.
+;;   8. There was no way to address a region without reproducing it verbatim.
+;;      `start_line`/`end_line` (the report's #5) is now a first-class mode.
+;;   9. A no-op edit reported "1 replacement(s)". (Already fixed upstream; kept.)
+;;
+;; The verification claim is unchanged in spirit and now has more to stand on: on
+;; every success path the file is written, READ BACK, and compared byte-for-byte
+;; with the exact string that was meant to be there; on every failure path
+;; NOTHING is written.
+;; ============================================================================
 
-          (and (> n 1) (not all_occurrences))
-          (bad (str "anchor appears " n " times in " p " — pass all_occurrences to replace all, "
-                    "or extend the anchor so it is unique. Nothing was written."))
+;; --- arguments: "required" means PRESENT ------------------------------------
+
+(defn- key-name [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn- arg-present?
+  "Is `k` present with a non-nil value? Accepts a keyword or a string key — the
+  wire normalises to keywords, but scripts and the schemas name args as strings."
+  [m k]
+  (let [ks (if (keyword? k) [k (name k)] [(keyword (str k)) k])]
+    (boolean (some (fn [kk] (and (contains? m kk) (some? (get m kk)))) ks))))
+
+(defn- arg-val
+  "The value under `k`, trying it as given, as a keyword and as a string."
+  [m k]
+  (let [ks (if (keyword? k) [k (name k)] [(keyword (str k)) k])]
+    (some (fn [kk] (when (contains? m kk) (get m kk))) ks)))
+
+(defn- require-args
+  "The refusal text for ABSENT required arguments, or nil when all are present.
+  The message names what was missing AND what did arrive, so a near-miss such as
+  `original_path` reads as the typo it is instead of as a cwd mystery."
+  [tool-name m required]
+  (let [missing (remove #(arg-present? m %) required)
+        got (->> (keys m) (map key-name) sort)]
+    (when (seq missing)
+      (str tool-name ": required argument(s) missing: "
+           (str/join ", " (map #(str "`" % "`") missing))
+           ". Received: " (if (seq got) (str/join ", " (map #(str "`" % "`") got)) "nothing")
+           ". Nothing was written."))))
+
+(defn- flag?
+  "A boolean argument as the wire actually delivers it. `all_occurrences` passed
+  as the STRING \"false\" used to be truthy, so \"replace the first hit\" replaced
+  every one of them (measured 2026-11-18). Only a real yes is yes."
+  [v]
+  (or (true? v) (= v 1) (= v "true") (= v "1")))
+
+(defn- line-number
+  "A line number as the wire delivers it — 2, 2.0, \"2\", \" 2 \" — or nil when it
+  is not a number at all.
+
+  This exists because a model that has just read `\"offset\": \"74\"` off a file
+  listing WILL send a line as a string, and `(long \"2\")` threw a bare
+  ClassCastException that reached the model as
+  \"class java.lang.String cannot be cast to class java.lang.Number\" — a stack
+  trace's opening line, not an instruction. Caught by probing my own rewrite."
+  [v]
+  (cond
+    (nil? v) nil
+    (number? v) (long v)
+    (string? v) (let [t (str/trim v)]
+                  (when (re-matches #"[+-]?\d+" t) (Long/parseLong t)))
+    :else nil))
+
+;; --- UTF-8, exactly ---------------------------------------------------------
+;;
+;; `slurp` REPLACES undecodable bytes with U+FFFD instead of failing, so a writer
+;; that reads with it writes corruption back as if it were content. Measured on
+;; the shipped build: bytes FF FE 41 42 0D 0A came back from a one-token edit as
+;; EF BF BD EF BF BD 43 44 0D 0A, reported as verified. A mutating tool must
+;; decode STRICTLY or refuse. `read-text` stays lenient — it serves the READERS.
+
+(defn- load-for-edit
+  "Read `path` for a WRITE. Returns {:text s} or {:error msg} — a refusal, not a
+  throw, so it reaches the model as an ordinary tool error."
+  [path]
+  (let [f (io/file path)]
+    (cond
+      (not (.exists f)) {:error (str "no such file: " path)}
+      (.isDirectory f)  {:error (str "is a directory: " path " — `path` must name a FILE")}
+      :else
+      (let [bs (try (java.nio.file.Files/readAllBytes (.toPath f))
+                    (catch java.io.IOException e
+                      (throw (ex-info (str "cannot read " path ": " (.getMessage e)) {:path path}))))
+            decoder (.newDecoder StandardCharsets/UTF_8)
+            in (ByteBuffer/wrap bs)
+            out (StringBuilder.)]
+        (loop []
+          (let [cb (CharBuffer/allocate 8192)
+                res (.decode decoder in cb true)]
+            (.flip cb)
+            (.append out cb)
+            (cond
+              (.isOverflow res) (recur)
+              (.isUnderflow res) {:text (str out)}
+              :else
+              {:error (str "refusing to edit " path ": it is not valid UTF-8 (byte offset "
+                           (.position in) " of " (alength bs) " cannot be decoded). Reading it "
+                           "leniently and writing it back would replace those bytes with U+FFFD "
+                           "and CORRUPT the file, so nothing was written. Use `shell` or "
+                           "`write_file` for binary / non-UTF-8 files.")})))))))
+
+(defn- utf8-lossless?
+  "Can `s` be encoded to UTF-8 without loss? A lone surrogate cannot: the JDK
+  encoder silently emits `?`, so the bytes on disk would differ from the request
+  while a text-level read-back agreed with itself."
+  [^String s]
+  (try
+    (.encode (.onMalformedInput (.newEncoder StandardCharsets/UTF_8) CodingErrorAction/REPORT)
+             (CharBuffer/wrap s))
+    true
+    (catch CharacterCodingException _ false)))
+
+;; --- line endings -----------------------------------------------------------
+;;
+;; Several files in a mixed-ending repo are CRLF. Demanding byte-exact anchors
+;; made the tool unusable on all of them — every CRLF edit went through a shell
+;; heredoc, which is where the report's escaping damage came from. So: match with
+;; EOL tolerance, and write back in the FILE'S OWN style.
+
+(defn- eol-style
+  "The file's dominant line ending: \"\\r\\n\" or \"\\n\"."
+  ^String [^String s]
+  (let [crlf (count (re-seq #"\r\n" s))
+        lf (- (count (re-seq #"\n" s)) crlf)]
+    (if (> crlf lf) "\r\n" "\n")))
+
+(defn- eol-normalized
+  "`s` with every newline spelled `eol`. Literal replacements only — no regex, so
+  `$` and `\\` in the content are never reinterpreted."
+  ^String [^String s ^String eol]
+  (let [flat (str/replace s "\r\n" "\n")]
+    (if (= eol "\n") flat (str/replace flat "\n" "\r\n"))))
+
+(defn- eol-differs?
+  "Does `s` spell its newlines differently from `eol`?"
+  [^String s ^String eol]
+  (and (str/includes? s "\n")
+       (if (= eol "\r\n")
+         (not (str/includes? s "\r\n"))
+         (str/includes? s "\r\n"))))
+
+(defn- flat->orig
+  "Map an offset in the LF-flattened `s` back to an offset in `s` — a CRLF pair in
+  `s` is one LF in the flat string. This is why the replacement is applied to the
+  ORIGINAL text: every byte outside the match survives verbatim, including the
+  line endings of untouched lines (a global re-normalisation would rewrite the
+  whole file's EOLs as a side effect of editing one line)."
+  ^long [^String s ^long fi]
+  (let [n (count s)]
+    (loop [i 0 f 0]
+      (if (or (>= f fi) (>= i n))
+        i
+        (if (and (< (inc i) n) (= \return (.charAt s i)) (= \newline (.charAt s (inc i))))
+          (recur (+ i 2) (inc f))
+          (recur (inc i) (inc f)))))))
+
+(defn- all-indices
+  "Every non-overlapping offset of `needle` in `hay`, from `from`."
+  [^String hay ^String needle ^long from]
+  (if (str/blank? needle)
+    []
+    (loop [at from acc []]
+      (if-let [i (str/index-of hay needle (int at))]
+        (recur (+ (long i) (long (count needle))) (conj acc (long i)))
+        acc))))
+
+(defn- splice
+  "`text` with each [start end] span (in DESCENDING order) replaced by `new`.
+  Descending so earlier offsets stay valid while the list is walked."
+  ^String [^String text spans ^String new]
+  (reduce (fn [^String acc [s e]] (str (subs acc 0 (long s)) new (subs acc (long e))))
+          text
+          spans))
+
+(defn- line-start-offsets
+  "Offset of the first character of each line, 1-based by index."
+  [^String text]
+  (let [n (count text)
+        all (loop [i 0 acc [0]]
+              (if (>= i n)
+                acc
+                (recur (inc i) (if (= \newline (.charAt text i)) (conj acc (inc i)) acc))))]
+    ;; A trailing newline does not START a line: "a\nb\n" is two lines, not three.
+    ;; (The first draft counted the empty string after the final newline, so every
+    ;; file reported one line too many and `end_line` could name a line that does
+    ;; not exist. Its own probe caught it.)
+    (if (and (> (count all) 1) (= n (long (peek all)))) (pop all) all)))
+
+;; --- delimiter balance: the parse guard -------------------------------------
+;;
+;; The report's incidents 1, 2 and 5 wrote Clojure that could not be read at all
+;; — `Unmatched delimiter: }`, five unbound requires, an unbalanced `deftest` —
+;; and called it verified. The bytes HAD landed, which is why the byte-check
+;; passed; but a writer that can TELL the file is now unreadable and says nothing
+;; is exactly the silent success this tool exists to prevent.
+;;
+;; A real reader is the wrong instrument: `read-string` rejects legitimate source
+;; (`#js`, custom tagged literals, reader conditionals) and a false refusal on a
+;; valid file is its own bug. A scanner that understands `"strings"`, `;` comments
+;; and `\c` character literals catches precisely the damage observed — unmatched
+;; or unclosed delimiters, unterminated strings — and nothing else.
+
+(def ^:private guarded-extensions #{"clj" "cljs" "cljc" "cljx" "edn"})
+(def ^:private guarded-names #{"project.clj" "deps.edn" "bb.edn"})
+
+(defn- guarded-file?
+  "Should this path's delimiter balance be checked around an edit?"
+  [p]
+  (let [n (str/lower-case (str (fs/file-name (str p))))]
+    (or (contains? guarded-names n)
+        (contains? guarded-extensions (str/lower-case (str (fs/extension n)))))))
+
+(defn- scan-delimiters
+  "Walk `s` and report its delimiter state at end of input.
+
+  Returns {:ok? true} or {:ok? false :line n :col n :problem \"…\"}. Strings,
+  `;` comments and `\\c` character literals are skipped, so a bracket inside one
+  is never counted."
+  [^String s]
+  (let [n (count s)
+        closers {\) \( \] \[ \} \{}]
+    (loop [i 0 stack [] line 1 col 1 state :code]
+      (if (>= i n)
+        (cond
+          (= :string state)
+          {:ok? false :line line :col col
+           :problem "a string is still open at end of file"}
+          (seq stack)
+          (let [[c l cl] (peek stack)]
+            {:ok? false :line l :col cl
+             :problem (str "`" c "` opened here is never closed")})
+          :else {:ok? true})
+        (let [c (.charAt s i)]
+          (case state
+            :string
+            (cond
+              (= c \\) (recur (min n (+ i 2)) stack line (+ col 2) :string)
+              (= c \") (recur (inc i) stack line (inc col) :code)
+              (= c \newline) (recur (inc i) stack (inc line) 1 :string)
+              :else (recur (inc i) stack line (inc col) :string))
+
+            :comment
+            (if (= c \newline)
+              (recur (inc i) stack (inc line) 1 :code)
+              (recur (inc i) stack line (inc col) :comment))
+
+            ;; :code
+            (cond
+              (= c \;) (recur (inc i) stack line (inc col) :comment)
+              (= c \") (recur (inc i) stack line (inc col) :string)
+              ;; a character literal — \( \) \" \; — is not a delimiter
+              (= c \\) (recur (min n (+ i 2)) stack line (+ col 2) :code)
+              (contains? #{\{ \[ \(} c)
+              (recur (inc i) (conj stack [c line col]) line (inc col) :code)
+              (contains? #{\) \] \}} c)
+              (if (empty? stack)
+                {:ok? false :line line :col col :problem (str "unmatched `" c "`")}
+                (let [[open l _] (peek stack)]
+                  (if (= open (get closers c))
+                    (recur (inc i) (pop stack) line (inc col) :code)
+                    {:ok? false :line line :col col
+                     :problem (str "`" c "` closes the `" open "` opened at line " l)})))
+              (= c \newline) (recur (inc i) stack (inc line) 1 :code)
+              :else (recur (inc i) stack line (inc col) :code))))))))
+
+(defn- parse-guard
+  "Check a replacement against the file's delimiter state.
+
+  Returns `{:refusal …}` for a REGRESSION — the file was readable before this edit
+  and would not be after — `{:warning …}` when the file was ALREADY unbalanced (it
+  is still edited, because the caller may be repairing it, but the report says
+  so), and nil when there is nothing to say.
+
+  Keeping those two in separate channels matters: the first draft returned the
+  warning text as if it were a refusal, so editing an already-broken file was
+  REFUSED with a message beginning `warning:`. Its own probe caught that."
+  [p before-parse want]
+  (let [after-parse (when (some? before-parse) (scan-delimiters want))]
+    (cond
+      (and (true? (:ok? before-parse)) (false? (:ok? after-parse)))
+      {:refusal
+       (str "EDIT REFUSED — it would leave " p " unreadable, so the file was NOT modified.\n"
+            "  delimiter problem after the edit: " (:problem after-parse)
+            " at line " (:line after-parse) ", column " (:col after-parse) ".\n"
+            "  The file parses NOW, so this is a regression in the replacement text "
+            "(an unbalanced bracket or an unterminated string) — not a pre-existing "
+            "condition. The bytes would have landed exactly, which is exactly why the "
+            "byte-check alone was not enough. Re-read the file and fix the text you sent.")}
+
+      (and (some? after-parse) (false? (:ok? after-parse)))
+      {:warning (str "\n  (warning: " p " was ALREADY unbalanced before this edit: "
+                     (:problem after-parse) " at line " (:line after-parse) ")")}
+
+      :else nil)))
+
+;; --- diagnostics: say where the anchor missed, not what the file starts with --
+;;
+;; "First 900 chars of what is actually there" answered with the ASCII banner and
+;; told the caller nothing. The useful facts are: the nearest line, the first
+;; column that differs, and whether the anchor matches once indentation is ignored.
+
+(defn- common-prefix-len
+  ^long [^String a ^String b]
+  (let [n (min (count a) (count b))]
+    (loop [i 0]
+      (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))))
+
+(defn- trim-collapse
+  "Trimmed, with internal whitespace runs collapsed — so an anchor that differs
+  only in indentation is reported as exactly that."
+  ^String [s]
+  (str/trim (str/replace (str s) #"[ \t]+" " ")))
+
+(defn- anchor-diagnostic
+  "Where the anchor nearly matched: line numbers, and the differing column."
+  [^String text ^String old]
+  (let [lines (str/split-lines text)
+        anchor-lines (str/split-lines old)
+        target (str (first anchor-lines))
+        target-flat (trim-collapse target)
+        scored (keep-indexed
+                (fn [i l]
+                  (when (seq target-flat)
+                    (let [lf (trim-collapse l)
+                          score (cond (= lf target-flat) 1000000
+                                      (str/includes? lf target-flat) (+ 10000 (count target-flat))
+                                      (and (seq lf) (str/includes? target-flat lf)) (+ 5000 (count lf))
+                                      :else (* 10 (common-prefix-len lf target-flat)))]
+                      (when (pos? (long score)) [score i]))))
+                lines)
+        best (last (sort-by first scored))
+        idx (second best)]
+    (str
+     (if (nil? idx)
+       (str "No line of the file resembles the anchor's first line "
+            (pr-str (subs target (min 100 (count target)))) ".\n")
+       (let [i (long idx)
+             from (max 0 (- i 2))
+             to (min (count lines) (+ i 3))
+             exact-first? (= (trim-collapse (str (nth lines i))) target-flat)
+             note (cond
+                    (and exact-first? (> (count anchor-lines) 1))
+                    (str "  line " (inc i) " matches the anchor's FIRST line exactly, so the "
+                         "difference is in a LATER line of the anchor — compare anchor lines "
+                         "2+ against the file below.\n")
+                    exact-first?
+                    (str "  line " (inc i) " matches the anchor once whitespace is ignored, "
+                         "but not exactly.\n")
+                    :else
+                    (let [near (str (nth lines i))]
+                      (str "  closest line differs at column "
+                           (common-prefix-len (str/trim near) target)
+                           " of the anchor:\n"
+                           "    file:   " (pr-str (subs near 0 (min 160 (count near)))) "\n"
+                           "    anchor: " (pr-str (subs target 0 (min 160 (count target)))) "\n")))]
+         (str "NEAREST REGION (around line " (inc i) " of " (count lines) "):\n"
+              note
+              (apply str (map (fn [j]
+                                (let [ln (long (+ from j))]
+                                  (format "%6d | %s\n" (inc ln) (nth lines ln))))
+                              (range (- to from)))))))
+     (when (str/includes? old "\r\n")
+       (str "NOTE: your anchor contains CRLF line endings; the file uses "
+            (if (= "\r\n" (eol-style text)) "CRLF" "LF") ". Line endings are matched "
+            "tolerantly, so that is NOT why this failed — the difference is real text "
+            "(indentation, whitespace inside a line, or a character you miscounted).\n")))))
+
+;; --- the two edit shapes ----------------------------------------------------
+
+(defn- commit!
+  "Write `want`, read it back, and report only what was MEASURED. Shared by both
+  edit shapes so the verification cannot differ between them, and so no success
+  line can be emitted for a write that did not land."
+  [p want success-text]
+  (spit p want :encoding "UTF-8")
+  (let [got (read-text p)]
+    (if (= want got)
+      (ok success-text)
+      (bad (str "EDIT FAILED VERIFICATION in " p " — the file on disk does not contain "
+                "what we wrote. No success is being claimed.\n"
+                "written=" (count want) " read-back=" (count got))))))
+
+(defn- eol-note [new eol]
+  (when (eol-differs? new eol)
+    (str "\n  (new_content line endings normalised to the file's "
+         (if (= eol "\r\n") "CRLF" "LF") ")")))
+
+(defn- edit-region
+  "Replace whole lines `ls`..`le` (1-based, inclusive) with `new`.
+
+  The report's #5: to change three lines of a forty-line function the tool
+  demanded the complete old text AND the complete new text, which is exactly the
+  operation humans miscount brackets in — and every retry re-sent a large balanced
+  block, so a mistake in the block was indistinguishable from a tool failure. A
+  region needs neither."
+  [p ^String text ^String new ^String eol before-parse ls le]
+  (let [starts (line-start-offsets text)
+        n-lines (count starts)]
+    (cond
+      (not (and (>= ls 1) (>= le ls) (<= le n-lines)))
+      (bad (str "edit_file: line range " ls "-" le " is not valid for " p " (" n-lines
+                " line(s), 1-based, end_line inclusive). Nothing was written."))
+
+      :else
+      (let [s (long (nth starts (dec ls)))
+            e (if (< le n-lines) (long (nth starts le)) (count text))
+            want (str (subs text 0 s) (eol-normalized new eol) (subs text e))
+            n (- le (dec ls))
+            ;; A region in the MIDDLE of a file must end with a newline, or the
+            ;; first surviving line below is glued onto the last line you sent.
+            ;; Whole-region replacement makes this easy to get wrong, so say it
+            ;; instead of silently producing `THREE-Bfive`.
+            glue (when (and (< le n-lines) (pos? (count new))
+                            (not (str/ends-with? new "\n")))
+                   (str "\n  (note: new_content does not end with a newline, so line "
+                        (inc le) " of the file is now joined onto your last line — send a "
+                        "trailing newline if you meant separate lines)"))]
+        (cond
+          (= want text)
+          (bad (str "NO CHANGE: " p " lines " ls "-" le " already read exactly like the "
+                    "text you sent, so nothing was changed."))
 
           :else
-          (let [want (if all_occurrences
-                       (str/replace text old new)
-                       (str (subs text 0 (first hits)) new (subs text (+ (first hits) (count old)))))
-                replaced (if all_occurrences n 1)
-                ;; DIAGNOSTIC ONLY — the anchor count is reported, never asserted
-                ;; on. See the verification rule below.
-                n-before (count (re-seq (re-pattern (java.util.regex.Pattern/quote old)) text))]
-            (spit p want :encoding "UTF-8")
-            (let [got (read-text p)
-                  ;; WHAT CAN BE ASSERTED: the bytes on disk are exactly what we set
-                  ;; out to write. `want` is computed from `text` (which we read and
-                  ;; checked for a present, unambiguous anchor before touching the
-                  ;; file), so `ok?` alone IS the proof the edit landed — and proof
-                  ;; of the absence of the 2026-10-14 failure (a tool claiming a
-                  ;; replacement it never made: there `got` = `text` ≠ `want`).
-                  ok? (= want got)
-                  old-left (count (re-seq (re-pattern (java.util.regex.Pattern/quote old)) got))
-                  new-times (count (re-seq (re-pattern (java.util.regex.Pattern/quote new)) got))
-                  ;; WHAT CANNOT: an anchor-COUNT heuristic. Counting anchors in the
-                  ;; result was the original test and it is unfixable as a
-                  ;; correctness check, because whether the count rises, falls or
-                  ;; stays is a property of the REPLACEMENT TEXT, not of the edit:
-                  ;;   - `(zero? old-left)` (the original) FAILED every edit that
-                  ;;     kept its anchor, i.e. the ordinary "append below" — a
-                  ;;     LANDED write reported as failed (hit twice 2026-10-19);
-                  ;;   - `(<= old-left n-before)` (the first fix, #14) fixed that
-                  ;;     and still FAILED when `new` CONTAINS `old` — replacing "a"
-                  ;;     with "aa" grows the count and was rejected although the
-                  ;;     file was correct (measured 2026-10-23, see
-                  ;;     scripts/edit-file-verify-test.clj).
-                  ;; Any rule of the form "the count must not increase" therefore
-                  ;; loses a legitimate edit; there is no threshold to tune. The
-                  ;; counts are kept in the messages as evidence for the human, and
-                  ;; the VERDICT is `ok?`.
-                  no-op? (= want text)]
-              (cond
-                (not ok?)
-                (bad (str "EDIT FAILED VERIFICATION in " p " — the file does not contain what we wrote. "
-                          "No success is being claimed.\n"
-                          "written=" (count want) " read-back=" (count got)
-                          " anchor " n-before " -> " old-left
-                          " new-occurrences=" new-times))
+          (let [{:keys [refusal warning]} (parse-guard p before-parse want)]
+            (if refusal
+              (bad refusal)
+              (commit! p want (str "edited " p " — replaced lines " ls "-" le " of " n-lines
+                                   " (" n " line(s)), verified by reading it back"
+                                   (eol-note new eol) warning glue
+                                   "\n  + " (clip new))))))))))
 
-                ;; A NO-OP IS NOT AN EDIT. Reporting "1 replacement(s)" for a file
-                ;; that did not change is the same lie in miniature: an effect was
-                ;; claimed and none exists. Say the effect is absent so the model
-                ;; re-reads the file instead of believing it changed something.
-                no-op?
-                (bad (str "NO CHANGE: " p " already reads exactly like the requested edit — "
-                          "the replacement would leave the file byte-for-byte identical, so nothing "
-                          "was changed. Re-read the file and check the anchor/text you meant to use."))
+(defn- edit-anchor
+  "Replace the exact text `old` (the first hit, or all with `all?`) with `new`.
 
-                :else
-                (ok (str "edited " p " — " replaced " replacement(s), verified by reading it back\n"
-                         "  - " (clip old) "\n  + " (clip new)))))))))))
+  Matching is EOL-tolerant: text and anchor are compared with newlines flattened
+  to LF, then the hit offsets are mapped back to the ORIGINAL bytes, so every
+  character outside the match — including the line endings of untouched lines —
+  survives verbatim."
+  [p ^String text ^String old ^String new ^String eol before-parse all?]
+  (let [flat (eol-normalized text "\n")
+        flat-old (eol-normalized old "\n")
+        hits (all-indices flat flat-old 0)
+        n (count hits)]
+    (cond
+      (str/blank? old)
+      (bad (str "edit_file: `original_content` is empty. For a line range use "
+                "`start_line`/`end_line`; to append, use a non-empty anchor."))
+
+      (zero? n)
+      (bad (str "anchor NOT found in " p ". Nothing was written.\n"
+                "Matching ignores line endings (the file uses "
+                (if (= eol "\r\n") "CRLF" "LF")
+                "), so the difference is in the text itself.\n\n"
+                (anchor-diagnostic text old)))
+
+      (and (> n 1) (not all?))
+      (bad (str "anchor appears " n " times in " p " — pass all_occurrences to replace "
+                "all of them, or extend the anchor so it is unique. Nothing was written."))
+
+      :else
+      (let [spans (->> (if all? hits [(first hits)])
+                       (map (fn [fi] [(flat->orig text (long fi))
+                                      (flat->orig text (+ (long fi) (count flat-old)))]))
+                       reverse
+                       vec)
+            want (splice text spans (eol-normalized new eol))]
+        (cond
+          (= want text)
+          (bad (str "NO CHANGE: " p " already reads exactly like the requested edit — "
+                    "the replacement would leave the file byte-for-byte identical, so "
+                    "nothing was changed. Re-read the file and check the anchor/text you "
+                    "meant to use."))
+
+          :else
+          (let [{:keys [refusal warning]} (parse-guard p before-parse want)]
+            (if refusal
+              (bad refusal)
+              (commit! p want (str "edited " p " — " (count spans) " replacement(s), "
+                                   "verified by reading it back"
+                                   (eol-note new eol) warning
+                                   "\n  - " (clip (if all? (str old "   ×" n) old))
+                                   "\n  + " (clip new))))))))))
+
+(defn edit-file* [args]
+  (let [{:keys [cwd path original_content new_content start_line end_line]} args
+        all? (flag? (arg-val args "all_occurrences"))
+        region? (or (arg-present? args "start_line") (arg-present? args "end_line"))
+        missing (require-args "edit_file" args ["path"])
+        typo (arg-val args "original_path")]
+    (cond
+      missing
+      (bad missing)
+
+      ;; A near-miss NAME is worth naming: the report's #3 was `original_path`.
+      (not (str/blank? (str typo)))
+      (bad (str "edit_file: no `path` argument, but `original_path` = " (pr-str typo)
+                " was supplied. The parameter is `path`. Nothing was written."))
+
+      ;; `path` is NOT defaulted to cwd. A mutating tool that substitutes the
+      ;; working directory for a missing path is one bad guess away from editing
+      ;; the wrong file — and its error ("is a directory") named the wrong problem.
+      (str/blank? (str path))
+      (bad (str "edit_file: `path` is required and must name a FILE. "
+                "It is never defaulted to the working directory. Nothing was written."))
+
+      ;; ABSENT is not the same as EMPTY. Coercing a missing `new_content` to ""
+      ;; silently deleted the anchor and reported a verified edit — the actual
+      ;; mechanism behind the report's "content vanished" incidents.
+      (not (arg-present? args "new_content"))
+      (bad (str "edit_file: `new_content` is required but was ABSENT (not empty). It used "
+                "to be coerced to \"\", which silently DELETED the anchor and reported a "
+                "verified edit. To delete text pass `new_content`: \"\" explicitly; to "
+                "create a file use `write_file`. Nothing was written."))
+
+      ;; THE TWO MODES ARE MUTUALLY EXCLUSIVE, and saying so is the tool's job.
+      ;; Passing an anchor AND a line range used to be resolved silently in favour
+      ;; of REGION — so an anchor the caller believed was protecting a one-line
+      ;; change was ignored, and a 2-line region was replaced instead. That is the
+      ;; same class of defect as the rest of this rewrite: an argument accepted and
+      ;; then not honoured. Refusing is the only safe reading of a contradiction.
+      (and region? (arg-present? args "original_content"))
+      (bad (str "edit_file: give EITHER `original_content` (anchor mode) OR "
+                "`start_line`/`end_line` (region mode) — not both. Both were supplied, so "
+                "it is ambiguous which text you meant to replace, and nothing was written. "
+                "To change one line inside a larger block you already have, use anchor mode "
+                "with the exact text; to replace a run of lines by number, drop "
+                "`original_content`."))
+
+      (and (not region?) (not (arg-present? args "original_content")))
+      (bad (str "edit_file: needs `original_content` (the exact text to replace) or "
+                "`start_line`+`end_line` (1-based, inclusive). Neither was supplied. "
+                "Received: " (str/join ", " (sort (map key-name (keys args))))
+                ". Nothing was written."))
+
+      (and region? (not (arg-present? args "start_line")))
+      (bad "edit_file: `end_line` was given without `start_line`. Nothing was written.")
+
+      (and region? (nil? (line-number (arg-val args "start_line"))))
+      (bad (str "edit_file: `start_line` must be a line NUMBER (1-based), got "
+                (pr-str (arg-val args "start_line")) ". Nothing was written."))
+
+      (and region? (arg-present? args "end_line")
+           (nil? (line-number (arg-val args "end_line"))))
+      (bad (str "edit_file: `end_line` must be a line NUMBER, got "
+                (pr-str (arg-val args "end_line")) ". Nothing was written."))
+
+      ;; `all_occurrences` only means anything in anchor mode. Silently ignoring it
+      ;; would let a caller believe they had asked for something they had not.
+      (and region? all?)
+      (bad (str "edit_file: `all_occurrences` applies to anchor mode only; region mode "
+                "already names exactly one run of lines. Drop it, or use anchor mode. "
+                "Nothing was written."))
+
+      :else
+      (let [p (expand cwd path)
+            new (str (or new_content ""))
+            {:keys [error text]} (load-for-edit p)]
+        (cond
+          error
+          (bad error)
+
+          (not (utf8-lossless? new))
+          (bad (str "edit_file: `new_content` contains an unpaired UTF-16 surrogate, which "
+                    "cannot be written as UTF-8 (it would land as `?`). Nothing was written."))
+
+          :else
+          (let [eol (eol-style text)
+                before-parse (when (guarded-file? p) (scan-delimiters text))]
+            (if region?
+              (let [ls (line-number (arg-val args "start_line"))
+                    le (or (line-number (arg-val args "end_line")) ls)]
+                (edit-region p text new eol before-parse ls le))
+              (edit-anchor p text (str (or original_content "")) new eol before-parse all?))))))))
 
 (defn list-dir* [{:keys [cwd path]}]
   (let [p (expand cwd (or path "."))]
@@ -658,14 +1191,35 @@
     :handler write-file*}
 
    {:name "edit_file"
-    :description (str "Replace exact text in a file. The anchor must match byte-for-byte; "
-                      "the tool re-reads the file afterwards and reports verified true/false.")
+    ;; ECONOMY: this string rides EVERY request, so it carries only what the
+    ;; model needs BEFORE it acts — which shape to pick, that `new_content` is
+    ;; required, and that a refusal is safe to retry. Everything else (EOL
+    ;; tolerance, the delimiter check, absent-vs-empty, binary files) lives in the
+    ;; REFUSAL the model pays for only when it gets it wrong, which is the same
+    ;; rule as the loop's lazy toolbelt: do not pay per-turn for a fact that is
+    ;; only needed once. `scripts/edit-file-verify-test.clj` asserts the budget,
+    ;; because a prose rule with no test regrows at the next helpful edit.
+    :description (str "Edit ONE UTF-8 text file (code included), then re-read it and report "
+                      "what was MEASURED. Pick ONE shape: ANCHOR mode (`original_content` -> "
+                      "`new_content`, the exact text to replace) or REGION mode "
+                      "(`start_line`+`end_line` -> `new_content`, 1-based inclusive, for a "
+                      "block too long to resend verbatim). Both together is REFUSED. "
+                      "`new_content` is required in both modes; `\"\"` deletes. A refused call "
+                      "writes NOTHING and says what to change, so it is always safe to retry.")
     :parameters {:type "object"
-                 :properties {:path {:type "string"}
-                              :original_content {:type "string"}
-                              :new_content {:type "string"}
-                              :all_occurrences {:type "boolean"}}
-                 :required ["path" "original_content" "new_content"]}
+                 :properties {:path {:type "string"
+                                     :description "the FILE to edit — required, never defaults to cwd"}
+                              :original_content {:type "string"
+                                                 :description "ANCHOR mode (exclusive with start_line): the exact text to replace; line endings tolerated. Read the file first — a near miss is reported, not guessed at"}
+                              :new_content {:type "string"
+                                            :description "replacement text, required in BOTH modes (pass \"\" to delete). Normalised to the file's own EOL style"}
+                              :start_line {:type "integer"
+                                           :description "REGION mode: first line to replace, 1-based inclusive"}
+                              :end_line {:type "integer"
+                                         :description "REGION mode: last line to replace, inclusive (defaults to start_line)"}
+                              :all_occurrences {:type "boolean"
+                                                :description "ANCHOR mode: replace every hit, not just the first"}}
+                 :required ["path" "new_content"]}
     :handler edit-file*}
 
    {:name "list_dir"

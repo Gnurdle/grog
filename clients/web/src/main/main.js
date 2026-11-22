@@ -1,13 +1,24 @@
 // grog web client — Electron main: the CLIENT HOST.
 //
-// TWO TRANSPORT MODES, one code path downstream:
-//   EMBEDDED (default) — spawn the grog spine as OUR CHILD and speak NDJSON over
-//     its stdio. The client owns that process: no daemon, no systemd, no socket,
-//     and closing the app ends it cleanly (its stdin hits EOF and the spine tears
-//     down sessions + ECA + MCP children). This is the shipping shape per
-//     doc/multi-client-layout.md (decisions A1/A3): everything on the client.
-//   ATTACH (GROG_SERVER_HOST set) — dial a running server over TCP, for
-//     remote/multi-client use.
+// THE SPINE STANDS ALONE. The GUI is one CLIENT of it, not its owner.
+//
+// Three transports, tried in this order (all one code path downstream):
+//   1. LOCAL SPINE (default, no env needed) — dial the Unix socket a standing
+//      spine published in ~/.config/grog/endpoints/default.json (else the
+//      well-known `$XDG_RUNTIME_DIR/grog-<user>.sock`). No token: the socket is
+//      mode 0600, so the filesystem is the credential.
+//   2. TCP ATTACH (GROG_SERVER_HOST set) — dial a spine on another machine.
+//      Always token-authenticated (`grog.endpoint`); the token comes from the
+//      rendezvous file or GROG_SERVER_TOKEN.
+//   3. EMBEDDED (fallback) — nothing is listening, so spawn the spine as OUR
+//      CHILD over stdio (its stdin EOF is its designed shutdown) and remember
+//      that WE own it: only a spine we spawned may be killed by `shutdown`.
+//
+// Why this order matters: closing the window used to end the spine and every
+// session in it. Now the window closing is just... a client going away, and a
+// turn that was running keeps running. `GROG_SPINE_NO_SPAWN=1` makes the client
+// refuse to spawn at all — the "there is a service, the GUI is only a view"
+// mode, where a missing spine is an error rather than a quiet respawn.
 //
 // It also forwards window focus, which the question-visibility rule needs
 // (doc/clients/web-client-plan.md §3.4.1).
@@ -27,17 +38,48 @@ const LOG = log.install();
 LOG.tee();
 console.log(`[grog-client] log file: ${LOG.path}`);
 
-// Same rendezvous the server computes (grog.server/default-socket-path):
-// GROG_SERVER_SOCKET wins; else $XDG_RUNTIME_DIR/grog-$USER.sock; else tmp.
+// The socket path must be computed EXACTLY as `grog.endpoint/default-socket-path`
+// does, or the client looks where the server never listened: GROG_SERVER_SOCKET
+// wins; else $XDG_RUNTIME_DIR/grog-$USER.sock; else the config home (0700 —
+// NOT /tmp, which is world-writable and would make the socket reachable by any
+// user on the box).
+const CONFIG_HOME =
+  process.env.GROG_CONFIG_HOME
+  || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "grog");
 const SOCKET_PATH =
-  process.env.GROG_SERVER_SOCKET ||
-  path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(),
-            `grog-${process.env.USER || "user"}.sock`);
+  process.env.GROG_SERVER_SOCKET
+  || path.join(process.env.XDG_RUNTIME_DIR || CONFIG_HOME,
+                `grog-${process.env.USER || process.env.USERNAME || "user"}.sock`);
 
-// --- transport configuration (see the header for the two modes) -------------
-const EMBEDDED = !process.env.GROG_SERVER_HOST;
+// --- transport configuration (see the header for the three modes) -----------
+const FORCE_ATTACH = !!process.env.GROG_SERVER_HOST;      // remote/other-machine
+const NO_SPAWN = process.env.GROG_SPINE_NO_SPAWN === "1"; // service-only mode
 const ATTACH_HOST = process.env.GROG_SERVER_HOST || "127.0.0.1";
 const ATTACH_PORT = Number(process.env.GROG_SERVER_PORT || 9640);
+// Where a standing spine publishes how to reach it (grog.endpoint/rendezvous-file).
+const RENDEZVOUS = path.join(CONFIG_HOME, "endpoints", "default.json");
+
+// --- the wire protocol version ----------------------------------------------
+//
+// THIS MUST EQUAL `grog.wire/protocol-version` (src/grog/wire.clj). The number
+// lives twice because the two halves are two languages and there is no codegen
+// between them; `scripts/wire-version-test.clj` READS BOTH FILES and fails the
+// build if they disagree, then proves the refusal against a real spine. A
+// constant kept in two places is only safe when something checks it.
+//
+// What it buys: a renderer older than its spine can no longer be SERVED. Every
+// frame declares this, the spine refuses a mismatch (error -32002) instead of
+// answering in a dialect the UI will misread, and this side refuses a spine that
+// answers with a different number — so "which half is stale" is a fact, not a
+// debugging session. See grog/wire.clj for the full argument.
+const WIRE = 1;
+
+// The one instruction given to a user who is running a stale UI.
+const UPDATE_HINT = "run `bb dist`, then relaunch the app";
+
+
+let mode = null;        // "socket" | "tcp" | "embedded" — what we are running as
+let ownSpine = false;   // did WE spawn it? only then may shutdown kill it
 // The client lives INSIDE the tree it drives (clients/web/src/main), so the
 // spine's working directory must be the TREE ROOT — the one with deps.edn and
 // src/grog. Do not trust path arithmetic alone: verify each candidate — a wrong
@@ -117,7 +159,11 @@ const CONFIG_EXAMPLES_ROOT = PACKAGED ? process.resourcesPath : path.join(GROG_H
 // through the generated config instead), and its own MCP port range.
 const SPINE_ENV_EXTRA = Object.assign(
   {
-    GROG_SERVER_NO_SOCKET: "1",
+    // NO TCP: a client-owned spine must not fight over a known port. But DO bind
+    // the Unix socket — that is what lets a second window (or a CLI) attach to
+    // the spine this app spawned instead of starting a twin that would fight it
+    // for the project locks and the tool ports.
+    GROG_SERVER_NO_TCP: "1",
     GROG_MCP_HTTP: "0",
     GROG_MCP_BASE_PORT: process.env.GROG_MCP_BASE_PORT || "9800",
     GROG_DOCS_DIR: DOCS_DIR,
@@ -171,7 +217,7 @@ function notifyRenderer() {
   send("server-status", {
     connected,
     path: transportLabel(),
-    mode: EMBEDDED ? "embedded" : "attach",
+    mode: mode || (FORCE_ATTACH ? "tcp" : "socket"),
     retrying: !connected && retryTimer != null,
     attempts: retryAttempts,
     nextRetryAt,
@@ -183,14 +229,46 @@ function rejectAll(reason) {
   pending.clear();
 }
 
+// THE LADDER. Try what is already listening before creating anything: a spine
+// that is standing (systemd unit, a previous launch, an explicit `grog-server`)
+// is the normal case now, and spawning a second one would fight it for the
+// project locks and the tool ports.
 function connect() {
   if (sock || connecting) return;
   // A backoff retry is already pending: don't let renderer calls respawn now.
   // (scheduleRetry clears retryTimer before calling connect(), so the retry
   // itself gets through.)
   if (retryTimer) return;
-  if (EMBEDDED) spawnSpine();
-  else attach();
+
+  if (FORCE_ATTACH) { mode = "tcp"; attachTcp({ host: ATTACH_HOST, port: ATTACH_PORT, token: process.env.GROG_SERVER_TOKEN }); return; }
+
+  // 1. the published local endpoint
+  const ep = readRendezvous();
+  if (ep && ep.socket) { mode = "socket"; attachSocket(ep.socket); return; }
+
+  // 2. the well-known socket path (a spine that has not published yet, or whose
+  //    file we cannot read)
+  if (socketExists(SOCKET_PATH)) { mode = "socket"; attachSocket(SOCKET_PATH); return; }
+
+  // 3. nothing listening: spawn, and remember that it is OURS
+  if (NO_SPAWN) {
+    down(`no spine listening at ${SOCKET_PATH} — start it (systemctl --user start grog-server), or unset GROG_SPINE_NO_SPAWN to let the app start one`);
+    scheduleRetry();
+    return;
+  }
+  mode = "embedded";
+  spawnSpine();
+}
+
+function readRendezvous() {
+  try {
+    const raw = fs.readFileSync(RENDEZVOUS, "utf8");
+    return JSON.parse(raw);
+  } catch { return null; }
+}
+
+function socketExists(p) {
+  try { return !!p && fs.statSync(p).isSocket(); } catch { return false; }
 }
 
 // Resolves once a transport is up, so a renderer call that arrives during
@@ -238,6 +316,27 @@ function onLine(line) {
   if (msg.id && pending.has(msg.id)) {
     const { resolve, reject } = pending.get(msg.id);
     pending.delete(msg.id);
+    // THE HANDSHAKE FROM THIS SIDE. The spine stamps every response with its own
+    // wire number; if it does not match ours, that answer was written in another
+    // dialect and every field in it may mean something else. Fail the call with
+    // a sentence instead of handing the renderer data it will misread. A spine
+    // that predates versioning omits the field entirely — which is itself the
+    // signal (undefined !== 1).
+    //
+    // A structured refusal (code -32002) is the same fact arriving the other way
+    // round: the spine looked at OUR declaration and said no. Both paths land in
+    // the same modal.
+    if ((msg.error && msg.error.code === -32002) || msg.wire !== WIRE) {
+      const we = msg.error && msg.error.code === -32002
+        ? Object.assign(new Error(msg.error.message || "wire protocol mismatch"),
+                        { name: "WireError", code: -32002,
+                          spineWire: (msg.error.data || {})["spine-wire"] ?? msg.wire ?? null,
+                          clientWire: WIRE })
+        : new WireError(msg);
+      noteWireMismatch(we);
+      reject(we);
+      return;
+    }
     if (msg.error) reject(new Error(msg.error.message || "server error"));
     else resolve(msg.result);
   } else if (msg.method) {
@@ -245,6 +344,54 @@ function onLine(line) {
     if (needsAttention(msg)) requestAttention();
   }
 }
+
+// The client-side wire refusal, as a throwable that carries the structured facts
+// as well as the sentence (the renderer paints the sentence; the log gets both).
+class WireError extends Error {
+  constructor(msg) {
+    const spineWire = msg && msg.wire;
+    const staleSpine = spineWire === undefined || spineWire === null;
+    super(`grog: wire protocol mismatch — ${staleSpine
+      ? `this SPINE is stale (it declares no wire version; this UI needs ${WIRE}) — restart grog-server, or ${UPDATE_HINT}`
+      : `this SPINE speaks wire ${spineWire}, this UI needs ${WIRE} — ${UPDATE_HINT}`}`);
+    this.name = "WireError";
+    this.code = -32002;
+    this.spineWire = spineWire === undefined ? null : spineWire;
+    this.clientWire = WIRE;
+  }
+}
+
+// HOW BADLY TO SAY IT. A wire mismatch is not a transient outage, so the
+// reconnect ladder and its "retrying…" banner are the WRONG advice — it will
+// never come back on its own. So: stop retrying, and put a modal on screen that
+// cannot be mistaken for a dialog. This is the "spank": the user is told which
+// half is stale and given the one command that fixes it.
+//
+// Idempotent — every pending call fails through here, and a modal per failure
+// would stack. The first is the one that matters; the rest are the same fact.
+let wireRefused = null;   // {message, spineWire, clientWire} once detected
+function noteWireMismatch(we) {
+  if (wireRefused) return;          // already shouting; do not stack
+  wireRefused = {
+    message: we.message,
+    spineWire: we.spineWire,
+    clientWire: we.clientWire,
+  };
+  console.error(`[grog-client] ${we.message}`);
+  // STOP THE LADDER. Retrying a protocol mismatch loops forever with a banner
+  // that says "reconnecting", which is exactly the misleading state this whole
+  // mechanism exists to end.
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  connected = false;
+  try { if (sock) { sock.end(); sock = null; } } catch { /* best effort */ }
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("grog:notify", { method: "wire-refused", params: wireRefused });
+    // A stale UI is the user's blocker, not a background event: raise it.
+    requestAttention();
+  }
+}
+
+
 
 function pump(stream) {
   stream.on("data", (b) => {
@@ -259,7 +406,9 @@ function pump(stream) {
 }
 
 function transportLabel() {
-  return EMBEDDED ? `${SPINE_CMD} ${SPINE_ARGS.join(" ")}` : `${ATTACH_HOST}:${ATTACH_PORT}`;
+  if (mode === "embedded") return `${SPINE_CMD} ${SPINE_ARGS.join(" ")}`;
+  if (mode === "tcp") return `${ATTACH_HOST}:${ATTACH_PORT}`;
+  return SOCKET_PATH;
 }
 
 function onReady(label) {
@@ -292,6 +441,8 @@ function down(why) {
 // stops it from also binding a TCP port.
 function spawnSpine() {
   connecting = true;
+  ownSpine = true;   // we created it, so `shutdown` may end it — nothing else may
+  mode = "embedded";
   console.log(`[grog-client] spawning spine (${GROG_HOME}): ${SPINE_CMD} ${SPINE_ARGS.join(" ")}`);
   spine = spawn(SPINE_CMD, SPINE_ARGS, {
     cwd: GROG_HOME,
@@ -323,22 +474,50 @@ function spawnSpine() {
   spine.on("spawn", () => { sock = spine.stdin; onReady(`child pid ${spine.pid}`); });
   spine.on("exit", (code, sig) => {
     spine = null;
+    ownSpine = false;
     if (!connected && !sock) return;   // start-up failure already reported
     down(`spine exited (code ${code}${sig ? ", " + sig : ""})`);
     scheduleRetry();                   // client-owned spine died: bring it back
   });
 }
 
-// ATTACH: dial an already-running server (a daemon, or a remote host).
-function attach() {
+// ATTACH over the Unix-domain socket: the local spine, and the transport with no
+// token (mode 0600 on the socket is the credential).
+function attachSocket(socketPath) {
   connecting = true;
-  const s = net.connect(ATTACH_PORT, ATTACH_HOST);
+  const s = net.connect(socketPath);
   sock = s;
-  s.on("connect", () => onReady(`${ATTACH_HOST}:${ATTACH_PORT}`));
+  s.on("connect", () => onReady(`unix ${socketPath}`));
   pump(s);
   const lost = (err) => {
     if (connected || err) console.log(`[grog-client] disconnected: ${err ? err.message : "closed"}`);
-    down(`grog-server unreachable at ${ATTACH_HOST}:${ATTACH_PORT}`);
+    down(`grog spine not reachable at ${socketPath}`);
+    scheduleRetry();
+  };
+  s.on("error", lost);
+  s.on("close", () => lost(null));
+}
+
+// ATTACH over TCP: another machine, or a local spine whose socket we could not
+// use. ALWAYS needs the token — a standing spine holds API keys and a shell, so
+// an unauthenticated TCP path is not a thing any more (grog.endpoint).
+let authToken = null;
+function attachTcp({ host, port, token }) {
+  connecting = true;
+  authToken = token || (readRendezvous() || {}).token || null;
+  const s = net.connect(port, host);
+  sock = s;
+  s.on("connect", () => {
+    if (!authToken) {
+      // Say WHY, once, instead of letting every call fail with "unauthorized".
+      console.error(`[grog-client] TCP attach to ${host}:${port} has no token — set GROG_SERVER_TOKEN, or read ${RENDEZVOUS}`);
+    }
+    onReady(`${host}:${port}`);
+  });
+  pump(s);
+  const lost = (err) => {
+    if (connected || err) console.log(`[grog-client] disconnected: ${err ? err.message : "closed"}`);
+    down(`grog-server unreachable at ${host}:${port}${authToken ? "" : " (no token)"}`);
     scheduleRetry();
   };
   s.on("error", lost);
@@ -370,7 +549,14 @@ const call = async (method, params) => {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    sock.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }) + "\n");
+    // `wire` rides beside `token`: one self-describing frame, and impossible to
+    // forget when a method is added — the same reason the token lives here
+    // rather than inside `params`.
+    const frame = { jsonrpc: "2.0", id, method, params: params || {}, wire: WIRE };
+    // TCP is authenticated per frame (grog.endpoint): one self-describing line,
+    // impossible to forget when a method is added.
+    if (mode === "tcp" && authToken) frame.token = authToken;
+    sock.write(JSON.stringify(frame) + "\n");
   });
 };
 
@@ -749,6 +935,16 @@ ipcMain.handle("grog:call", (_e, method, params) => call(method, params));
 ipcMain.handle("grog:focused", () => !!(win && win.isFocused()));
 ipcMain.handle("grog:socket-path", () => SOCKET_PATH);
 
+// EXIT — "close the last tab" arrives here as "close the window". This is the
+// SAME path as the titlebar ✕: `win.close()` fires `window-all-closed`, which
+// calls `shutdown()`, which detaches from the spine and kills only a spine this
+// client spawned. Doing the teardown here instead would be a second exit path,
+// and the second one is where the ownership rule gets forgotten.
+ipcMain.handle("grog:quit", () => {
+  if (win && !win.isDestroyed()) win.close();
+  return true;
+});
+
 // The in-client log pane (a toolbar toggle, off by default). The log FILE is
 // always written — this only decides whether new lines are pushed to the
 // renderer, so an unopened pane costs nothing.
@@ -923,10 +1119,14 @@ function killSpineTree(pid) {
 // shutdown (the spine sees EOF, closes sessions, releases locks, exits); the
 // tree kill is the fallback for a slow teardown and for the grandchild MCP JVMs
 // that neither Windows nor POSIX cascades to.
+// THE OWNERSHIP RULE. A spine we spawned is a child we must not leak (its MCP
+// grandchildren would keep running). A spine we ATTACHED to is somebody else's —
+// a systemd unit, another window, another machine — and killing it would end
+// sessions we never owned. So: detach always, kill only what we created.
 function shutdown(reason) {
   if (sock) sock.end();
-  const pid = spine && spine.pid;
-  console.log(`[grog-client] shutdown (${reason})`);
+  const pid = ownSpine && spine && spine.pid;
+  console.log(`[grog-client] shutdown (${reason})${pid ? "" : " — attached, not ours to stop"} (mode ${mode})`);
   if (!pid) { LOG.close(); app.quit(); return; }
   setTimeout(() => {
     killSpineTree(pid);

@@ -42,9 +42,13 @@
   ;;                (local-only escape hatch — the server uses it to wire its
   ;;                console publisher; never crosses the wire)
   ;; returns {:id .. :project .. :state <grog.chat state, local only>}
-  (close [this id])
-  (sessions [this])   ; -> vector of (snapshot) maps, each with :id
+  (close [this id])       ; DETACH: drop it from the client, keep its record on disk
+  (destroy [this id])     ; remove the session AND its persisted record
+  (resume [this id])      ; -> {:id :project :state} loading a record back into memory
+  (park [this id])        ; -> {:ok bool :id :state (string) :error (string)}
+  (sessions [this])   ; -> vector of state maps, each with :id and :state (string)
   (session [this id]) ; -> snapshot map or nil
+  (history [this id]) ; -> the stored conversation (vector of {:role :content})
   (connect! [this id])     ; eager ECA connect (the tab-open path does this)
   (disconnect! [this id])  ; alias of close, kept for the UI's :disconnect! slot
   (prompt! [this id text] [this id text contexts]) ; queue a prompt (optional ECA contexts: images/files/…)
@@ -52,13 +56,23 @@
   (stop! [this id])
   (answer! [this id ans])  ; ans = {:approval-id .. :decision ..}
   (set-model! [this id model] [this id model source] [this id model source opts])
-  ;; opts (optional map): {:global true? :url <transport>?}
-  ;;   :global write grog.edn's `:llm :model` (the default every project
-  ;;           inherits) instead of this project's manifest
-  ;;   :url    the transport the pick was made against, persisted as `:llm :url`
+  ;; opts (optional map): {:url <transport>? :global true?}
+  ;;   :url    the transport the pick was made against; pinned on THIS session so
+  ;;           its model and its endpoint stay one choice
+  ;;   :global true = "make this the default" — the ONLY case in which a pick
+  ;;           writes grog.edn's `:llm :model`/`:llm :url`. Without it a pick is
+  ;;           per-session, so switching model in one tab cannot move another
+  ;;           tab, another project or a parked session onto it.
   (set-trust! [this id on?])
   (subscribe! [this id f])   ; f receives stamped events, per session
-  (unsubscribe! [this id f]))
+  (unsubscribe! [this id f])
+  ;; A WATCH is a CLIENT saying "I am looking at this session right now". It is
+  ;; NOT the same as subscribing: the spine subscribes to every session it opens
+  ;; (that is how events reach the hub), so a subscriber count cannot distinguish
+  ;; a human's attention from the server's own bookkeeping — and auto-park must
+  ;; not park a session someone is reading. Returns the new watch count.
+  (watch! [this id])
+  (unwatch! [this id]))
 
 (defonce ^:private !impl (atom nil))
 
@@ -90,8 +104,12 @@
 
 (defn open! [opts] (open (need) opts))
 (defn close! [id] (close (need) id))
+(defn destroy! [id] (destroy (need) id))
+(defn resume! [id] (resume (need) id))
+(defn park! [id] (park (need) id))
 (defn sessions [] (sessions (need)))
 (defn session [id] (session (need) id))
+(defn history [id] (history (need) id))
 (defn connect! [id] (connect! (need) id))
 (defn disconnect! [id] (disconnect! (need) id))
 (defn prompt!
@@ -107,3 +125,5 @@
 (defn set-trust! [id on?] (set-trust! (need) id on?))
 (defn subscribe! [id f] (subscribe! (need) id f))
 (defn unsubscribe! [id f] (unsubscribe! (need) id f))
+(defn watch! [id] (watch! (need) id))
+(defn unwatch! [id] (unwatch! (need) id))

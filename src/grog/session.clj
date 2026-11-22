@@ -99,6 +99,18 @@
                   (not (.isAfter st (Instant/ofEpochMilli (long since-ms)))))))))
     (catch Exception _ false)))
 
+(defn pid-alive-at?
+  "True only when `pid` exists AND is the process that was running at
+  `since-ms` — the same recycled-pid test `holder` uses for locks, exposed
+  because a persisted SESSION RECORD makes exactly the claim a lock does: \"the
+  process that wrote me is still the one running this turn\".
+
+  Shared, not copied: two spellings of this rule drift, and the looser one's
+  failure mode is a session reported as running by a process that died last
+  Tuesday."
+  [pid since-ms]
+  (alive? pid since-ms))
+
 (defn holder
   "The lock map when `proj` is held by ANOTHER live session, else nil.
 

@@ -6,10 +6,11 @@
   as context for the model (see `grog.chat-context`).
 
   A project is a first-class entity: a directory with an optional `project.edn`
-  manifest (name, description, model, MCP servers, appearance). Grog is **always
-  in exactly one project** — resolved on startup from the last-used marker, else
-  a configured default, else the first project; `resolve-active-project` guarantees
-  this invariant.
+  manifest (name, description, MCP servers, appearance — but NOT a model; a
+  `:model` key is read by nothing, see the note below `manifest-for`). Grog is
+  **always in exactly one project** — resolved on startup from the last-used
+  marker, else a configured default, else the first project;
+  `resolve-active-project` guarantees this invariant.
 
   Convention inside a project dir (`~/grog-projects/<project>/`):
     - `project.edn` — optional manifest
@@ -265,20 +266,38 @@
     (read-manifest d)
     {}))
 
-(defn project-model
-  "A project's OWN model, from its manifest, or nil to fall back to the global
-  default.
-
-  This is what makes the model PER PROJECT: `project.edn` carries `:model`, and a
-  pick in the settings dialog writes THERE rather than into grog.edn — so
-  switching projects switches models, and one project's choice never rewrites
-  another's (or every future session's)."
-  [name]
-  (some-> (manifest-for name) :model str str/trim not-empty))
+;; THERE IS NO PER-PROJECT MODEL. Removed 2026-11-09.
+;;
+;; `project-model` / `set-project-model!` used to let a `project.edn` `:model`
+;; outrank the global default. That made the model a PER-PROJECT PIN, and a pin
+;; cannot be moved by the thing that is supposed to move it: the Models dialog is
+;; wired to write the GLOBAL default (`set-model` with `:global true`), so picking
+;; a model inside a pinned project changed grog.edn and nothing else — the project
+;; kept resolving to its manifest id, every new session, forever. Reported as
+;; "it always loses the model selection and has to be reset", and the reset was
+;; deleting the key from the manifest by hand.
+;;
+;; A pin could also only be READ or OVERWRITTEN, never cleared (write-manifest!
+;; merges, and set-project-model! refuses a blank), so nothing in the GUI could
+;; escape it. SIXTEEN manifests had accumulated one — some written by a version
+;; that predates the one-model rule, which is why the ids were stale (`aion-labs/
+;; aion-2.0`, a legacy `:small-model`) and pointed at whatever endpoint the
+;; global config happened to name.
+;;
+;; The model is now ONE machine-level choice, shared by every project: pick in the
+;; Models dialog, `/model`, or the RPC, and it is what every project runs next.
+;; A `:model` left in an old manifest is IGNORED rather than honoured, so this is
+;; safe on a box whose manifests were never cleaned up.
+;;
+;; Nothing here reads `:model` any more. If a future feature wants a per-project
+;; model it must be a SEPARATE, CLEARABLE key with the dialog able to write it —
+;; not a shadow of the global default that a pick cannot reach.
 
 (defn write-manifest!
   "Write/update a project's `project.edn`, preserving other keys. `m` is a map
-  of manifest fields (:description :model :mcp :appearance ...)."
+  of manifest fields (:description :mcp :appearance :requires-skill ...).
+
+  There is deliberately no `:model` here — see the note above."
   [name m]
   (let [d (ensure-project-dir! name)
         f (manifest-file d)
@@ -286,14 +305,6 @@
     (spit f (with-out-str (pprint/pprint (into (sorted-map) merged)))
           :encoding "UTF-8")
     merged))
-
-(defn set-project-model!
-  "Record `model` as `name`'s model in its manifest (the per-project default).
-  Returns the model, or nil when it was blank."
-  [name model]
-  (let [m (some-> model str str/trim not-empty)]
-    (when m (write-manifest! name {:model m}))
-    m))
 
 (defn ensure-project-dir!
   "Create (if needed) and return the project dir for `name`."

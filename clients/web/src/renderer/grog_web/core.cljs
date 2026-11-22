@@ -17,14 +17,53 @@
 
 ;; Forward declaration: `!follow?` is defined with the transcript further down,
 ;; but the `:send` handler above uses it (sending re-pins to the bottom).
-(declare !follow?)
+;; `overlay` is likewise defined with the dialogs, but the wire-refusal sheet is
+;; declared earlier (it is not a dialog — it is a hard stop) and uses it.
+(declare !follow? overlay)
 
 (defn- usage-text
-  "Compact one-line summary of an ECA `usage` content."
+  "Compact one-line summary of an ECA `usage` content.
+
+  ALWAYS yields a token count (`0 tok` when `c` is nil). The status bar renders
+  this unconditionally — see `status-bar` — so returning an empty string for a
+  session that has not finished a step yet would blank the one number the reader
+  is watching."
   [c]
-  (str (:sessionTokens c) " tok"
+  (str (or (:sessionTokens c) 0) " tok"
        (when (:lastMessageCost c) (str " · msg $" (:lastMessageCost c)))
        (when (:sessionCost c) (str " · $" (:sessionCost c)))))
+
+;; THE TWO SPELLINGS OF USAGE, AND WHY THIS EXISTS. There genuinely are two, and
+;; they meet in this file:
+;;
+;;   * the EVENT stream (`usage` content) is camelCase — `:sessionTokens`,
+;;     `:sessionCost` — modelled on ECA's wire shape;
+;;   * the SPINE's own state (`chat/snapshot`, and so the session RECORD on disk)
+;;     is kebab-case — `:session-tokens`, `:session-cost` — because it is Clojure
+;;     data end to end.
+;;
+;; `usage-text` reads the camelCase keys, which is right for a live event. But a
+;; tab that is OPENED or RESUMED is built from a SNAPSHOT, not from an event, so
+;; its usage arrives kebab-case and every lookup missed: the total rendered
+;; `0 tok` for a conversation that had spent half a million tokens — and it stayed
+;; that way until the next turn end, when an event finally arrived. That is
+;; precisely the number this figure exists to answer, so the gap is closed at the
+;; boundary instead of teaching every reader both shapes.
+(defn- normalize-usage
+  "Coerce a usage map from EITHER spelling into the camelCase shape `usage-text`
+  and the status bar read. Unknown extra keys pass through untouched, so a future
+  field is not silently dropped; a nil / non-map value is nil."
+  [u]
+  (when (map? u)
+    (cond-> u
+      (and (nil? (:sessionTokens u)) (some? (:session-tokens u)))
+      (assoc :sessionTokens (:session-tokens u))
+
+      (and (nil? (:sessionCost u)) (some? (:session-cost u)))
+      (assoc :sessionCost (:session-cost u))
+
+      (and (nil? (:lastMessageCost u)) (some? (:turn-cost u)))
+      (assoc :lastMessageCost (:turn-cost u)))))
 
 ;; --- tok/s: the LIVE counter -------------------------------------------------
 ;;
@@ -202,6 +241,14 @@
       "reasonText"      {:kind :thinking :text (str (or text ""))}
       "toolCalled"      {:kind :tool     :text (str "⚙ " (or summary name "tool"))}
       "toolCallRun"     {:kind :tool     :text (str "⚙ " (or summary name "tool"))}
+      ;; THE MEASURED RATE IS NOT PART OF THE ANSWER. It is a per-step diagnostic
+      ;; the loop publishes for the reader (and for a remote client), and it used
+      ;; to arrive as `"text"` — which is `:answer`: painted in the answer colour,
+      ;; and coalesced INTO the answer blob, so the prose ran straight into
+      ;; "(1.2 tok/s …)" with no line break. Its own kind gives it its own
+      ;; segment, which is what supplies the newline above it (the transcript's
+      ;; `space-y-3`) and the thinking colour below.
+      "rate"            {:kind :rate     :text (str (or text ""))}
       ;; "usage" is deliberately NOT a segment here. It arrives mid-stream, and a
       ;; segment landing between two :answer/:thinking chunks BREAKS the
       ;; consecutive-run coalescing in `append-segment` — the answer gets split in
@@ -249,7 +296,11 @@
 ;; `/help` LOCALLY from this, instead of round-tripping the spine's text dump.
 (def ^:private help-rows
   [["/help"    "this list — everything grog can be told to do"           "—"]
-   ["/project" "list · switch · create (/project new <name>) · delete"   "Ctrl+T new tab · Ctrl+W close · Ctrl+Tab cycle · Ctrl+1‑9 jump"]
+   ["/project" "list · switch · create (/project new <name>) · delete"   "Ctrl+T new tab · Ctrl+W close (last one exits) · Ctrl+Shift+T all tabs · Ctrl+Tab cycle · Ctrl+1‑9 jump"]
+   ;; the discoverable half of parked sessions: a user who never learns this
+   ;; exists cannot tell the difference between "parked" and "lost".
+   ["sessions" "everything running AND everything parked — pick one back up"
+    "the Sessions dialog (Ctrl+Shift+S) — a closed tab is kept, not deleted"]
    ["/model"   "show the current model + recents, or switch: /model <n> / <name>" "the Models dialog (Ctrl+M) — and the status bar's model line"]
    ["/provider"
     "list the transport catalogue, or set it: /provider <id> · add a port for a LOCAL server (/provider strata 8081 — a second launch)"
@@ -259,9 +310,75 @@
    ["/doctor"  "check what is installed and whether it holds together"   "—"]
    ["/reset"   "factory reset, if things get too wonky"                  "—"]])
 
+;; --- the SEND KEY: Enter, or Ctrl+Enter -------------------------------------
+;;
+;; A one-line chat box wants Enter-to-send. A box people paste stack traces and
+;; multi-paragraph prompts into does not — there Enter must be a newline, and
+;; Ctrl+Enter sends. Which one a user wants is a matter of what they type into
+;; grog, and there is no right answer for everyone, so it is a setting.
+;;
+;; Stored like the font size and the per-kind styles: renderer-local in
+;; `localStorage`, because it is a property of how THIS client's keyboard behaves,
+;; not of the spine's configuration — two windows with different habits are not a
+;; contradiction. The default is Ctrl+Enter, which is what grog has always done;
+;; flipping the setting must therefore never change behaviour for anyone who never
+;; opens Settings.
+;;
+;; ONE predicate (`send-key?`) decides, and `send-key-label` names it — every
+;; surface that shows the binding (the composer placeholder, the hint line under
+;; it, `/help`, the onboarding step) reads the LABEL rather than hard-coding
+;; "Ctrl+Enter". That is the whole bug this feature otherwise creates: a hint
+;; that says "Ctrl+Enter sends" while Enter sends is worse than no hint, because
+;; the user believes it and blames the app when their newline vanishes.
+
+(def ^:private send-key-local-storage-key "grog-web.enter-sends")
+
+(defn send-key?
+  "Should THIS keydown event send? `enter-sends?` is the setting:
+    false (default) — Enter is a newline, Ctrl+Enter (or Cmd+Enter) sends;
+    true            — Enter sends, Ctrl+Enter is a newline.
+
+  Shift+Enter is ALWAYS a newline, in both modes. That is not a third setting:
+  it is the escape hatch that makes either choice safe to hold down, and people
+  reach for it by reflex in every chat box they have ever used."
+  [enter-sends? e]
+  (let [k (.-key e)
+        mod? (boolean (or (.-ctrlKey e) (.-metaKey e)))]
+    (and (= "Enter" k)
+         (not (.-shiftKey e))
+         (if enter-sends? (not mod?) mod?))))
+
+(defn send-key-label
+  "What sends, as the user reads it: \"Enter\" or \"Ctrl+Enter\". Used by every
+  hint in the UI so none of them can drift from the actual binding."
+  [enter-sends?]
+  (if enter-sends? "Enter" "Ctrl+Enter"))
+
+(defn- save-enter-sends! [on?]
+  (try (.setItem (.-localStorage js/window) send-key-local-storage-key (if on? "1" "0"))
+       (catch :default _ nil)))
+
+(rf/reg-event-fx :set-enter-sends
+  (fn [{:keys [db]} [_ on?]]
+    (let [on? (boolean on?)]
+      (save-enter-sends! on?)
+      {:db (assoc db :enter-sends? on?)})))
+
+(rf/reg-event-db :load-enter-sends
+  (fn [db [_ on?]] (assoc db :enter-sends? (boolean on?))))
+
+(rf/reg-sub :enter-sends? (fn [db _] (boolean (:enter-sends? db))))
+
 ;; Pure UI — no slash command, just a control or a key.
-(def ^:private ui-shortcuts
-  [["Ctrl+Enter" "send (Enter is a newline)"]
+;;
+;; A FUNCTION, not a def, because one row depends on the send-key setting: the
+;; help text must name the key that actually sends. A static list would keep
+;; promising "Ctrl+Enter" after the user flipped Enter-to-send — the exact stale
+;; hint this feature has to avoid, in the one place a user goes to check.
+(defn- ui-shortcuts [enter-sends?]
+  [[(send-key-label enter-sends?)
+    (str "send (" (if enter-sends? "Ctrl+Enter" "Enter") " is a newline; "
+         "Shift+Enter is always a newline)")]
    ["Ctrl+E" "copy the whole transcript"]
    ["Ctrl+Shift+E" "export the session to a standalone HTML file"]
    ["Ctrl+= / Ctrl+- / Ctrl+0" "transcript font size"]
@@ -271,15 +388,94 @@
 (defn- help-markdown
   "The `/help` reply — built from `help-rows`+`ui-shortcuts` so it matches the
   onboarding panel exactly. Markdown (the transcript renders it)."
-  []
+  [enter-sends?]
   (str "**Commands** — anything starting with `/` is a command, not a message to "
        "the model. Most also have a UI trigger.\n\n"
        "| Command | Does | Also via |\n|---|---|---|\n"
        (apply str (for [[c d t] help-rows] (str "| `" c "` | " d " | " t " |\n")))
        "\n**Keys / controls with no command:**\n\n"
-       (apply str (for [[k d] ui-shortcuts] (str "- `" k "` — " d "\n")))))
+       (apply str (for [[k d] (ui-shortcuts enter-sends?)] (str "- `" k "` — " d "\n")))))
 
 ;; --- db / events -----------------------------------------------------------
+
+;; --- the tab set survives a restart ----------------------------------------
+;;
+;; WHAT IS PERSISTED, AND WHAT IS DELIBERATELY NOT. Only the tab ORDER and which
+;; one was active — ids and a position, nothing more. No transcript, no model
+;; state, no session data: the record on disk is the truth for all of that, and a
+;; second copy in localStorage would be a cache that goes stale silently.
+;;
+;; COLD, NOT LIVE. Restoring tabs must NOT reconnect them. The user was explicit:
+;; "they should just be ready to go, not live connections." So a restored tab is
+;; painted from its record (`history`, which reads the file) and left ASLEEP — no
+;; `resume`, no `watch`, no session in the spine's memory. It wakes on first use,
+;; through the same `ensure-live!` path any parked session takes.
+;;
+;; That is why the spine keeps `history` OUT of `session-methods`: a read must
+;; never wake a session, or restoring ten tabs would load ten of them.
+
+(def ^:private tabs-key "grog-web.tabs")
+
+(defn- save-tabs!
+  "Persist `{:order [...] :active id}`. Never throws: a browser with storage
+  disabled must not take the app down over a convenience."
+  [order active]
+  (try (.setItem (.-localStorage js/window) tabs-key
+                 (js/JSON.stringify (clj->js {:order (vec order) :active active})))
+       (catch :default _ nil)))
+
+(defn- load-tabs
+  "The persisted tab set, or nil. Shape-checked: a hand-edited or truncated value
+  must yield nothing rather than a half-built tab strip."
+  []
+  (try
+    (when-let [s (.getItem (.-localStorage js/window) tabs-key)]
+      (let [m (js->clj (js/JSON.parse s) :keywordize-keys true)
+            order (vec (filter string? (:order m)))]
+        (when (seq order)
+          {:order order
+           :active (when (some #{(:active m)} order) (:active m))})))
+    (catch :default _ nil)))
+
+(defn- forget-tabs! []
+  (try (.removeItem (.-localStorage js/window) tabs-key) (catch :default _ nil)))
+
+;; A GLOBAL INTERCEPTOR, so the tab set is saved on EVERY change without threading
+;; a save through nine events. It compares the two fields it cares about and
+;; writes only when one of them actually moved — re-frame events fire constantly
+;; (every streamed token), and writing localStorage at that rate would be a
+;; stutter for no benefit.
+;;
+;; IT MUST NOT WRITE DURING STARTUP, and that is not a detail. `:init` runs with
+;; an empty `:order`, and `:restore-tabs` runs with one too (the tabs arrive
+;; asynchronously, one `:restore-tab` at a time). Saving in either window would
+;; overwrite the very tab set we are about to read — the feature would delete
+;; itself on first launch and there would be nothing to restore next time.
+;;
+;; So it holds off while a restore is in flight (`:restoring` > 0) and while the
+;; app is still pristine (nothing opened, nothing restored). Once tabs exist, or
+;; the user has opened something, every change is saved — including closing the
+;; last tab, which is a real state and must survive a restart.
+(defonce ^:private !last-tabs (atom nil))
+
+(defn- persistable-tabs
+  "The `[order active]` worth writing, or nil to skip this event."
+  [db]
+  (when db
+    (let [order (:order db)]
+      (when (and (not (pos? (long (or (:restoring db) 0))))
+                 (or (seq order) (:opened? db)))
+        [order (:active db)]))))
+
+(rf/reg-global-interceptor
+ (rf/->interceptor
+  :id :persist-tabs
+  :after (fn [ctx]
+           (when-let [cur (persistable-tabs (-> ctx :effects :db))]
+             (when (not= cur @!last-tabs)
+               (reset! !last-tabs cur)
+               (save-tabs! (first cur) (second cur))))
+           ctx)))
 
 (rf/reg-event-db :init
   (fn [_ _]
@@ -298,6 +494,9 @@
      ;; onboarding page instead of a transcript.
      :home-project nil :bootstrap-needed? false :bootstrap-configured? false
      :bootstrap-dismissed? false :bootstrap-mcps nil :docs-dir nil :first-run? false
+     ;; COLD RESTORE: how many tabs are still being rebuilt from disk, and which
+     ;; one to focus when they are done. See `:restore-tabs`.
+     :restoring 0 :restore-active nil
      ;; THE MODELS DIALOG's whole state (it is a self-contained dialog now — see
      ;; `models-dialog`). A model is a NAMED CHOICE: {name url model}, picked by
      ;; name. `:choices` is the list from the spine (`choices` RPC), `:templates`
@@ -354,20 +553,88 @@
 (rf/reg-event-fx :startup-ok
   "The spine told us which project to open, and whether grog can talk at all.
   Store it, then open that project — on a first run the spine has already seeded
-  the getting-started project, so this is the onboarding landing."
-  (fn [{:keys [db]} [_ s]]
-    {:db (-> db
-             (assoc :home-project (:project s)
-                    :first-run? (boolean (:first-run? s))
-                    :bootstrap-needed? (and (not (:bootstrap-dismissed? db))
-                                            (boolean (get-in s [:bootstrap :needed?])))
-                    :bootstrap-configured? (boolean (get-in s [:bootstrap :configured?]))
-                    :bootstrap-mcps (vec (or (get-in s [:bootstrap :mcps]) []))
-                    :docs-dir (get-in s [:bootstrap :docs-dir])))
-     :dispatch [:open (:project s)]}))
+  the getting-started project, so this is the onboarding landing.
 
-(rf/reg-event-db :open-ok
-  (fn [db [_ snap]]
+  UNLESS THERE ARE TABS TO RESTORE. A returning user with a saved tab set gets
+  their tabs back (cold — see `:restore-tabs`) instead of a single project, and
+  the spine's `:project` is only the fallback for when there is nothing saved.
+  Onboarding still wins over both: a fresh install has no tabs to restore, and a
+  user who just reset should see the landing, not a stale conversation."
+  (fn [{:keys [db]} [_ s]]
+    (let [db (-> db
+                 (assoc :home-project (:project s)
+                        :first-run? (boolean (:first-run? s))
+                        :bootstrap-needed? (and (not (:bootstrap-dismissed? db))
+                                                (boolean (get-in s [:bootstrap :needed?])))
+                        :bootstrap-configured? (boolean (get-in s [:bootstrap :configured?]))
+                        :bootstrap-mcps (vec (or (get-in s [:bootstrap :mcps]) []))
+                        :docs-dir (get-in s [:bootstrap :docs-dir])))
+          saved (when-not (:bootstrap-needed? db) (load-tabs))]
+      (if saved
+        {:db db, :dispatch [:restore-tabs saved]}
+        {:db db, :dispatch [:open (:project s)]}))))
+
+;; --- the conversation of a session this window was not holding -------------
+;;
+;; A resumed or re-opened session arrives with its history on disk and nothing
+;; on screen: the spine's events are a LIVE stream with no replay (there is no
+;; backlog in the hub), so a tab attached to an old conversation would otherwise
+;; open blank and look like the conversation was lost. So the renderer ASKS for
+;; the stored messages and paints them.
+;;
+;; The mapping is deliberately lossy in the same way a park is: the record keeps
+;; `{:role :content}` pairs, not the tool calls, thinking blocks and streamed
+;; deltas that produced them. A replayed turn therefore reads as what was SAID,
+;; which is what someone coming back to a session needs — and it is marked with
+;; a snark line so nobody mistakes it for a live transcript that happens to be
+;; quiet.
+
+(defn- history->segments
+  "Stored messages → transcript segments. Roles other than user/assistant
+  (`system`, `tool`) are dropped: the system prompt is the loop's business and a
+  tool result replayed without its call is noise."
+  [msgs]
+  (vec (keep (fn [{:keys [role content]}]
+               (let [t (str/trim (str content))
+                     k (cond
+                         (= role "user") :user
+                         (= role "assistant") :answer
+                         :else nil)]
+                 (when (and k (seq t) (not (str/starts-with? t "<elided")))
+                   {:kind k :text t})))
+             msgs)))
+
+(rf/reg-event-fx :history-load
+  (fn [{:keys [db]} [_ id]]
+    (-> (.call js/window.grogAPI "history" (clj->js {:id id}))
+        (.then (fn [msgs]
+                 (rf/dispatch [:history-loaded id
+                               (js->clj (or msgs #js []) :keywordize-keys true)])))
+        (.catch (fn [_] nil)))
+    {:db db}))
+
+(rf/reg-event-db :history-loaded
+  (fn [db [_ id msgs]]
+    (let [segs (history->segments msgs)
+          ;; A SNARK BANNER IS NOT OUTPUT. A fresh tab is seeded with the startup
+          ;; greeting, so "transcript is non-empty" cannot be the test for "this
+          ;; tab already has something to lose" — it would block the replay on
+          ;; exactly the tabs that got a banner.
+          live? (some #(#{:user :answer :thinking :tool :line} (:kind %))
+                      (get-in db [:sessions id :transcript]))]
+      ;; only ever REPLACE a transcript with no real content: if the tab already
+      ;; has live output (a turn ran while the history was in flight) that is the
+      ;; fresher truth, and pasting the file over it would rewind the screen.
+      (if (or (empty? segs) live?)
+        db
+        (assoc-in db [:sessions id :transcript]
+                  (into [{:kind :snark
+                          :text (str "— resumed: " (count segs) " message(s) from this session's "
+                                     "saved conversation —")}]
+                        segs))))))
+
+(rf/reg-event-fx :open-ok
+  (fn [{:keys [db]} [_ snap]]
     (let [id (:id snap)
           ;; the picker's sources ride along on every open (config-derived), so
           ;; keep the last good list if this snapshot somehow lacks one; same for
@@ -388,8 +655,8 @@
       (if (contains? (:sessions db) id)
         ;; already-open project: the server returns the existing session id.
         ;; Focus it; do NOT clobber its transcript.
-        (assoc db :active id :opened? true)
-        (-> db
+        {:db (assoc db :active id :opened? true)}
+        (let [db (-> db
             (assoc-in [:sessions id]
                       {:id id :project (:project snap)
                        :model (:model snap) :status (or (:status snap) "idle")
@@ -401,11 +668,44 @@
                        :url (:url snap)
                        :trust (boolean (:trust snap))
                        :running? (boolean (:running? snap))
+                       ;; THE CONVERSATION'S RUNNING TOTAL COMES WITH THE SNAPSHOT.
+                       ;; It was DROPPED here, so every opened or resumed tab showed
+                       ;; `0 tok` until its next turn finished — the tab forgot what
+                       ;; the conversation had already spent, which is the one thing
+                       ;; a "total for the entire conversation" must not do. The
+                       ;; snapshot spells it kebab-case; `normalize-usage` reconciles
+                       ;; that with what `usage-text` reads.
+                       :usage (normalize-usage (:usage snap))
                        :transcript (if (:banner snap)
                                      [{:kind :snark :text (str (:banner snap))}]
                                      [])})
             (update :order (fnil conj []) id)
-            (assoc :active id :opened? true))))))
+            (assoc :active id :opened? true))]
+          ;; the tab we just opened is the one being watched
+          (-> (.call js/window.grogAPI "watch" (clj->js {:id id})) (.catch (fn [_] nil)))
+          ;; A TAB WITH A CONVERSATION NEEDS IT PAINTED. The spine's events are a
+          ;; LIVE stream with no replay, so a tab attached to an existing
+          ;; conversation would otherwise open blank and read as "the conversation
+          ;; was lost".
+          ;;
+          ;; THE GATE IS THE MESSAGE COUNT, AND ONLY THE MESSAGE COUNT. It used to
+          ;; also require `:resumed?`, which the spine sets only when it loads a
+          ;; session FROM DISK — so the one case that matters most was excluded:
+          ;; re-attaching to a session that is still LIVE in the spine (a
+          ;; reconnect after the transport dropped, the sessions dialog opening a
+          ;; running session, `open` on a project whose session is awake). Those
+          ;; reported `messages-count 3` and the gate still said no, because
+          ;; `:resumed?` was nil. Measured: resume-parked → gate passes;
+          ;; resume-live and open-live → gate fails, yet `history` returns the
+          ;; messages in all three.
+          ;;
+          ;; `:resumed?` was a proxy for "this is not a brand-new session", and a
+          ;; bad one: the count says that directly, and a brand-new session has
+          ;; none. We are also already inside the "this tab does not exist yet"
+          ;; branch, so there is nothing on screen to protect.
+          (cond-> {:db db}
+            (pos? (long (or (:messages-count snap) 0)))
+            (assoc :dispatch [:history-load id])))))))
 
 (rf/reg-event-db :dismiss-bootstrap
   "Leave the getting-started landing for the transcript. Sticky for the session,
@@ -430,7 +730,34 @@
       ;; rather than flip a flag that draws nothing.
       {:dispatch [:status-line nil "[grog] no getting-started page this launch"]})))
 
-(rf/reg-event-db :select-tab (fn [db [_ id]] (assoc db :active id)))
+(rf/reg-event-fx :select-tab
+  (fn [{:keys [db]} [_ id]]
+    ;; LOOKING AT A TAB ANSWERS IT. `nil` is not a tab (`:active` is temporarily
+    ;; cleared on some paths), and a tab that is not open has nothing to answer.
+    ;;
+    ;; AND IT IS HOW THE SPINE LEARNS SOMEONE IS WATCHING. Auto-park uses this to
+    ;; leave a long-idle tab alone; without it the spine cannot tell a tab you
+    ;; have open from a session nobody has touched since yesterday, and it parks
+    ;; the one you are reading. Both calls are fire-and-forget: a spine that is
+    ;; down must not stop a tab switch.
+    ;;
+    ;; AN ASLEEP TAB IS NOT WATCHED. A restored tab has no session in the spine,
+    ;; so there is nothing to protect from the reaper — and claiming to watch one
+    ;; would be a lie about a connection that does not exist. The spine re-watches
+    ;; a session when it revives it (`revive!`), which is the moment it becomes
+    ;; real, so nothing is lost by staying quiet here.
+    (let [prev (:active db)
+          asleep? #(get-in db [:sessions % :asleep?])]
+      (when (and prev (not= prev id) (get-in db [:sessions prev]) (not (asleep? prev)))
+        (-> (.call js/window.grogAPI "unwatch" (clj->js {:id prev})) (.catch (fn [_] nil))))
+      (when (and id (get-in db [:sessions id]) (not (asleep? id)))
+        (-> (.call js/window.grogAPI "watch" (clj->js {:id id})) (.catch (fn [_] nil))))
+      {:db (cond-> (assoc db :active id)
+             (get-in db [:sessions id]) (assoc-in [:sessions id :your-turn?] false)
+             ;; PICKING A TAB FROM THE TAB LIST IS A NAVIGATION, so the list gets
+             ;; out of the way. Only when the list is what is open — a tab switch
+             ;; from the strip must not close some unrelated dialog.
+             (= :tabs (:dialog db)) (assoc :dialog nil))})))
 (rf/reg-event-db :focus     (fn [db [_ f]] (assoc db :focused? f)))
 (rf/reg-event-db :input     (fn [db [_ s]] (assoc-in db [:sessions (:active db) :input] s)))
 
@@ -554,8 +881,17 @@
             (.catch (fn [e] (rf/dispatch [:status-line sid (str "[grog] image failed: " (.-message e))])))))
       {})))
 (rf/reg-event-db :q-input   (fn [db [_ s]] (assoc db :q-input s)))
-(rf/reg-event-db :connected (fn [db [_ on? path]]
-                              (assoc db :connected? on? :socket-path (or path (:socket-path db)))))
+(rf/reg-event-db
+ :connected
+ (fn [db [_ on? path]]
+   (cond-> (assoc db :connected? on? :socket-path (or path (:socket-path db)))
+     ;; LOSING THE TRANSPORT MUST RE-ARM THE OPEN. `:opened?` is the latch that
+     ;; says "this window has already attached what it needed"; it used to be set
+     ;; and NEVER CLEARED, so after a spine restart the window reconnected to a
+     ;; live transport and then never re-opened its tabs — a blank app with its
+     ;; sessions still running on the other side. Clearing it on disconnect is
+     ;; what makes `[:retry-open]` fire again when the spine comes back.
+     (not on?) (assoc :opened? false))))
 (rf/reg-event-db :retry-status (fn [db [_ r]] (assoc db :retry r)))
 
 ;; --- voice (client-side STT: capture here, transcribe locally) --------------
@@ -665,6 +1001,8 @@
   (fn [{:keys [db]} [_ d]]
     {:dispatch [:set-font-size (+ (or (:font-size db) default-font) d)]}))
 
+
+
 ;; --- per-kind transcript styling --------------------------------------------
 ;; Every segment kind (user prompt, answer, thinking, tool output, status line,
 ;; startup snark) can carry its OWN font family, size and colour. Stored like the
@@ -738,6 +1076,23 @@
       ;; panel as the font size is what made it unusable. Settings keeps a
       ;; read-only "current model" line and the button that opens the real one.
       (= kind :settings) (assoc :dispatch [:choices-load])
+      ;; THE SESSIONS DIALOG is the "what am I running, and what is parked?"
+      ;; surface: it loads the spine's live+parked list, not just the tabs I have
+      ;; open. That is the point of parked sessions — they exist whether or not
+      ;; a tab is holding them.
+      ;; NB: `cond->` threads the map in as the FIRST argument, so this must be
+      ;; a plain `assoc` — a `->` here silently becomes `(:dispatch m [...])`,
+      ;; a vector-as-function lookup that does nothing at all (caught by the
+      ;; renderer test: the dialog opened and never asked the spine for its list).
+      (= kind :sessions) (assoc :db (assoc db :dialog :sessions :sessions-msg nil)
+                                :dispatch [:sessions-load])
+      ;; THE TAB LIST. Not a second Sessions dialog: that one is the SPINE's view
+      ;; (everything live and parked, whether or not a tab holds it) and this one
+      ;; is THIS WINDOW's ordered tab set. They answer different questions — "what
+      ;; exists?" versus "what do I have open, in what order?" — and the overflow
+      ;; control needs the second one. It reads state the renderer already holds,
+      ;; so it opens instantly with no round trip.
+      (= kind :tabs) (assoc :db (assoc db :dialog :tabs))
       ;; THE MODELS DIALOG. Self-contained: it loads its own list (named choices
       ;; + baked-in templates) and the recents shortlist, and it starts with the
       ;; editor CLOSED — the list is the front door, because picking a model you
@@ -765,6 +1120,108 @@
     {}))
 (rf/reg-event-db :dialog-input (fn [db [_ s]] (assoc db :dialog-input s)))
 (rf/reg-event-db :dialog-close (fn [db _] (assoc db :dialog nil)))
+
+;; --- sessions: what the SPINE knows, not just what I have open --------------
+;;
+;; The tab strip can only show sessions this window is holding. A parked session
+;; has no tab — that is the entire point of parking it — so the list has to come
+;; from the spine, which merges the live sessions with the records on disk and
+;; derives each one's state (`running` / `needs-input` / `parked` /
+;; `interrupted`). An `interrupted` row is the one a user cannot get from
+;; anywhere else: a turn was in flight when that process died.
+
+(rf/reg-event-db :sessions-loaded
+  (fn [db [_ xs]]
+    (assoc db :session-list (vec xs) :sessions-msg nil)))
+
+(rf/reg-event-db :sessions-msg
+  (fn [db [_ m]] (assoc db :sessions-msg (when (seq (str m)) (str m)))))
+
+(rf/reg-event-fx :sessions-load
+  (fn [_ _]
+    (-> (.call js/window.grogAPI "sessions" (clj->js {}))
+        (.then (fn [xs] (rf/dispatch [:sessions-loaded (js->clj xs :keywordize-keys true)])))
+        (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] sessions failed: " (.-message e))]))))
+    {}))
+
+;; OPEN/RESUME a row. A live session is attached by its id; a parked one is
+;; loaded back into memory first (`resume`), and BOTH then go through the same
+;; `:open-ok` path a project pick takes — so there is one way a tab is born.
+(rf/reg-event-fx :session-attach
+  (fn [{:keys [db]} [_ id]]
+    (if (contains? (:sessions db) id)
+      ;; already a tab: this is a switch, not a load
+      {:db db, :dispatch [:dialog-close]}
+      (do
+        (-> (.call js/window.grogAPI "resume" (clj->js {:id id}))
+            (.then (fn [snap] (rf/dispatch [:open-ok (js->clj snap :keywordize-keys true)])))
+            (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] resume failed: " (.-message e))]))))
+        {:db db}))))
+
+;; DESTROY is the only non-recoverable action in this dialog, so it is the only
+;; one that asks. A park is undoable by resuming; a destroy is not.
+(rf/reg-event-fx :session-destroy
+  (fn [_ [_ id confirmed?]]
+    (if-not confirmed?
+      {:db nil, :dispatch [:session-ask-destroy id]}
+      (do
+        (-> (.call js/window.grogAPI "destroy" (clj->js {:id id}))
+            (.then (fn [_]
+                     (rf/dispatch [:session-destroyed id])
+                     (rf/dispatch [:sessions-load])))
+            (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] destroy failed: " (.-message e))]))))
+        {:db nil}))))
+
+(rf/reg-event-db :session-ask-destroy
+  (fn [db [_ id]] (assoc db :session-confirm-destroy id)))
+
+;; WHICH ROWS ARE OPEN. A session list row is a GLANCE, and a glance that is
+;; ellipsised is not a glance — "too much truncation of the text, impossible to
+;; see what's going on". So the row WRAPS instead of truncating, and clicking it
+;; opens it into the full exchange plus the metadata that only matters when you
+;; are looking for a specific session (endpoint, age, turns, where it ran).
+(rf/reg-event-db :session-expand-toggle
+  (fn [db [_ id]]
+    (update db :session-expanded
+            (fn [s] (let [s (or s #{})]
+                      (if (contains? s id) (disj s id) (conj s id)))))))
+
+(rf/reg-event-db :session-expand-all
+  (fn [db [_ ids]]
+    (assoc db :session-expanded (set (or ids [])))))
+
+(rf/reg-event-db :session-destroyed
+  "Drop the departed session's tab, if this window was holding one."
+  (fn [db [_ id]]
+    (let [order (vec (remove #{id} (:order db)))]
+      (cond-> (-> db
+                  (assoc :order order)
+                  (update :sessions dissoc id)
+                  (assoc :session-confirm-destroy nil))
+        (= id (:active db)) (assoc :active (first order))))))
+
+;; PARK = "put it down without losing it". Refused by the spine while a turn runs
+;; or a question is pending, and the refusal is shown rather than swallowed —
+;; silently doing nothing would read as a dead button.
+(rf/reg-event-fx :session-park
+  (fn [{:keys [db]} [_ id]]
+    (-> (.call js/window.grogAPI "park" (clj->js {:id id}))
+        (.then (fn [r]
+                 (let [m (js->clj r :keywordize-keys true)]
+                   (if (:ok m)
+                     (rf/dispatch [:session-parked id])
+                     (rf/dispatch [:sessions-msg (or (:error m) "could not park that session")])))))
+        (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] park failed: " (.-message e))]))))
+    {:db db}))
+
+(rf/reg-event-db :session-parked
+  (fn [db [_ id]]
+    ;; a parked session cannot be watched: tell the spine, or auto-park will keep
+    ;; giving its grace to a session that no longer exists in this window
+    (-> (.call js/window.grogAPI "unwatch" (clj->js {:id id})) (.catch (fn [_] nil)))
+    (let [order (vec (remove #{id} (:order db)))]
+      (cond-> (-> db (assoc :order order) (update :sessions dissoc id))
+        (= id (:active db)) (assoc :active (first order))))))
 ;; =============================================================================
 ;; THE MODELS DIALOG — one self-contained selection layer
 ;; =============================================================================
@@ -926,26 +1383,34 @@
 
   The spine resolves the NAME to the `[url model]` pair it stands for
   (`pick-choice`), and the pair is then written through the SAME `set-model` call
-  every other pick uses: one write path for the transport, the model, the recents
-  row and the session's pinned endpoint, so the dialog, `/model <name>` and the
-  project manifest cannot drift apart.
+  every other pick uses: one write path for the transport, the model and the
+  session's pinned endpoint.
 
-  A named model is a machine-level thing, so a pick is GLOBAL (it writes
-  grog.edn), and it takes effect on the NEXT turn — the running session re-reads
-  its pinned transport when the spine pushes the `model` event back."
-  (fn [{:keys [db]} [_ sid name]]
+  THE PICK IS PER-SESSION (2026-11-10). It changes the tab named by `sid` and
+  nothing else, and it takes effect on that tab's NEXT turn — the running session
+  re-reads its pinned transport when the spine pushes the `model` event back.
+  `force-default?` is the dialog's \"make default\" action: it is the only version
+  that also writes grog.edn's `:llm :model`/`:llm :url`, i.e. what every future tab,
+  every project and every parked session will start on.
+
+  Before this, EVERY pick was machine-wide — so choosing a model in one tab moved
+  all the others onto it. That is the crosstalk this split exists to end; the
+  default is still changeable, it just has to be asked for."
+  (fn [{:keys [db]} [_ sid name force-default?]]
     ;; the spine resolves the name, THEN the client writes the pair it stands for
-    ;; through set-model. One write path, so the dial, /model and the manifest do
+    ;; through set-model. One write path, so the dialog, /model and the config do
     ;; the same thing.
     (-> (.call js/window.grogAPI "pick-choice" (clj->js {:name name}))
         (.then (fn [c]
                  (let [c (js->clj c :keywordize-keys true)]
                    (.call js/window.grogAPI "set-model"
-                          (clj->js {:id sid :model (:model c) :global true
-                                    :url (:url c)})))))
+                          (clj->js (cond-> {:id sid :model (:model c) :url (:url c)}
+                                     force-default? (assoc :global true)))))))
         (.then (fn [_]
                  (rf/dispatch [:choices-load])
-                 (rf/dispatch [:recents-fetch])))
+                 (rf/dispatch [:recents-fetch])
+                 (when force-default?
+                   (rf/dispatch [:choice-msg (str name " is now the default for new sessions")]))))
         ;; a name that cannot be picked (no model id yet) says why, in the dialog
         (.catch (fn [e]
                   (rf/dispatch [:choice-msg (.-message e)])
@@ -1057,9 +1522,8 @@
 ;; A named choice is the front door, but a user must still be able to run a model
 ;; they never saved: a row from recents (which carries its OWN url, so it switches
 ;; the transport too) or an id typed into the dialog. Both go through `set-model`
-;; — the same single write path — with `:global true`, because a model picked from
-;; the dialog is a machine-level choice, not a one-session experiment (that is
-;; what `/model <id>` in the composer is for).
+;; — the same single write path. There is one model per machine, so the pick is
+;; machine-wide.
 
 (rf/reg-event-fx :pick-url-model
   (fn [{:keys [db]} [_ sid model url]]
@@ -1069,13 +1533,39 @@
         {:db (assoc db :choice-msg "no model picked — click one from the list, or type an id")}
         (do
           (-> (.call js/window.grogAPI "set-model"
-                     (clj->js (cond-> {:id sid :model m :global true}
+                     (clj->js (cond-> {:id sid :model m}
                                 (seq (str (or url ""))) (assoc :url (str url)))))
               (.then (fn [_]
                        (rf/dispatch [:choices-load])
                        (rf/dispatch [:recents-fetch])))
               (.catch (fn [e] (choices-load-failure e "set-model"))))
           {:db db})))))
+
+(rf/reg-event-db :session-revived
+  "The spine woke a session that auto-park had unloaded, because the user just
+  used it. Record it as a transcript line in THAT session (not whichever tab is
+  active — the revive belongs to the tab it happened to), and clear any stale
+  'parked' marking so the tab stops looking asleep.
+
+  Deliberately NOT an error path: nothing failed, the conversation is intact,
+  and the user does not have to do anything. The line exists so the transcript
+  explains itself."
+  (fn [db [_ m]]
+    (let [sid (or (:sessionId m) (:session-id m))
+          n (:messages-count m)]
+      (if (or (nil? sid) (not (get-in db [:sessions sid])))
+        ;; the tab is not open in this window (another client owns it): nothing
+        ;; to paint, and inventing a tab for it would be a surprise.
+        db
+        (-> db
+            (assoc-in [:sessions sid :parked?] false)
+            (append-segment sid
+                            {:kind :line
+                             :text (str "⏸ this session was parked while idle — "
+                                        "woke it back up"
+                                        (when (number? n)
+                                          (str " (" n " message" (when (not= 1 n) "s")
+                                               " restored)")))}))))))
 
 (rf/reg-event-db :status-line
   (fn [db [_ sid text]]
@@ -1091,14 +1581,35 @@
   #{"text" "thinking" "reasonText" "toolCalled" "toolCallRun" "image"})
 
 (defn- set-running
-  "Set a session's busy flag, keeping `:waiting?` consistent with it: a NEW turn
-  (false -> true) begins in the waiting state, and any end of turn clears it."
+  "Set a session's busy flag, keeping `:waiting?` and `:your-turn?` consistent
+  with it: a NEW turn (false -> true) begins in the waiting state and answers any
+  earlier question of whose turn it is (you cannot still owe the model a reply
+  once it is off doing something for you), and any end of turn CLEARS that and
+  then raises `:your-turn?` — the tab now wants a human.
+
+  THIS is where `:your-turn?` is decided, and the `:running` event is its only
+  writer (`status idle` used to end a turn too — ECA residue — and is ignored
+  now, see `:ev`), so that the tab wanting a human is raised by exactly one
+  thing: a turn really finishing."
   [db sid on?]
   (let [on? (boolean on?)
-        was? (boolean (get-in db [:sessions sid :running?]))]
+        was? (boolean (get-in db [:sessions sid :running?]))
+        active? (= sid (:active db))
+        pending? (or (get-in db [:sessions sid :pending-question])
+                     (get-in db [:sessions sid :pending-approval]))]
     (cond-> (assoc-in db [:sessions sid :running?] on?)
-      (and on? (not was?)) (assoc-in [:sessions sid :waiting?] true)
-      (not on?)            (assoc-in [:sessions sid :waiting?] false))))
+      ;; A RESTORED TAB IS ASLEEP UNTIL IT IS USED, and starting a turn is the
+      ;; use. Clearing the flag here (not in `:send`) covers every way a turn can
+      ;; begin — a prompt, a steer, a queued prompt from another client — so the
+      ;; tab cannot stay labelled "asleep" while it is visibly streaming.
+      (and on? (not was?)) (-> (assoc-in [:sessions sid :asleep?] false)
+                               (assoc-in [:sessions sid :waiting?] true)
+                               (assoc-in [:sessions sid :your-turn?] false))
+      (not on?)            (-> (assoc-in [:sessions sid :waiting?] false)
+                               ;; a question/approval has its own (brown) indicator
+                               ;; and is the model WAITING, not finished
+                               (assoc-in [:sessions sid :your-turn?]
+                                         (and (not active?) (not pending?)))))))
 
 (rf/reg-event-db :ev
   (fn [db [_ wire]]
@@ -1131,17 +1642,20 @@
             (start-rate! sid))
           (if usage?
             (-> db2
-                (assoc-in [:sessions sid :usage] c)
+                ;; normalised, so the event path and the snapshot path agree on
+                ;; ONE shape (`normalize-usage`)
+                (assoc-in [:sessions sid :usage] (normalize-usage c))
                 ;; a tick per update, so the status bar can flash (its span is
                 ;; keyed on this — a changed key remounts it and replays the CSS)
                 (update-in [:sessions sid :usage-tick] (fnil inc 0)))
             db2))
         (= :user kind)     (append-segment db sid {:kind :user :text (str (:text ev))})
         (= :line kind)     (append-segment db sid {:kind :line :text (str (:text ev))})
-        (= :status kind)   (let [v (str (:value ev))]
-                             ;; ECA's own "idle" is the turn-finished signal
-                             (cond-> (assoc-in db [:sessions sid :status] v)
-                               (= "idle" v) (set-running sid false)))
+        (= :status kind)   ;; `:status` is ECA residue and says NOTHING about a
+                           ;; turn: the old "idle means done" rule ended turns that
+                           ;; never ran (a fresh session's snapshot carries the
+                           ;; spine's `:status`). Kept for the status line only.
+                           (assoc-in db [:sessions sid :status] (str (:value ev)))
         (= :running kind)  (do (when-not (:value ev) (stop-rate! sid))
                                (set-running db sid (boolean (:value ev))))
         (= :trust kind)    (assoc-in db [:sessions sid :trust] (boolean (:value ev)))
@@ -1194,21 +1708,73 @@
           {:db (assoc db :active (nth order (mod (+ i dir) n)))})
         {}))))
 
+;; --- quit, as an effect ------------------------------------------------------
+;;
+;; ONE way out. The renderer asks the main process to close the WINDOW, and lets
+;; the ordinary `window-all-closed` path run `shutdown()` — the single teardown
+;; that knows the spine ownership rule (detach always; kill only a spine this
+;; client spawned, or its MCP grandchildren would outlive it). A renderer-side
+;; `app.quit()` or a private teardown would be a second exit, and the second one
+;; is always the one that leaks or kills somebody else's spine.
+;;
+;; Absent is fine: `grogAPI.quit` exists in the real preload; a test harness or
+;; an older preload may not have it, and asking to quit must never throw inside
+;; an event handler (that would strand the user in a tab-less window with a
+;; broken UI instead of a closed one).
+(rf/reg-fx :quit-client
+  (fn [_]
+    (try
+      (when-let [q (.-quit js/window.grogAPI)] (.call q js/window.grogAPI))
+      (catch :default _ nil))))
+
 (rf/reg-event-fx :close-active
+  "Close a tab. `id` defaults to the active one (Ctrl+W, and each tab's ✕).
+
+  CLOSING THE LAST TAB EXITS THE APP. It used to answer `[grog] can't close the
+  last tab`, which is an error message about a perfectly ordinary intention: a
+  user who closes their last window expects the window to go away, exactly as it
+  does in every other tabbed application. The old behaviour also had no exit at
+  all — `Ctrl+W` on the last tab was the only way out that LOOKED like a close,
+  so the app's answer to `I'm done` was to refuse and stay open. Refusing is not
+  a safety property here, because nothing is lost: `close` is a DETACH on the
+  spine and the conversation record stays on disk, which the exiting path also
+  prints — the tabs are restored cold on next launch anyway.
+
+  So: close the tab, then ask the client to quit. The quit is a real window
+  close (`grogAPI.quit`), which runs the SAME teardown as clicking the titlebar
+  ✕ — the one path that already knows the spine ownership rule (detach always,
+  kill only a spine we spawned). Exiting through a second, private teardown would
+  be a way to leak (or kill) the wrong process, so there is exactly one."
   (fn [{:keys [db]} [_ id]]
     (let [id (or id (:active db)) order (:order db)]
-      (if (> (count order) 1)
+      (if-not (some #{id} order)
+        ;; A tab that is not open has nothing to close. This is reachable via
+        ;; `:session-park` (which may target an id the window does not hold) and
+        ;; it must not answer with a status line about the LAST tab, which is
+        ;; what the old single-branch version did for every miss.
+        {}
         (do
           (-> (.call js/window.grogAPI "close" (clj->js {:id id}))
               (.catch (fn [_] nil)))
-          (let [new-order (vec (remove #{id} order))]
+          ;; CLOSING A TAB IS NOT DELETING A CONVERSATION: `close` is a detach on
+          ;; the spine and the record stays. Silent retention reads as "the
+          ;; conversation is gone" until you find the sessions list, so say it.
+          (rf/dispatch [:status-line
+                        nil
+                        "[grog] tab closed — the conversation is saved. Ctrl+Shift+S to reopen it, or ✕ there to delete it."])
+          (let [new-order (vec (remove #{id} order))
+                nxt (if (= id (:active db)) (first new-order) (:active db))]
+            (-> (.call js/window.grogAPI "unwatch" (clj->js {:id id})) (.catch (fn [_] nil)))
+            (when (and nxt (get-in db [:sessions nxt]))
+              (-> (.call js/window.grogAPI "watch" (clj->js {:id nxt})) (.catch (fn [_] nil))))
             {:db (-> db
                      (assoc :order new-order)
-                     (assoc :active (if (= id (:active db)) (first new-order) (:active db)))
-                     (update :sessions dissoc id))}))
-        (do
-          (rf/dispatch [:status-line id "[grog] can't close the last tab"])
-          {})))))
+                     (assoc :active nxt)
+                     (update :sessions dissoc id))
+             ;; THE LAST TAB IS THE WAY OUT. `:fx` so the db change above lands
+             ;; first (the strip briefly paints empty, which is honest) and the
+             ;; window then closes on the ordinary teardown.
+             :fx (when (empty? new-order) [[:quit-client]])}))))))
 
 (rf/reg-event-fx :key-escape
   (fn [{:keys [db]} _]
@@ -1237,6 +1803,15 @@
                                     [:retry-status (select-keys (:params msg) [:attempts :nextRetryAt :retrying])]
                                     [:retry-open]]}
       "server-down"   {:dispatch [:status-line nil (:text (:params msg))]}
+      ;; A SESSION THAT WAS AUTO-PARKED AND HAS JUST BEEN WOKEN. The revive is
+      ;; automatic (the user's next keystroke works), so this is not an error —
+      ;; but a conversation that was unloaded and reloaded is worth one line, or
+      ;; the transcript has a gap nobody can explain.
+      "revived"       {:dispatch [:session-revived (:params msg)]}
+      ;; A WIRE PROTOCOL REFUSAL from Electron main, which detected it either
+      ;; from the spine's -32002 or from a response stamped with another number.
+      ;; It is a HARD STOP, not a status line: see `wire-refused-dialog`.
+      "wire-refused"  {:dispatch [:wire-refused (:params msg)]}
       ;; a per-endpoint model list landed from the spine's background fetch. It
       ;; carries the URL it belongs to, so it can only fill the browse box of the
       ;; row that asked for it — a list from another endpoint showing up under
@@ -1247,7 +1822,74 @@
       "choice"        {:dispatch [:choice-probed (:params msg)]}
       nil)))
 
-;; --- commands --------------------------------------------------------------
+;; --- wire protocol refusal -------------------------------------------------
+;;
+;; A STALE UI IS NOT A CONNECTION PROBLEM, and the difference matters to the
+;; person looking at the screen: "reconnecting…" says wait, and waiting never
+;; fixes this. A renderer older than its spine is refused BY DESIGN (grog.wire),
+;; because the alternative — being served answers in a dialect the UI misreads —
+;; is the "connection confusion" this replaces. So the client says exactly which
+;; half is stale, gives the one command that updates it, and does not offer a
+;; button that pretends to retry something that cannot recover.
+;;
+;; The facts come from Electron main (`grog:wire-refused`), which detected it
+;; either from the spine's -32002 refusal or from a response stamped with a
+;; different number.
+(rf/reg-event-db :wire-refused
+  (fn [db [_ m]]
+    ;; The payload comes from Electron main as JSON keys (`spineWire`,
+    ;; `clientWire`). Normalize to kebab HERE rather than in the dialog, so the
+    ;; view has one shape to read and a typo in a property name is caught in one
+    ;; place instead of silently rendering `nil`.
+    (assoc db :wire-refused
+           (when m
+             {:message (:message m)
+              :spine-wire (or (:spineWire m) (:spine-wire m))
+              :client-wire (or (:clientWire m) (:client-wire m))}))))
+
+(rf/reg-sub :wire-refused (fn [db _] (:wire-refused db)))
+
+(defn- wire-refused-dialog
+  "A blocking sheet: not dismissible, because there is nothing behind it that
+  works. A user who closes it is back on a UI whose every request fails."
+  []
+  (let [m @(rf/subscribe [:wire-refused])
+        message (:message m)
+        spine-wire (:spine-wire m)
+        client-wire (:client-wire m)
+        stale-spine? (nil? spine-wire)
+        cmd "bb dist"]
+    [overlay
+     [:div {:class "card rounded-xl shadow-2xl p-6 space-y-4 w-[640px] border-2 border-rose-500/60"}
+
+      [:div {:class "flex items-baseline gap-3"}
+       [:div {:class "text-rose-300 text-lg font-semibold"} "This UI is out of date"]
+       [:div {:class "ml-auto font-mono text-[0.7rem] text-slate-500"}
+        (str "ui wire " (or client-wire "?") " \u00b7 spine wire " (or spine-wire "unversioned"))]]
+
+      [:div {:class "text-slate-200 text-sm leading-relaxed"} message]
+
+      [:div {:class "rounded-md border border-slate-700 bg-[#121212] px-3 py-2.5 text-[0.8rem] space-y-2"}
+       [:div {:class "text-slate-400"}
+        (if stale-spine?
+          "The grog spine this window attached to is older than the UI. Restart it on the new build:"
+          "Rebuild the desktop UI, then relaunch the app:")]
+       [:pre {:class "font-mono text-emerald-300 select-all"} cmd]]
+
+      [:div {:class "text-[0.72rem] text-slate-500 leading-relaxed"}
+       (str "grog refuses to serve a UI that speaks a different wire protocol. A mismatch does not "
+            "crash \u2014 every request would succeed and the answers would mean something else, "
+            "which is the confusion this check exists to prevent. Each half declares its protocol "
+            "version; only a matching pair will run.")]
+
+      [:div {:class "flex gap-2 pt-1"}
+       [:button {:class "px-3 py-1.5 rounded-md bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs"
+                 :on-click #(rf/dispatch [:write-clipboard cmd "[grog] update command copied"])}
+        "copy command"]
+       [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                 :on-click #(.reload js/location)}
+        "reload UI"]]]]))
+
 
 (rf/reg-event-fx :open
   (fn [_ [_ project]]
@@ -1357,7 +1999,10 @@
     (let [sid (or sid (:active db))]
       (-> db
           (append-segment sid {:kind :user   :text "/help"})
-          (append-segment sid {:kind :answer :text (help-markdown)})))))
+          ;; `/help` shows the key that ACTUALLY sends, read from the setting
+          ;; rather than assumed — a help page that lies about the send key is
+          ;; how a user loses a paragraph they meant to keep.
+          (append-segment sid {:kind :answer :text (help-markdown (:enter-sends? db))})))))
 
 (rf/reg-event-fx :stop
   (fn [{:keys [db]} _]
@@ -1464,10 +2109,108 @@
 (rf/reg-event-fx :retry-open
   (fn [{:keys [db]} [_ project]]
     (when-not (:opened? db)
-      (if-let [p (or project (:home-project db))]
-        (rf/dispatch [:open p])
+      (cond
+        ;; A RECONNECT AFTER A RESTART: the tabs this window had are known by
+        ;; SESSION id, and the spine still has them (sessions outlive a client).
+        ;; Re-opening each id is what brings back the tab AND its conversation;
+        ;; re-opening by PROJECT name would work too but would lose the mapping
+        ;; for two tabs on the same project.
+        (seq (:order db))
+        {:dispatch-n (mapv (fn [id] [:reopen id]) (:order db))}
+
+        (some? (or project (:home-project db)))
+        {:dispatch [:open (or project (:home-project db))]}
+
         ;; we never got a startup answer (server was down at launch) — ask again
-        (rf/dispatch [:request-startup])))
+        :else
+        {:dispatch [:request-startup]}))
+    {}))
+
+;; --- COLD RESTORE ----------------------------------------------------------
+;;
+;; Rebuild the tabs this window had last time, WITHOUT reconnecting any of them.
+;;
+;; The distinction that matters: `:reopen` (below) is the RECONNECT path — the
+;; transport dropped and the spine is still running, so the sessions are alive and
+;; re-attaching to them is right. This is the LAUNCH path: a new process, a new
+;; spine, and the user wants their tabs back in the state they left them, ready
+;; but not running.
+;;
+;; So a restored tab is built from the RECORD, not from a session:
+;;
+;;   * `session`  — a summary read off disk (no wake: it is not a session method)
+;;   * `history`  — the conversation read off disk (likewise)
+;;
+;; and NOTHING else. No `resume`, no `watch`, no `connect`. The tab is asleep, and
+;; the first prompt wakes it through `ensure-live!` — the same path any parked
+;; session takes, so there is one wake mechanism and not two.
+;;
+;; A tab whose record is GONE (destroyed elsewhere, or pruned) is dropped rather
+;; than restored blank: a tab you cannot type into is worse than no tab.
+
+(rf/reg-event-fx :restore-tabs
+  (fn [{:keys [db]} [_ {:keys [order active]}]]
+    (let [ids (vec (take 20 (filter string? order)))]   ; a sane cap; a corrupt value cannot flood the strip
+      (doseq [id ids]
+        (-> (.call js/window.grogAPI "session" (clj->js {:id id}))
+            (.then (fn [snap]
+                     (when snap
+                       (rf/dispatch [:restore-tab id (js->clj snap :keywordize-keys true)]))))
+            ;; no record: drop it from the saved set so it is not retried forever
+            (.catch (fn [_] (rf/dispatch [:forget-tab id])))))
+      ;; `:opened? true` IS PART OF THE COLD RESTORE, not an accident. That latch
+      ;; is what `:retry-open` checks, and `:retry-open` calls `:reopen`, which
+      ;; RESUMES — i.e. turns a tab live. Leaving it false would let the next
+      ;; `server-status` notification quietly reconnect every tab we just restored
+      ;; cold, which is exactly what must not happen.
+      {:db (assoc db :restoring (count ids) :restore-active active :opened? true)})))
+
+(rf/reg-event-fx :restore-tab
+  (fn [{:keys [db]} [_ id snap]]
+    (if (contains? (:sessions db) id)
+      {:db db}                                   ; already open (a race with :open-ok)
+      (let [db (-> db
+                   (assoc-in [:sessions id]
+                             {:id id :project (:project snap)
+                              :model (:model snap)
+                              :model-label (:model-label snap)
+                              :provider (:provider snap)
+                              :url (:url snap)
+                              :status (or (:state snap) (:status snap) "parked")
+                              :trust (boolean (:trust snap))
+                              ;; ASLEEP. Not "running?", not connected — the tab is
+                              ;; a view of a record until the user touches it.
+                              :running? false
+                              :asleep? true
+                              :transcript []})
+                   (update :order (fnil conj []) id)
+                   (update :restoring (fnil dec 0)))]
+        ;; paint the conversation from disk, then settle the active tab
+        {:db db
+         :dispatch-n (cond-> [[:history-load id]]
+                       (and (:restore-active db) (= id (:restore-active db)))
+                       (conj [:select-tab id]))}))))
+
+(rf/reg-event-db :forget-tab
+  (fn [db [_ id]]
+    (-> db
+        (update :order (fn [o] (vec (remove #{id} o))))
+        (update :restoring (fnil dec 0)))))
+
+;; One tab, re-attached by id. A parked session is resumed (which loads its
+;; conversation back into memory); a live one is simply found. Either way the
+;; same `:open-ok` path creates the tab, so there is one way a tab is born.
+(rf/reg-event-fx :reopen
+  (fn [{:keys [db]} [_ id]]
+    (when-not (contains? (:sessions db) id)
+      (-> (.call js/window.grogAPI "resume" (clj->js {:id id}))
+          (.then (fn [snap] (rf/dispatch [:open-ok (js->clj snap :keywordize-keys true)])))
+          ;; the session is GONE (destroyed elsewhere, or its record pruned): say
+          ;; so once rather than retrying a dead id on every reconnect
+          (.catch (fn [e]
+                    (rf/dispatch [:status-line
+                                  nil
+                                  (str "[grog] could not re-open that tab: " (.-message e))])))))
     {}))
 
 ;; --- subs ------------------------------------------------------------------
@@ -1506,6 +2249,11 @@
 (rf/reg-sub :ui-dialog (fn [db _] (:dialog db)))
 (rf/reg-sub :dialog-input (fn [db _] (:dialog-input db)))
 (rf/reg-sub :projects (fn [db _] (:projects db)))
+;; The SPINE's session list (live + parked), and the in-flight destroy confirm.
+(rf/reg-sub :session-list (fn [db _] (:session-list db)))
+(rf/reg-sub :sessions-msg (fn [db _] (:sessions-msg db)))
+(rf/reg-sub :session-confirm-destroy (fn [db _] (:session-confirm-destroy db)))
+(rf/reg-sub :session-expanded (fn [db _] (or (:session-expanded db) #{})))
 
 ;; --- the Models dialog's subscriptions --------------------------------------
 ;; the named list, the baked-in templates, the live transport, the shortlist
@@ -1532,7 +2280,7 @@
 
 (defn- role-label [kind]
   (case kind :answer "answer" :thinking "think" :tool "tool"
-        :user "user" :usage "usage" "·"))
+        :user "user" :usage "usage" :rate "rate" "·"))
 
 (defn- segment-view
   "One transcript segment."
@@ -1542,6 +2290,26 @@
   (cond
     (= :snark kind)
     [:div {:class "text-center seg-snark italic text-sm py-1" :style st} text]
+
+    ;; THE MEASURED RATE — a diagnostic aside, so it is rendered in the THINKING
+    ;; colour and as its OWN block. Both halves come from being a segment of its
+    ;; own kind: the block gives it the transcript's `space-y-3` gap (the newline
+    ;; above it that it never had while it was coalesced into the answer), and
+    ;; the colour comes from `:thinking`.
+    ;;
+    ;; THE COLOUR IS RESOLVED FROM `:thinking`, not hard-coded to the `seg-think`
+    ;; class. A user who restyles thinking in the Styles dialog sets an INLINE
+    ;; override keyed by kind, and that inline value is what actually paints
+    ;; thinking text — so a rate line that only carried the class would drift to
+    ;; the stylesheet default the moment anyone customised thinking, which is the
+    ;; one thing "put it in the thinking colour" cannot mean. Not Markdown: this
+    ;; is one generated line, not prose.
+    (= :rate kind)
+    [:div {:class "flex gap-2 text-sm"}
+     [:span {:class "flex-none pt-0.5 text-[0.7rem] role-think"} (role-label kind)]
+     [:div {:class "flex-1 min-w-0 seg-think text-[0.8rem]"
+            :style (merge {:white-space "pre-wrap"} (seg-style-css styles :thinking))}
+      (md/linkify text)]]
 
     ;; assistant answer / reasoning render as Markdown — real <table>s and
     ;; monospace <pre>/<code>.
@@ -1737,6 +2505,7 @@
 (defonce ^:private !matrix (atom {:raf nil :resize nil}))
 (defonce ^:private !splash-canvas (atom nil))
 
+
 ;; Milliseconds between rain steps during the intro sweep. The RAF loop runs
 ;; every frame (~60fps) but only paints once this much time has elapsed, so
 ;; the glyphs fall at a calm, readable pace instead of a frantic blur.
@@ -1829,8 +2598,8 @@
                             (.fillText ctx ch (* i font) y)
                             (when (and (> y h) (> (js/Math.random) 0.975))
                               (aset drops i 0))
-                            (aset drops i (inc (aget drops i))))))))))
-              (swap! !matrix assoc :raf (js/requestAnimationFrame draw)))]
+                            (aset drops i (inc (aget drops i)))))))))
+              (swap! !matrix assoc :raf (js/requestAnimationFrame draw))))]
       (fit)
       (let [on-resize (fn [_] (fit))]
         (.addEventListener js/window "resize" on-resize)
@@ -1903,44 +2672,154 @@
                      :class "absolute bottom-4 right-4 z-10 px-3 py-1.5 rounded-full bg-sky-500 text-slate-950 text-xs font-medium shadow-lg"}
             "↓ Jump to latest"])]))}))
 
+;; --- the tab strip, and what happens when there are more tabs than room ------
+;;
+;; THE ONE RULE: no tab may ever be unreachable. The strip used to be a plain
+;; flex row, which meant tab N was simply rendered past the right edge of the
+;; window — no scroll, no wrap, no menu, and no hint that anything was missing.
+;; With eleven projects open, the eleventh tab existed, was streaming, and could
+;; not be seen or clicked. A tab strip that can silently hide a tab is a tab
+;; strip that can silently hide a QUESTION.
+;;
+;; Four defences, in the order they engage:
+;;
+;;   1. TABS SHRINK before anything is hidden. Each tab has a max width and a
+;;      `min-w-0` so flexbox is allowed to take space from it; the label
+;;      truncates with an ellipsis. Narrowing is the cheapest possible answer and
+;;      it is what keeps the strip useful at 8–12 tabs.
+;;   2. THE ACTIVE TAB IS NEVER SQUEEZED OUT. It keeps a floor width, so the tab
+;;      you are looking at cannot itself become a 2-character sliver while others
+;;      keep their width.
+;;   3. THE STRIP ITSELF SCROLLS horizontally (`overflow-x-auto`) as the last
+;;      resort, so even an absurd number of tabs is reachable by wheel/trackpad.
+;;   4. WHEN TABS ARE HIDDEN, A COUNT SAYS SO. Past a comfortable number the
+;;      control on the right reads `+N` rather than a bare `+`, and it opens the
+;;      tab LIST — every tab, by name, with its state dot and its close button.
+;;      That is the escape hatch that makes "hidden" a supported state rather
+;;      than a bug: there is always exactly one click between a tab existing and
+;;      a tab being seen.
+
+(def ^:private tab-max-w "max-w-[11rem]")
+(def ^:private tab-min-w "min-w-[4.5rem]")
+
+(defn- tab-state
+  "The one word for a tab's dot, derived in ONE place so the strip and the tab
+  list can never disagree about what a session is doing. Precedence is the order
+  a human cares about: a question outranks work in flight, which outranks a
+  finished turn waiting on you."
+  [pending sessions id]
+  (cond
+    (contains? pending id)              :question
+    (get-in sessions [id :waiting?])    :waiting
+    (get-in sessions [id :running?])    :streaming
+    (get-in sessions [id :your-turn?])  :your-turn
+    (get-in sessions [id :asleep?])     :asleep
+    :else                               :idle))
+
+(defn- tab-dot-class
+  "Colour for a state. Kept beside `tab-state` so a new state cannot be added to
+  one and forgotten in the other (which is how a tab ends up with no dot at all)."
+  [state]
+  (str "w-2 h-2 rounded-full shrink-0 "
+       (case state
+         :question  "bg-amber-600 animate-pulse"
+         ;; violet = sent, but no output yet
+         :waiting   "bg-fuchsia-400 animate-pulse"
+         :streaming "bg-sky-400 animate-pulse"
+         ;; bright, static amber = finished, needs a human. Deliberately the ONE
+         ;; state that does not pulse: the blink means "still working", and a
+         ;; finished turn that keeps blinking for hours is a mouse on a wheel in
+         ;; an empty room.
+         :your-turn "bg-amber-300"
+         ;; ASLEEP = restored from disk, no live session. A hollow ring, not a
+         ;; filled dot: there is nothing running to fill it. Deliberately NOT
+         ;; pulsing — it is not waiting on anything.
+         :asleep    "bg-transparent border border-slate-500"
+         "bg-emerald-500/50")))
+
+(defn- tab-title
+  "The hover tooltip for a tab: what the state MEANS, not just its name."
+  [state]
+  (case state
+    ;; A question does NOT raise or focus the window — the tab just turns BROWN,
+    ;; so say that rather than implying it did.
+    :question  "Answer needed — open this tab to answer (focus was not stolen)"
+    :waiting   "Waiting on the model…"
+    :streaming "Streaming"
+    :asleep    "Restored from disk — not connected. Sending a prompt wakes it."
+    :your-turn "Your turn — the model finished here and is waiting for you"
+    "Idle"))
+
+(defn- tab-view
+  "ONE tab. `compact?` renders the strip form (bounded width, truncating label);
+  the tab LIST renders the same component with `compact?` false so it can use the
+  full width of the dialog row. Same component, so the two can never disagree
+  about a colour or a dot."
+  [id {:keys [active pending sessions compact?]}]
+  (let [state (tab-state pending sessions id)]
+    [:div {:on-click #(rf/dispatch [:select-tab id])
+           :title (str (get-in sessions [id :project]) " — " (tab-title state))
+           :class (str "group flex items-center gap-2 px-3 py-2 text-sm cursor-pointer "
+                       (if compact?
+                         (str "rounded-t-md " tab-max-w " " tab-min-w " shrink")
+                         "w-full rounded-md")
+                       " "
+                       ;; the DONE tab is tinted like the active one (bordered,
+                       ;; light text) because it asks for the same thing — look
+                       ;; at me — while the DOT carries which of the two it is.
+                       (cond
+                         (= :question state)  "bg-amber-800/30 border border-amber-700/70 border-b-0 text-amber-100"
+                         (= id active)        "bg-sky-500/15 border border-sky-500/40 border-b-0 text-sky-200"
+                         (= :your-turn state) "bg-emerald-500/15 border border-emerald-500/40 border-b-0 text-emerald-200"
+                         :else                "text-slate-400 hover:bg-slate-800"))}
+     [:span {:class (tab-dot-class state)}]
+     ;; THE LABEL TRUNCATES, and it does so with `truncate` (overflow:hidden +
+     ;; text-overflow:ellipsis + nowrap) rather than by cutting the string in
+     ;; CLJS: the browser knows the pixel width, we do not, and a hand-rolled
+     ;; `subs` would either waste space or clip a name that just fit.
+     [:span {:class "truncate"} (get-in sessions [id :project])]
+     (when (= :question state)
+       [:span {:class "px-1 rounded bg-amber-700/40 text-[0.64rem] text-amber-100 shrink-0"} "?"])
+     ;; THE CLOSE BUTTON IS ALWAYS PRESENT, not hover-only: a touchpad user has
+     ;; no hover, and `opacity-0` on a control you cannot see is the same as no
+     ;; control.
+     [:span {:class (str "ml-1 shrink-0 text-slate-500 hover:text-rose-300 "
+                         (if compact? "opacity-40 group-hover:opacity-100" "opacity-60"))
+             :title (str "Close " (get-in sessions [id :project])
+                         " — the conversation is kept, Ctrl+Shift+S to reopen")
+             :on-click (fn [e] (.stopPropagation e)
+                         (rf/dispatch [:close-active id]))} "✕"]]))
+
 (defn- tab-strip []
   (let [order @(rf/subscribe [:order]) active @(rf/subscribe [:active])
-        pending @(rf/subscribe [:pending-questions]) sessions @(rf/subscribe [:sessions])]
-    [:div {:class "flex items-center gap-1 px-2 pt-2 bg-slate-900/70 border-b border-slate-700"}
-     (for [id order]
-       (let [pend? (contains? pending id)
-             running? (get-in sessions [id :running?])
-             waiting? (get-in sessions [id :waiting?])
-             ;; four distinct states, so "is it working, and on what?" is
-             ;; readable at a glance: idle is a static dot, nothing else is.
-             state (cond pend? :question waiting? :waiting running? :streaming :else :idle)]
-         ^{:key id}
-         [:div {:on-click #(rf/dispatch [:select-tab id])
-                ;; A question does NOT raise or focus the window — the tab just
-                ;; turns BROWN, so say that, rather than implying it did.
-                :title (cond pend? "Answer needed — open this tab to answer (focus was not stolen)"
-                             waiting? "Waiting on the model…"
-                             running? "Streaming"
-                             :else "Idle")
-                :class (str "group flex items-center gap-2 px-3 py-2 rounded-t-md text-sm cursor-pointer "
-                            (if pend? "bg-amber-800/30 border border-amber-700/70 border-b-0 text-amber-100"
-                                (if (= id active) "bg-sky-500/15 border border-sky-500/40 border-b-0 text-sky-200"
-                                    "text-slate-400 hover:bg-slate-800")))}
-          [:span {:class (str "w-2 h-2 rounded-full "
-                              (case state
-                                :question  "bg-amber-600 animate-pulse"
-                                ;; violet = sent, but no output yet
-                                :waiting   "bg-fuchsia-400 animate-pulse"
-                                :streaming "bg-sky-400 animate-pulse"
-                                "bg-emerald-500/50"))}]
-          (get-in sessions [id :project])
-          (when pend? [:span {:class "px-1 rounded bg-amber-700/40 text-[0.64rem] text-amber-100"} "?"])
-          [:span {:class "ml-1 opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-300"
-                  :on-click (fn [e] (.stopPropagation e)
-                              (rf/dispatch [:close-active id]))} "✕"]]) )
-     [:div {:class "ml-auto flex items-center gap-1 text-xs pr-1"}
-      [:button {:title "New tab (Ctrl+T)" :class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
-                :on-click #(rf/dispatch [:dialog-open :projects ""])} "+"] ]]))
+        pending @(rf/subscribe [:pending-questions]) sessions @(rf/subscribe [:sessions])
+        ;; HOW MANY ARE HIDDEN. We cannot know the pixel width of the strip from
+        ;; here, so this is not a measurement — it is the honest, cheap signal:
+        ;; past a comfortable number the strip is already scrolling or squeezing,
+        ;; so the count is shown from that point on. Under it, a bare `+` keeps
+        ;; the strip quiet.
+        tab-comfortable 7
+        overflow? (> (count order) tab-comfortable)
+        ctx {:active active :pending pending :sessions sessions}]
+    [:div {:class "flex items-stretch gap-1 px-2 pt-2 bg-slate-900/70 border-b border-slate-700 min-w-0"}
+     ;; THE SCROLLING REGION. `min-w-0` on the flex child is what actually allows
+     ;; a flex row to overflow-scroll instead of pushing the sibling `+` button off
+     ;; screen; without it flexbox refuses to shrink below content size and the
+     ;; scroll never engages.
+     [:div {:class "flex items-stretch gap-1 min-w-0 flex-1 overflow-x-auto overflow-y-hidden tab-scroll"}
+      (for [id order] ^{:key id} [tab-view id (assoc ctx :compact? true)])
+      (when (empty? order)
+        [:div {:class "flex items-center px-2 text-xs text-slate-500"}
+         "No conversations open."])]
+     [:div {:class "flex items-center gap-1 text-xs pr-1 shrink-0"}
+      (when overflow?
+        [:button {:title (str "All " (count order) " conversations — click for the list")
+                  :class "px-2 py-1 rounded text-slate-300 bg-slate-800/70 hover:bg-slate-700"
+                  :on-click #(rf/dispatch [:dialog-open :tabs ""])}
+         (str "+" (- (count order) tab-comfortable))])
+      [:button {:title "New conversation (Ctrl+T)"
+                :class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                :on-click #(rf/dispatch [:dialog-open :projects ""])} "+"]]]))
 
 ;; --- the log pane (toolbar toggle) -------------------------------------------
 ;;
@@ -2121,6 +3000,14 @@
                :class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300 disabled:opacity-40"
                :on-click #(rf/dispatch [:dialog-open :models ""])}
       (str "model" (when-let [m (:model-choice sess)] (str " · " m)))]
+     ;; SESSIONS — every session the spine knows, not just the tabs this window
+     ;; holds. Not gated on :active, because the interesting rows are exactly the
+     ;; sessions that have NO tab: the ones parked, and the ones interrupted.
+     [:button {:title "Sessions — everything running and everything parked (Ctrl+Shift+S)"
+               :class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
+               :on-click #(rf/dispatch [:dialog-open :sessions ""])}
+      (let [n (count @(rf/subscribe [:session-list]))]
+        (if (pos? n) (str "sessions · " n) "sessions"))]
      [:button {:disabled (not active) :title "Settings"
                :class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300 disabled:opacity-40"
                :on-click #(rf/dispatch [:dialog-open :settings (get-in @(rf/subscribe [:sessions]) [active :model])])}
@@ -2154,7 +3041,8 @@
 
 (defn- composer []
   (let [txt @(rf/subscribe [:input]) active @(rf/subscribe [:active])
-        atts (or @(rf/subscribe [:attachments]) [])]
+        atts (or @(rf/subscribe [:attachments]) [])
+        enter-sends? @(rf/subscribe [:enter-sends?])]
     [:div {:class "border-t border-slate-700 bg-slate-900/50 p-3 space-y-2"
            ;; drop files/images anywhere on the composer: a file → its absolute
            ;; path (ECA reads it), an image with no path → inline bytes
@@ -2194,10 +3082,16 @@
            [:div {:class "text-[0.7rem] text-slate-500"}
             "images only reach models with image input (vision)"])))
      [:textarea {:id "grog-composer" :rows 3 :value txt
-                 :placeholder "Ctrl+Enter sends · Enter newline · paste or drop an image"
+                 :placeholder (str (send-key-label enter-sends?) " sends · "
+                                   (if enter-sends? "Ctrl+Enter" "Enter")
+                                   " newline · paste or drop an image")
                  :disabled (not active)
                  :on-change #(rf/dispatch [:input (.. % -target -value)])
-                 :on-key-down #(when (and (= "Enter" (.-key %)) (.-ctrlKey %))
+                 ;; THE SEND KEY, from the setting. `send-key?` is the single
+                 ;; source of truth and Shift+Enter is always a newline, so this
+                 ;; handler needs no second branch: not sending leaves the
+                 ;; textarea's default behaviour (insert the newline) intact.
+                 :on-key-down #(when (send-key? enter-sends? %)
                                  (.preventDefault %) (rf/dispatch [:send]))
                  ;; paste an image straight from the clipboard
                  :on-paste
@@ -2208,76 +3102,156 @@
                        (.preventDefault e)
                        (doseq [it imgs] (attach-image-bytes! (.getAsFile it))))))
                  :class "w-full rounded-md bg-[#121212] border border-slate-700 px-3 py-2 text-sm text-slate-200 outline-none focus:border-sky-500"}]
-     [:div {:class "text-[0.7rem] text-slate-500"} "Ctrl+Enter send · Ctrl+Shift+Space voice · 📎 attach · paste an image · /clear · /yolo"]]))
+     [:div {:class "text-[0.7rem] text-slate-500"}
+      (str (send-key-label enter-sends?) " send · "
+           (if enter-sends? "Ctrl+Enter" "Enter") " newline · Shift+Enter newline · "
+           "Ctrl+Shift+Space voice · 📎 attach · paste an image · /clear · /yolo")]]))
 
-(defn- status-bar []
+(defn- endpoint-short
+  "The endpoint as it should be READ in a status bar: the scheme stripped, because
+  `https://` is identical on every remote host and the host + path is what
+  identifies the thing. `http://localhost:8081/v1` -> `localhost:8081/v1`.
+
+  Nothing else is shortened. The whole reason this field is in the bar is
+  diagnosability, and a truncated host is a URL you cannot diagnose from — the
+  tooltip carries the original, scheme and all."
+  [u]
+  (str/replace (str u) #"(?i)^https?://" ""))
+
+(defn status-bar
+  "PUBLIC so its LAYOUT can be rendered and checked rather than believed — the
+  fixed two-row shape is the whole fix for the bar jumping between one and two
+  lines, and a claim about height is not something a test on events can make.
+  See `grog-web.renderer-test`.
+  "
+  []
   (let [pending @(rf/subscribe [:pending-questions])
         connected? @(rf/subscribe [:connected?])
         active @(rf/subscribe [:active])
         sess (get-in @(rf/subscribe [:sessions]) [active])
         name-of (fn [id] (get-in @(rf/subscribe [:sessions]) [id :project]))]
-    [:div {:class "flex items-center gap-4 px-4 py-1.5 bg-slate-900 border-t border-slate-700 text-[0.7rem] text-slate-400"}
-     [:span {:class "flex items-center gap-1.5"}
-      [:span {:class (str "w-2 h-2 rounded-full " (if connected? "bg-emerald-400" "bg-rose-500"))}]
-      (if connected? "server attached" "server unreachable")]
-     ;; MODEL — the NAME the user gave it, when they gave one; and always the
-     ;; id + endpoint, because a name that only exists in the user's head still
-     ;; has to be checkable. Clicking opens the Models dialog (Ctrl+M), which is
-     ;; the whole of model selection; `/model` in the composer prints the same
-     ;; state as a numbered/named list.
-     (when sess
-       [:span {:class "cursor-pointer hover:underline text-sky-300"
-               :title "the model this session runs · click to choose another (Ctrl+M, or type /model)"
-               :on-click #(rf/dispatch [:dialog-open :models ""])}
-        (let [nm (:model-choice sess)]
-          (str "model: " (if nm (str nm " · ") "") (or (:model sess) "?")))])
-     ;; the raw endpoint, so a confusing pick is diagnosable without opening a
-     ;; dialog. Truncated; the tooltip has the whole URL.
-     (when (and sess (:url sess))
-       [:span {:class "text-slate-500 truncate max-w-[16rem]"
-               :title (str (:url sess))}
-        (str "· " (:url sess))])
-     ;; usage shows HERE and nowhere else. `:key` on the tick remounts this span on
-     ;; every update, which replays the CSS flash — the number blinks, then fades
-     ;; back to normal. No JS, no timers, and it can't fragment the transcript.
-     (let [u (:usage sess)]
-       (when (and u (:sessionTokens u))
-         [:span {:key (:usage-tick sess 0)
-                 :class "usage-flash"
-                 :title "session tokens · cost"}
-          (usage-text u)]))
-     ;; THE LIVE RATE. It sits next to the token meter because it is the same
-     ;; subject, and it is the only thing here that changes while the model is
-     ;; still talking. Only while a turn runs: left up afterwards it would be a
-     ;; stale number pretending to describe something that has stopped, and the
-     ;; MEASURED figure (the loop's `:rate` line) is in the transcript by then.
-     ;;
-     ;; Deliberately NOT `usage-flash`: that animation means "a report arrived".
-     ;; This number is redrawn 4× a second and a flash on each would be a strobe.
-     (when (and sess (:running? sess))
-       (let [r (live-rate active)]
-         (when r
-           (let [[tps est] r]
-             [:span {:class "text-sky-300"
-                     ;; tabular-nums INLINE, not as a Tailwind class: the number is
-                     ;; rewritten 4× a second and proportional digits make it jitter.
-                     ;; An inline style needs no Tailwind rebuild to exist.
-                     :style {:font-variant-numeric "tabular-nums"}
-                     :title (str "live generation rate — estimated from streamed characters "
-                                 "at ~" chars-per-token " chars/token, over the last "
-                                 (quot rate-window-ms 1000) "s of GENERATION time "
-                                 "(pauses and prefill excluded). The measured figure arrives "
-                                 "in the transcript when the step ends.")}
-              (str "⚡" (if (>= tps 100) (js/Math.round tps) (.toFixed tps 1)) " tok/s"
-                   " · ~" est " tok")]))))
-     (when sess
-       (let [r? (:running? sess) w? (:waiting? sess)]
-         [:span {:class (cond w? "text-fuchsia-300" r? "text-sky-300" :else "text-slate-500")}
-          (cond w? "◌ waiting on model…" r? "● streaming" :else "idle")]))
-     (when sess [:span (if (:trust sess) "YOLO ON" "trust off")])
-     (when (seq pending)
-       [:span {:class "px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40"}
-        (str "⚠ question pending · " (str/join ", " (map name-of pending)))])]))
+    ;; TWO FIXED ROWS, BOTH ALWAYS RENDERED.
+    ;;
+    ;; This bar used to be ONE free-wrapping flex row, and it gained and lost a
+    ;; line as the live rate, the token meter or a long endpoint appeared and
+    ;; went away. Every one of those is a normal, frequent state change during a
+    ;; turn, so the composer and the transcript above it were pushed up and down
+    ;; several times a minute — disruptive in exactly the place the user is
+    ;; trying to read. A status bar that resizes steals attention from the
+    ;; answer, which is the opposite of what a status bar is for.
+    ;;
+    ;; So the height is now CONSTANT: row 1 is identity (who am I talking to, in
+    ;; what state), row 2 is the numbers (what has it done, what has it cost).
+    ;; Both rows render every time, and the long fields carry `truncate` + a
+    ;; `max-w`, so nothing wraps. Nothing added to either row can change the
+    ;; height, which is what stops the jump at its source rather than trying to
+    ;; guess which combination of fields overflowed last.
+    [:div {:class "px-4 py-1.5 bg-slate-900 border-t border-slate-700 text-[0.7rem] text-slate-400 space-y-0.5"}
+
+     ;; --- row 1: dot · endpoint · model · trust · pending question -----------
+     [:div {:class "flex items-center gap-2 min-w-0"}
+      ;; THE DOT IS THE CONNECTION STATE. It was already here and already
+      ;; coloured; the words beside it, "server attached", said nothing the
+      ;; colour had not already said and cost the two most valuable cells in the
+      ;; bar. Red keeps its meaning, and `banner` above still spells out an
+      ;; unreachable spine in full — which is the one case that needs words.
+      [:span {:class (str "w-2 h-2 rounded-full shrink-0 "
+                          (if connected? "bg-emerald-400" "bg-rose-500"))
+              :title (if connected? "server attached" "server unreachable")}]
+
+      ;; THE ENDPOINT, FIRST — it is the fact that explains everything to its
+      ;; right. A model id means nothing without the host serving it (the same id
+      ;; on two endpoints is two different models), so url-then-model is the
+      ;; order that makes a confusing answer diagnosable at a glance.
+      (when (and sess (:url sess))
+        [:span {:class "font-mono text-slate-500 truncate max-w-[14rem] shrink min-w-0"
+                :title (str (:url sess))}
+         (endpoint-short (:url sess))])
+
+      ;; THE MODEL — the name the user gave it when there is one (that is what
+      ;; they recognise), then the raw id. NO "model:" PREFIX: it follows the
+      ;; endpoint and sits on the model button's own side of the bar, so the
+      ;; label spent seven characters of a crowded row restating the obvious.
+      ;; Clicking opens the Models dialog (Ctrl+M); `/model` in the composer
+      ;; prints the same state as a numbered/named list.
+      (when sess
+        [:span {:class "cursor-pointer hover:underline text-sky-300 truncate max-w-[18rem] shrink min-w-0"
+                :title "the model this session runs · click to choose another (Ctrl+M, or type /model)"
+                :on-click #(rf/dispatch [:dialog-open :models ""])}
+         (let [nm (:model-choice sess)]
+           (if nm (str nm " · " (or (:model sess) "?")) (or (:model sess) "?")))])
+
+      ;; trust belongs on this row: it is a property of what this session is
+      ;; ALLOWED to do, not a running number.
+      (when sess
+        [:span {:class (str "shrink-0 " (if (:trust sess) "text-amber-300" "text-slate-500"))}
+         (if (:trust sess) "YOLO ON" "trust off")])
+
+      ;; A BLOCKED TURN is the one thing in this bar that may not be missed, so
+      ;; it is amber, and it is here rather than among the numbers.
+      (when (seq pending)
+        [:span {:class "px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0 truncate"}
+         (str "⚠ question pending · " (str/join ", " (map name-of pending)))])]
+
+     ;; --- row 2: state · tokens/cost · live rate ------------------------------
+     [:div {:class "flex items-center gap-3 min-w-0"}
+      (when sess
+        (let [r? (:running? sess) w? (:waiting? sess)]
+          [:span {:class (str "shrink-0 "
+                              (cond w? "text-fuchsia-300" r? "text-sky-300" :else "text-slate-500"))}
+           (cond w? "◌ waiting on model…" r? "● streaming" :else "idle")]))
+
+      ;; THE SESSION'S TOKEN TOTAL IS ALWAYS VISIBLE. It is a RUNNING total, not a
+      ;; per-turn figure, so it is meaningful whether the model is idle, waiting
+      ;; or streaming — it is the number a reader glances at to answer "what has
+      ;; this conversation cost me so far". The old gate was
+      ;; `when (and u (:sessionTokens u))`, so the meter was ABSENT until the
+      ;; session's first `usage` report arrived (which the spine sends at turn
+      ;; end): a fresh conversation showed no token count at all right up until
+      ;; its first answer finished. Rendering it unconditionally — `0 tok`
+      ;; included — makes the row honest from the first prompt, and keeps the
+      ;; row's content stable instead of a field appearing mid-conversation.
+      ;;
+      ;; `:key` on the tick remounts this span on every update, which replays the
+      ;; CSS flash — the number blinks, then fades back to normal. No JS, no
+      ;; timers, and it can't fragment the transcript.
+      [:span {:key (:usage-tick sess 0)
+              :class "usage-flash shrink-0"
+              :title "session tokens · cost"}
+       (usage-text (:usage sess))]
+
+      ;; THE LIVE RATE — only while the model is actually generating, because a
+      ;; rate left up afterwards is a stale number pretending to describe
+      ;; something that has stopped (the MEASURED figure, the loop's `:rate` line,
+      ;; is in the transcript by then).
+      ;;
+      ;; LABELLED `t/s`, NOT `tok/s`: it sits immediately beside the token total
+      ;; on a width-constrained row, and the unit is unambiguous there. Only the
+      ;; RATE is abbreviated — the total to its left keeps its full `tok`, so the
+      ;; two are not confusable.
+      ;;
+      ;; Deliberately NOT `usage-flash`: that animation means "a report arrived".
+      ;; This number is redrawn 4x a second and a flash on each would be a strobe.
+      ;;
+      ;; It also carries a `~` on the token figure: the LEFT number is the measured
+      ;; session total, the RIGHT one is an estimate from streamed characters, and
+      ;; a reader should be able to tell them apart at a glance.
+      (when (and sess (:running? sess))
+        (let [r (live-rate active)]
+          (when r
+            (let [[tps est] r]
+              [:span {:class "text-sky-300 shrink-0"
+                      ;; tabular-nums INLINE, not as a Tailwind class: the number
+                      ;; is rewritten 4x a second and proportional digits make it
+                      ;; jitter. An inline style needs no Tailwind rebuild.
+                      :style {:font-variant-numeric "tabular-nums"}
+                      :title (str "live generation rate — estimated from streamed characters "
+                                  "at ~" chars-per-token " chars/token, over the last "
+                                  (quot rate-window-ms 1000) "s of GENERATION time "
+                                  "(pauses and prefill excluded). The measured figure arrives "
+                                  "in the transcript when the step ends.")}
+               (str "⚡" (if (>= tps 100) (js/Math.round tps) (.toFixed tps 1)) " t/s"
+                    " · ~" est " tok")]))))]]))
 
 (defn- banner []
   (when-not @(rf/subscribe [:connected?])
@@ -2287,13 +3261,24 @@
           secs (when (and nra (pos? nra))
                  (max 1 (int (/ (- nra (.now js/Date)) 1000))))]
       [:div {:class "mx-4 mt-3 px-3 py-2 rounded-md bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs"}
-       (str "⚠ grog-server unreachable at " @(rf/subscribe [:socket-path])
+       (str "⚠ grog spine not reachable at " @(rf/subscribe [:socket-path])
             (when (and att (pos? att))
               (str " — reconnecting (attempt " att (when secs (str ", next in ~" secs "s")) ")…"))
-            " Start the daemon and it attaches automatically (retries back off to 30s).")])))
+            ;; THE SPINE STANDS ALONE, so "start the daemon" is now the honest
+            ;; advice: the app is a client, and a client that finds no spine
+            ;; says how to start one instead of silently owning a private one.
+            " The spine runs on its own — start it with `grog-server` or "
+            "`systemctl --user start grog-server`, and this window attaches "
+            "(retries back off to 30s).")])))
 
 (defn- overlay [& body]
-  [:div {:class "fixed inset-0 z-50 bg-black/60 flex items-center justify-center"} body])
+  ;; `into`, not `body`: passing the varargs SEQ as a child makes React warn
+  ;; "every element in a seq should have a unique :key" on every dialog render,
+  ;; for a child list that is written out longhand and can never reorder.
+  ;; `into` splices the body elements in as POSITIONAL children, which is what
+  ;; they already are, and the warning goes away for every dialog at once.
+  (into [:div {:class "fixed inset-0 z-50 bg-black/60 flex items-center justify-center"}]
+        body))
 
 (defn- approval-dialog []
   (let [focused @(rf/subscribe [:focused]) active @(rf/subscribe [:active])
@@ -2408,6 +3393,216 @@
                  :on-click #(rf/dispatch [:dialog-close])} "Cancel"]]]]))
 
 ;; =============================================================================
+;; THE SESSIONS DIALOG — every session the spine knows, including parked ones
+;; =============================================================================
+;;
+;; WHY THIS EXISTS. The tab strip can only show what THIS window holds. Once a
+;; session can be parked — put down without being destroyed — the interesting
+;; ones are exactly the ones with no tab: something that asked a question while
+;; you were in another project, a turn that was still running when the app was
+;; closed, a conversation from last week you want back in context. Without a
+;; list, parking is a way to lose things more quietly than deleting them.
+;;
+;; So this is a list of every session in the spine, live and parked, with a STATE
+;; each — and the state is derived, not trusted: a record that says "running"
+;; from a process that is gone shows as INTERRUPTED, which is the only place a
+;; user can learn their turn died. Four states, four colours, matching the tab
+;; dots they came from:
+;;
+;;   running      sky, pulsing      a turn is in flight right now
+;;   needs-input  amber              it stopped and asked something
+;;   parked       dim green          idle, ready for your next prompt
+;;   interrupted  rose               a turn was in flight when that process died
+;;
+;; Row actions are deliberately asymmetric: OPEN is free and undoable, PARK is
+;; free and undoable (resume brings it back), DESTROY asks first — because it is
+;; the only one that cannot be undone.
+
+(def ^:private state-look
+  {:running      {:label "running"   :dot "bg-sky-400 animate-pulse"      :text "text-sky-200"}
+   :needs-input  {:label "needs you" :dot "bg-amber-500 animate-pulse"    :text "text-amber-200"}
+   :parked       {:label "parked"    :dot "bg-emerald-500/50"             :text "text-slate-300"}
+   :interrupted  {:label "interrupted" :dot "bg-rose-500"                 :text "text-rose-200"}})
+
+(defn- ago
+  "A short 'how long ago' for a list row — the difference between 'parked' and
+  'parked since March' is the whole reason someone is scrolling."
+  [ms]
+  (when (and ms (pos? ms))
+    (let [d (- (.now js/Date) (long ms))
+          s (quot d 1000) m (quot s 60) h (quot m 60) dd (quot h 24)]
+      (cond
+        (< d 60000) "just now"
+        (< m 60)    (str m "m ago")
+        (< h 24)    (str h "h ago")
+        (< dd 7)    (str dd "d ago")
+        :else       (let [dt (js/Date. (long ms))]
+                      (str (.getFullYear dt) "-"
+                           (inc (.getMonth dt)) "-" (.getDate dt)))))))
+
+(defn- session-row [s]
+  (let [id (:id s)
+        st (keyword (str (:state s)))
+        look (get state-look st (:parked state-look))
+        live-confirm @(rf/subscribe [:session-confirm-destroy])
+        expanded? (contains? @(rf/subscribe [:session-expanded]) id)
+        confirming? (= live-confirm id)
+        open? (boolean (:live? s))
+        lu (:last-user s)
+        la (:last-assistant s)]
+    ^{:key id}
+    [:div {:class (str "border-b border-slate-800 last:border-b-0 px-3 py-2 "
+                       (if expanded? "bg-slate-900/40" ""))}
+     [:div {:class "flex items-start gap-3"}
+      ;; the dot — the same language as the tab strip, so the list does not
+      ;; invent a second vocabulary for the same four states
+      [:span {:class (str "w-2 h-2 rounded-full shrink-0 mt-1.5 " (:dot look))
+              :title (:label look)}]
+      ;; THE ROW BODY. Clicking it toggles the detail — a row is a lot easier to
+      ;; hit than a 9px chevron, and the title attribute is the fallback for
+      ;; anything that still clips.
+      [:div {:class "flex-1 min-w-0 cursor-pointer"
+             :on-click #(rf/dispatch [:session-expand-toggle id])}
+       [:div {:class "flex items-baseline gap-2 flex-wrap"}
+        [:span {:class "text-sm text-slate-200 break-all"} (:project s)]
+        ;; WHAT the conversation is about. WRAPPED, not clipped: it was
+        ;; `truncate`, so two sessions of the same project were two identical
+        ;; rows and picking one was a guess.
+        (when (and lu (not expanded?))
+          [:span {:class "text-[0.66rem] seg-snark break-words"} "· " lu])]
+       ;; the full text of BOTH sides, once the row is open. The user's last
+       ;; message is already capped at 200 chars by the spine; the assistant's
+       ;; reply is capped the same way, so neither can blow up the list.
+       (when (and lu expanded?)
+         [:div {:class "mt-1 text-[0.68rem] seg-user whitespace-pre-wrap break-words"}
+          [:span {:class "text-slate-500"} "you: "] lu])
+       (when (and la expanded?)
+         [:div {:class "mt-0.5 text-[0.68rem] seg-answer whitespace-pre-wrap break-words"}
+          [:span {:class "text-slate-500"} "grog: "] la])
+       (when (and expanded? (not la))
+         [:div {:class "mt-0.5 text-[0.68rem] text-slate-500 italic"}
+          "no reply yet — the last turn was still running, or it errored before answering"])
+       [:div {:class "flex items-center gap-2 text-[0.64rem] mt-0.5 flex-wrap"}
+        [:span {:class (str "font-medium " (:text look))} (:label look)]
+        [:span {:class "text-slate-500"} (ago (:updated-at s))]
+        (when-let [m (:model s)]
+          [:span {:class "text-slate-500 break-all"} "· " (or (:model-label s) m)])
+        (when-let [n (:messages-count s)]
+          [:span {:class "text-slate-600"} "· " n " msg"])
+        (when (:elided? s)
+          [:span {:class "text-amber-500/80" :title "some large payloads (images) were elided when this session was saved"} "· elided"])
+        (when (:trust s)
+          [:span {:class "text-amber-400/80"} "· YOLO"])
+        ;; the detail that only matters when hunting a specific session — kept
+        ;; out of the collapsed row so it stays scannable.
+        (when expanded?
+          [:span {:class "text-slate-600 break-all"}
+           "· id " id
+           (when-let [t (:turns s)] (str " · " t " turn" (when (not= 1 t) "s")))
+           (when-let [h (:host s)] (str " · " h))])]]
+      [:div {:class "flex items-center gap-1 shrink-0 text-xs"}
+       [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                 :title (if expanded? "Collapse this row" "Show the whole last exchange")
+                 :on-click #(rf/dispatch [:session-expand-toggle id])}
+        (if expanded? "▾" "▸")]
+       [:button {:class "px-2 py-1 rounded text-sky-200 hover:bg-sky-500/20"
+                 :title (if open? "Switch to this session's tab" "Load this session's conversation back into memory")
+                 :on-click #(rf/dispatch [:session-attach id])}
+        (if open? "open" "resume")]
+       (when open?
+         [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                   :title "Put it down without losing it — the conversation stays on disk"
+                   :on-click #(rf/dispatch [:session-park id])} "park"])
+       (if confirming?
+         [:span {:class "flex items-center gap-1"}
+          [:span {:class "text-rose-300"} "delete?"]
+          [:button {:class "px-2 py-1 rounded bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                    :on-click #(rf/dispatch [:session-destroy id true])} "yes"]
+          [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                    :on-click #(rf/dispatch [:session-confirm-destroy nil])} "no"]]
+         [:button {:class "px-2 py-1 rounded text-slate-500 hover:bg-rose-500/20 hover:text-rose-200"
+                   :title "Delete this session and its saved conversation — cannot be undone"
+                   :on-click #(rf/dispatch [:session-destroy id false])} "✕"])]]]))
+
+(defn- sessions-dialog []
+  (let [xs @(rf/subscribe [:session-list])
+        msg @(rf/subscribe [:sessions-msg])
+        order @(rf/subscribe [:order])
+        ;; group by state, worst-first: what wants a human at the top, then what
+        ;; is working, then what is asleep. A list sorted by date alone buries
+        ;; the one row that needs you under twelve that do not.
+        rank {:needs-input 0 :interrupted 1 :running 2 :parked 3}
+        sorted (sort-by (fn [s] [(get rank (keyword (str (:state s))) 4)
+                                 (- (long (or (:updated-at s) 0)))]) xs)]
+    [overlay
+     [:div {:class "card rounded-xl shadow-2xl p-4 space-y-3 w-[860px] max-w-[94vw] max-h-[85vh] flex flex-col"}
+      [:div {:class "flex items-baseline gap-2 flex-wrap"}
+       [:div {:class "text-slate-200 text-sm font-medium"} "Sessions"]
+       [:div {:class "text-[0.64rem] seg-snark"}
+        "every session this spine knows — open tabs and parked ones"]
+       ;; OPEN/CLOSE EVERYTHING. Scrolling a list of near-identical rows to find
+       ;; one is the complaint this dialog earned; one click should either show
+       ;; all of them in full or put them back to a scannable list.
+       [:button {:class "ml-auto text-xs text-slate-400 hover:text-sky-300"
+                 :title "Show the last exchange in every row"
+                 :on-click #(rf/dispatch [:session-expand-all (map :id sorted)])} "expand all"]
+       [:button {:class "text-xs text-slate-400 hover:text-sky-300"
+                 :title "Back to one line per session"
+                 :on-click #(rf/dispatch [:session-expand-all []])} "collapse all"]
+       [:button {:class "text-xs text-slate-400 hover:text-sky-300"
+                 :title "Re-read the list from the spine"
+                 :on-click #(rf/dispatch [:sessions-load])} "refresh"]]
+      (when msg
+        [:div {:class "text-xs text-amber-200 bg-amber-500/10 border border-amber-500/40 rounded px-2 py-1"}
+         msg])
+      [:div {:class "flex-1 min-h-0 overflow-y-auto border border-slate-700 rounded-md"}
+       (if (seq sorted)
+         (for [s sorted] [session-row s])
+         [:div {:class "text-xs text-slate-500 p-3"}
+          "no sessions yet — open a project (Ctrl+T) and say something"])]
+      [:div {:class "flex items-center gap-3 text-[0.64rem] seg-snark"}
+       [:span "parked sessions keep their conversation on disk and cost nothing while asleep"]
+       [:button {:class "ml-auto px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300 text-sm"
+                 :on-click #(rf/dispatch [:dialog-close])} "close ✕"]]]]))
+
+;; --- the tab list: every open tab, reachable at any width --------------------
+;;
+;; WHY THIS EXISTS SEPARATELY FROM THE SESSIONS DIALOG. That dialog is the
+;; SPINE's view — everything live and parked, whether or not a tab holds it. This
+;; is THIS WINDOW's tab set, in tab order. The overflow control on the strip needs
+;; the second question answered ("what do I have open, and where is it?"), and the
+;; Sessions dialog cannot answer it: two tabs can hold the same session, and a
+;; session can exist with no tab at all.
+;;
+;; It is also the answer to the strip's core promise — no tab unreachable. At any
+;; width, every tab is one click from being visible, selectable and closable.
+;; Rendered with the SAME `tab-view` as the strip (non-compact), so a colour, a
+;; dot or a tooltip can never drift between the two surfaces.
+(defn- tabs-dialog []
+  (let [order @(rf/subscribe [:order]) active @(rf/subscribe [:active])
+        pending @(rf/subscribe [:pending-questions]) sessions @(rf/subscribe [:sessions])
+        ctx {:active active :pending pending :sessions sessions}]
+    [overlay
+     [:div {:class "card rounded-xl shadow-2xl p-4 space-y-3 w-[560px] max-w-[94vw] max-h-[85vh] flex flex-col"}
+      [:div {:class "flex items-baseline gap-2 flex-wrap"}
+       [:div {:class "text-slate-200 text-sm font-medium"} "Open tabs"]
+       [:div {:class "text-[0.64rem] seg-snark"}
+        (str (count order) (if (= 1 (count order)) " conversation" " conversations")
+             " in this window")]]
+      ;; Every tab in tab order. The row IS the tab component, so clicking a row
+      ;; selects that tab (and closes the dialog, because you asked to go there),
+      ;; and its ✕ closes it without leaving the list.
+      [:div {:class "flex-1 min-h-0 overflow-y-auto border border-slate-700 rounded-md p-1 space-y-1"}
+       (if (seq order)
+         (for [id order] ^{:key id} [tab-view id (assoc ctx :compact? false)])
+         [:div {:class "text-xs text-slate-500 p-3"}
+          "no tabs open — the app closes when the last one goes"])]
+      [:div {:class "flex items-center gap-3 text-[0.64rem] seg-snark"}
+       [:span "closing the last tab exits grog — the conversation is kept either way"]
+       [:button {:class "ml-auto px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300 text-sm"
+                 :on-click #(rf/dispatch [:dialog-close])} "close ✕"]]]]))
+
+;; =============================================================================
 ;; THE MODELS DIALOG — one self-contained selection layer (see the events above)
 ;; =============================================================================
 ;;
@@ -2458,7 +3653,7 @@
                            :else "nothing answered at that URL")}]
       [:button {:class "text-left flex-1 min-w-0 text-slate-100 text-xs font-medium truncate"
                 :title (if sid
-                         "pick this model — writes grog.edn, used from the next turn on"
+                         "pick this model for THIS tab — other tabs and projects keep theirs"
                          "no session open — saving it is still enough; grog runs it when a session opens")
                 :on-click #(when sid (rf/dispatch [:choice-pick sid n]))}
        (str n (when in-force? "  ← in use"))]
@@ -2469,6 +3664,14 @@
       [:button {:class "text-[0.64rem] text-slate-400 hover:text-sky-300 shrink-0"
                 :title "ask that endpoint what it serves"
                 :on-click #(rf/dispatch [:choice-probe n])} "check"]
+      ;; THE DEFAULT IS CHANGEABLE, BUT ONLY ON REQUEST. A plain click on the name
+      ;; is per-tab; this is what makes one model the starting point for every new
+      ;; tab, every project and every parked session. Without a control for it the
+      ;; per-session default would be unreachable from the UI.
+      (when (and sid (not in-force?))
+        [:button {:class "text-[0.64rem] text-slate-400 hover:text-emerald-300 shrink-0"
+                  :title "make this the DEFAULT for new sessions, every project and parked sessions"
+                  :on-click #(rf/dispatch [:choice-pick sid n true])} "default"])
       [:button {:class "text-[0.64rem] text-slate-400 hover:text-slate-100 shrink-0"
                 :title "edit its URL / model id"
                 :on-click #(rf/dispatch [:choice-edit n])} "edit"]
@@ -2660,9 +3863,10 @@
         editing @(rf/subscribe [:choice-edit])
         msg     @(rf/subscribe [:choice-msg])
         in-force (fn [c] (boolean (:current? c)))
-        ;; a session can be running a model its project pinned (`project.edn
-        ;; :model`), which is NOT the global choice — the dialog says so rather
-        ;; than marking nothing and looking broken.
+        ;; a session can be running a model that differs from the saved default
+        ;; (a parked session keeps the model it parked with), so the dialog says
+        ;; so rather than marking nothing and looking broken. There is no
+        ;; per-project model any more — the default is machine-wide.
         sess-model (:model sess)
         sess-url   (:url sess)]
     [overlay
@@ -2686,7 +3890,9 @@
         (str "  @ " (or sess-url (:url info) "(no endpoint)"))]
        (when (and sess-model (:model info) (not= sess-model (:model info)))
          [:div {:class "text-[0.62rem] text-amber-300 mt-0.5"}
-          "this project pins its own model (project.edn :model) — picking a name below changes the global default, not this project's"])
+          (str "this tab is running its own model; the saved default is "
+               (:model info)
+               ". Picking below changes THIS tab — use \"make default\" to change it for every project.")])
        (when (and (nil? sess-model) (nil? (:model info)))
          [:div {:class "text-[0.62rem] text-amber-300 mt-0.5"}
           "no model is set — pick one below, or add one from a known endpoint"])]
@@ -2770,7 +3976,7 @@
      [:button {:class "text-[0.7rem] text-slate-500 hover:text-rose-300"
                :on-click #(rf/dispatch [:reset-seg-style kind])} "reset"]]))
 
-(defn- settings-dialog []
+(defn settings-dialog []
   "Appearance and voice. Model selection is NOT here — it is its own dialog
   (`models-dialog`), opened by the button below, the status bar's model line, or
   the toolbar's `model` button.
@@ -2807,6 +4013,27 @@
         [:button {:class "px-3 py-1 rounded bg-slate-800 border border-slate-700 text-slate-400"
                   :on-click #(rf/dispatch [:set-font-size 16])} "reset"]]
        [:div {:class "text-[0.7rem] text-slate-500"} "Ctrl+= / Ctrl+- / Ctrl+0 · saved locally"]]
+      ;; THE SEND KEY. A checkbox, because the choice is genuinely binary — and
+      ;; it states BOTH halfs of the swap in words, since "reverse the keys" is
+      ;; easy to read backwards and the label is the only thing standing between
+      ;; a user and a paragraph that sends itself.
+      (let [enter-sends? @(rf/subscribe [:enter-sends?])]
+        [:div {:class "border-t border-slate-700 pt-3 space-y-1"}
+         [:label {:class "text-xs text-slate-400"} "send key"]
+         [:label {:class "flex items-start gap-2 cursor-pointer text-xs text-slate-300"}
+          [:input {:type "checkbox"
+                   :checked (boolean enter-sends?)
+                   :on-change #(rf/dispatch [:set-enter-sends (.. % -target -checked)])
+                   :class "mt-0.5 accent-sky-500"}]
+          [:span "Enter sends · Ctrl+Enter is a newline"]]
+         ;; THE NOTE MUST DESCRIBE THE STATE THE USER IS IN. It used to read
+         ;; "unchecked: Ctrl+Enter sends…" unconditionally, so a checked box was
+         ;; explained with the unchecked rule — the renderer test caught it by
+         ;; rendering the dialog in both states. Now it names what is true now.
+         [:div {:class "text-[0.7rem] text-slate-500"}
+          (str (send-key-label enter-sends?) " sends, "
+               (if enter-sends? "Ctrl+Enter" "Enter") " is a newline · "
+               "Shift+Enter is always a newline · saved locally")]])
       [:div {:class "border-t border-slate-700 pt-3 space-y-1"}
        [:label {:class "text-xs text-slate-400"} "text per message type"]
        (for [k seg-kinds] ^{:key k} [seg-style-row k])
@@ -2863,6 +4090,9 @@
   []
   (let [docs @(rf/subscribe [:docs-dir])
         configured? @(rf/subscribe [:bootstrap-configured?])
+        ;; onboarding tells the user which key sends — so it must read the
+        ;; SETTING, not assume. This is the first screen a new user meets.
+        send-label (send-key-label @(rf/subscribe [:enter-sends?]))
         mcps @(rf/subscribe [:bootstrap-mcps])]
     [:div {:class "flex-1 min-h-0 overflow-y-auto px-6 py-10 flex justify-center"}
      [:div {:class "max-w-2xl w-full space-y-5"}
@@ -2924,7 +4154,7 @@
            [:code "/secret set LLM_API_KEY <value>"]
            " — type it straight into the composer below. It goes to your OS keychain and stays there; "
            "grog never echoes it back."]
-          [:li "Send it (" [:span {:class "text-slate-100"} "Ctrl+Enter"]
+          [:li "Send it (" [:span {:class "text-slate-100"} send-label]
            ") and this page steps aside for the transcript, so you can read the result — "
            "\"Stored … \" or the reason it failed. Bring the page back any time with "
            [:code "getting started"] " on the toolbar."]
@@ -2948,7 +4178,8 @@
                      help-rows))
        [:div {:class "text-[0.7rem] text-slate-500"}
         "Bare UI, no command: "
-        (str/join " · " (map (fn [[k d]] (str k " — " d)) ui-shortcuts))]]
+        (str/join " · " (map (fn [[k d]] (str k " — " d))
+                             (ui-shortcuts @(rf/subscribe [:enter-sends?]))))]]
 
       ;; what else you can switch on — the MCP servers grog ships
       (when (seq mcps)
@@ -3017,8 +4248,9 @@
 (defn- shell []
   (let [active @(rf/subscribe [:active]) dialog @(rf/subscribe [:ui-dialog])
         boot? @(rf/subscribe [:bootstrap-needed?])
+        refused @(rf/subscribe [:wire-refused])
         opened? @(rf/subscribe [:opened?])]
-    (if-not (or opened? boot?)
+    (if-not (or opened? boot? refused)
       ;; boot phase: the spine is still coming up
       [boot-screen]
       ;; boot phase is over: make sure the static card cannot outlive it (a hot
@@ -3049,7 +4281,13 @@
      ;; and the getting-started page points here. The actions inside it that need
      ;; a session (picking) read the active id and are harmless when there is
      ;; none — the list, the editor and the templates all work regardless.
-     (when (= :models dialog) [models-dialog])]))))
+     (when (= :models dialog) [models-dialog])
+     (when (= :sessions dialog) [sessions-dialog])
+     (when (= :tabs dialog) [tabs-dialog])
+     ;; LAST, AND ON TOP OF EVERYTHING: a wire refusal is not a dialog you can
+     ;; dismiss into a working app — nothing behind it works. It covers the
+     ;; session UI rather than living beside it.
+     (when refused [wire-refused-dialog])]))))
 
 ;; --- init ------------------------------------------------------------------
 
@@ -3071,6 +4309,12 @@
         (try (js->clj (js/JSON.parse s) :keywordize-keys true)
              (catch :default _ {}))
         {}))])
+  ;; restore the send key (Enter vs Ctrl+Enter). Checked = "1", absent = the
+  ;; default Ctrl+Enter — so a fresh profile behaves exactly as grog always has.
+  (rf/dispatch-sync
+   [:load-enter-sends
+    (= "1" (try (.getItem (.-localStorage js/window) send-key-local-storage-key)
+                (catch :default _ nil)))])
   (.onNotify js/window.grogAPI
              (fn [msg] (rf/dispatch [:notify (js->clj msg :keywordize-keys true)])))
   ;; the log pane: every line the main process writes, and — if the pane was on
@@ -3098,6 +4342,16 @@
          ;; which is where a user who has no model yet needs it most.
          (and (not shift) ctrl (= (str/lower-case k) "m"))
          (do (.preventDefault e) (rf/dispatch [:dialog-open :models ""]))
+         ;; the sessions list, on a key — same reasoning as Ctrl+M: "what is
+         ;; running?" is a first-class question, not something behind one ⚙.
+         (and ctrl shift (= (str/lower-case k) "s"))
+         (do (.preventDefault e) (rf/dispatch [:dialog-open :sessions ""]))
+         ;; THE TAB LIST, on a key. The strip's overflow control is discoverable
+         ;; by mouse, but a user who has lost a tab should not have to first find
+         ;; a count badge — Ctrl+Shift+T is the conventional gesture and it works
+         ;; at any width, even when nothing is overflowing.
+         (and ctrl shift (= (str/lower-case k) "t"))
+         (do (.preventDefault e) (rf/dispatch [:dialog-open :tabs ""]))
          (and ctrl (or (= k "=") (= k "+"))) (do (.preventDefault e) (rf/dispatch [:bump-font 1]))
          (and ctrl (= k "-")) (do (.preventDefault e) (rf/dispatch [:bump-font -1]))
          (and ctrl (= k "0")) (do (.preventDefault e) (rf/dispatch [:set-font-size 16]))

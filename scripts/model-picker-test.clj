@@ -63,7 +63,8 @@
          '[grog.models :as models]
          '[grog.projects :as projects]
          '[grog.providers :as providers]
-         '[grog.server :as server])
+         '[grog.server :as server]
+         '[grog.wire :as wire])
 
 (def ^:private home (io/file tmp-home "grog.edn"))
 (def ^:private projects-dir (io/file tmp-home "projects"))
@@ -94,7 +95,8 @@
      (fn [msg] (swap! out conj msg))
      (fn [_kind _payload] nil)
      (atom {})
-     {:jsonrpc "2.0" :id 1 :method method :params params})
+     {:jsonrpc "2.0" :id 1 :method method :params params
+      :wire wire/protocol-version})
     (first @out)))
 
 (defn- result-of
@@ -195,33 +197,67 @@
         (= "some-real-catalog-id"
            (models/live-model-id "https://not-local.example/v1" "some-real-catalog-id")))
 
-;; --- 3. a local CATALOGUE pick names the model it picked --------------------
+;; --- 3. A PICK IS PER-SESSION; only :global changes the default ------------
 ;;
-;; Double-clicking a row in the Local tab is a real pick of a specific id, made
-;; against the endpoint the tab is listing. It must persist THAT id and THAT
-;; endpoint — not repoint it at ollama on the assumption that "local" is ollama.
+;; History, because this flips twice and the reason matters. A pick used to branch
+;; on `:global`: globally it wrote grog.edn, otherwise it wrote a `project.edn`
+;; `:model` pin. That pin outranked the global and could not be cleared, so a
+;; pinned project ignored every later pick. The fix then over-corrected into "one
+;; model for the whole MACHINE" — every pick wrote grog.edn — which is the
+;; crosstalk: switching model in ONE tab moved every other tab, every project and
+;; every parked session onto it.
+;;
+;; Now (2026-11-10) a plain pick is PER SESSION: it updates the session it names
+;; and writes NO config. `:global true` — the dialog's "make this the default" —
+;; is the only thing that touches grog.edn. So the two regressions guarded here
+;; are opposite, and both matter:
+;;   * a plain pick must NOT silently change the machine-wide model, and
+;;   * a `:global` pick must actually persist it.
 
-(println "\n== a local catalogue pick keeps the id and the endpoint ==")
+(println "\n== a plain pick stays in its session; :global changes the default ==")
 
-;; NOT global: this writes the PROJECT manifest (that is the documented split —
-;; a project's own model beats the global default), so both surfaces are read.
 (write-config! {:llm {:url dead-local :model ""}})
 
 (result-of "set-model" {:id sid :model "the-clicked-model" :source "local"})
-(eq! "the clicked id is persisted verbatim (project manifest)"
-     "the-clicked-model" (projects/project-model "grog"))
-(eq! "…and the GLOBAL model is left alone"
-     "" (get-in (cfg) [:llm :model]))
+(eq! "a plain pick does NOT write the machine-wide model"
+     "" (or (get-in (cfg) [:llm :model]) ""))
+(eq! "…and does not persist it on disk either"
+     "" (or (get-in (cfg) [:llm :model]) ""))
+(check! "…and creates NO per-project pin"
+        (nil? (:model (projects/manifest-for "grog")))
+        (str "manifest=" (pr-str (projects/manifest-for "grog"))))
 (eq! "the endpoint is NOT rewritten to ollama's port"
      dead-local (get-in (cfg) [:llm :url]))
 (check! "the endpoint is not ollama's"
         (not= "http://localhost:11434/v1" (get-in (cfg) [:llm :url])))
 
-;; …and the global flavour of the same pick does write grog.edn.
+;; …while `:global true` IS the one way to make it the default for everything.
 (write-config! {:llm {:url dead-local :model ""}})
 (result-of "set-model" {:id sid :model "the-clicked-model" :source "local" :global true})
-(eq! "a GLOBAL pick writes grog.edn instead"
+(eq! ":global writes the machine-wide model"
      "the-clicked-model" (get-in (cfg) [:llm :model]))
+(check! "…and still creates no per-project pin"
+        (nil? (:model (projects/manifest-for "grog"))))
+
+;; A stale pin left in a manifest by an older grog must be IGNORED, not honoured —
+;; that is what makes this safe on a box whose projects were never cleaned up.
+;;
+;; The check must OPEN the pinned project: an already-open session runs the model
+;; it was opened with and cannot discriminate. (This is exactly how the first
+;; version of this test passed under mutation while asserting nothing — it read a
+;; session that was opened before the pin was written.) The project name is used
+;; nowhere else here, so no live session can be reused.
+(println "\n== a stale project.edn :model is ignored ==")
+
+(let [mf (io/file projects-dir "stale-pin-proj" "project.edn")]
+  (.mkdirs (.getParentFile mf))
+  (spit mf (with-out-str (pp/pprint {:name "stale-pin-proj" :model "an-old-pinned-model"})))
+  (config/reload!)
+  (let [fresh-sid (:id (:result (rpc "open" {:project "stale-pin-proj"})))]
+    (eq! "a NEW session in the pinned project runs the configured model, not the pin"
+         "the-clicked-model" (:model (result-of "session" {:id fresh-sid})))
+    (check! "…and the stale pin is simply not what the resolver read"
+            (not= "an-old-pinned-model" (:model (result-of "session" {:id fresh-sid}))))))
 
 (eq! "a local pick is labelled with the CONFIGURED local provider, not ollama"
      "strata"
@@ -426,20 +462,21 @@
 (eq! "…and that endpoint really is strata's"
      "http://localhost:8080/v1" (turn-url sid2))
 
-;; (c) A PROJECT pick rewrites the GLOBAL `:llm :url` (that is the documented
-;;     local-tab behaviour). A session for ANOTHER project that is already open
-;;     must not be dragged onto it: it keeps the endpoint its own status line
-;;     shows. This is the cross-project form of the same bug.
+;; (c) A pick in ONE project must not drag a session in ANOTHER project onto it.
+;;     This is the cross-project form of the crosstalk, and since 2026-11-10 it
+;;     holds twice over: the other session keeps the endpoint it opened with, AND
+;;     the global transport is not moved at all by a plain pick (the pick is
+;;     per-session; only `:global` writes the default).
 (write-config! {:llm {:url "https://openrouter.ai/api/v1"
                       :model "aion-labs/aion-2.0"}})
 (def ^:private sid-alpha (:id (result-of "open" {:project "alpha"})))
 (def ^:private sid-beta  (:id (result-of "open" {:project "beta"})))
 (result-of "set-model" {:id sid-alpha :model "alpha-local-model" :source "local"})
-(agree! "a running session in another project is not dragged onto the new global url" sid-beta)
+(agree! "a running session in another project is not dragged onto the new url" sid-beta)
 (eq! "…it still posts to the endpoint it was opened with"
      "https://openrouter.ai/api/v1" (turn-url sid-beta))
-(check! "…even though the GLOBAL transport has moved"
-        (= "http://localhost:11434/v1" (get-in (cfg) [:llm :url]))
+(check! "…and a plain pick leaves the GLOBAL transport alone"
+        (= "https://openrouter.ai/api/v1" (get-in (cfg) [:llm :url]))
         (str "global url=" (get-in (cfg) [:llm :url])))
 
 (println)
@@ -588,6 +625,18 @@
     (let [e (:error (rpc "save-choice" {:name "row" :url url :model "x"}))]
       (check! (str "save-choice refuses " label) (some? e))
       (check! "…naming the url field" (boolean (re-find #"(?i)url" (str (:message e)))))))
+  ;; (e2) A URL WITH A #FRAGMENT IS A WEB PAGE, NOT AN ENDPOINT. This is the
+  ;;      loop that died on 2026-11-10: a runpod dashboard url (`.../#monitor`)
+  ;;      was saved as a named model's endpoint, so every turn POSTed to the BARE
+  ;;      HOST and came back 401 "missing or wrong API key" — with a perfectly
+  ;;      good key. A fragment is dropped when the request is sent, so this could
+  ;;      never have worked; it must be refused where the user can see why.
+  (doseq [[label url] [["a dashboard page" "https://ogo5tq3ztal9m8-8080.proxy.runpod.net/#monitor"]
+                       ["a fragment with a path" "https://host.example/v1/#models"]]]
+    (let [e (:error (rpc "save-choice" {:name "pagerow" :url url :model "x"}))]
+      (check! (str "save-choice refuses " label) (some? e))
+      (check! "…naming the #fragment as the reason"
+              (boolean (re-find #"(?i)fragment|#section|web page" (str (:message e)))))))
   (let [e (:error (rpc "save-choice" {:name "173" :url dead :model "x"}))]
     (check! "a name that cannot be typed into /model is refused" (some? e)))
   (check! "a BLANK url is legal (means the configured transport)"

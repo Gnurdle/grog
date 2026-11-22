@@ -9,8 +9,8 @@ Source: `clients/web/`. For installing and running it, see
 
 | Concern | Choice | Evidence |
 |---|---|---|
-| Language | ClojureScript | `cms-estimate/shadow-cljs.edn:3-5` |
-| UI | **Reagent 1.2.0 + re-frame 1.4.3** | `shadow-cljs.edn:8-11` |
+| Language | ClojureScript | `clients/web/shadow-cljs.edn` |
+| UI | **Reagent 1.2.0 + re-frame 1.4.3** | `clients/web/deps.edn:3-4` |
 | Host | **Electron 31.7.7** (main + preload + renderer) | `package.json:32-39` |
 | Styling | **Tailwind 3.4.17** + postcss/autoprefixer, **hand-rolled widgets** (no MUI/antd) | `package.json:42-45`, `tailwind.config.js:5` |
 | Build | shadow-cljs (`:app :browser`, `:init-fn <ns>/init`), dev server 9632, ready-gate on `tcp:9632` | `shadow-cljs.edn:14-24`, `package.json:9-19` |
@@ -22,7 +22,7 @@ contract only**.
 
 ## 2. Look & feel (borrowed tokens)
 
-From `cms-estimate/resources/public/css/input.css:5-16` — dark only, no theme
+From `clients/web/resources/public/css/input.css` — dark only, no theme
 switcher:
 
 ```
@@ -45,10 +45,21 @@ role colours while the shell keeps the slate/Tailwind skin.
 ### 3.1 Shell
 - **Tabs = sessions**, one per project; **shared status bar** reflecting the *active* tab.
 - Keys: `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle, `Ctrl+1…9` jump, `Ctrl+T` new tab,
-  `Ctrl+W` close (never zero tabs), `Ctrl+E` export active transcript.
+  `Ctrl+W` close, `Ctrl+Shift+T` the tab list, `Ctrl+E` export active transcript.
+- **Closing the LAST tab exits the app.** It used to be refused ("can't close the last
+  tab"), which is an error message about an ordinary intention and left the app with no
+  exit that looked like a close. Nothing is lost — `close` is a detach and the record
+  stays — so the tab closes and the renderer asks the main process to close the window,
+  which runs the one teardown (`shutdown()`: detach always, kill only a spine we spawned).
+- **No tab is ever unreachable.** The strip is a bounded, shrunk, horizontally scrollable
+  row; past a comfortable number of tabs a `+N` count opens the **tab list**
+  (`tabs-dialog`) — every tab by name, in tab order, with its state dot and ✕. The list
+  and the strip render the SAME `tab-view`, so a colour or a dot cannot drift between them.
+  Tabs are keyed by session id, so a tab is never dropped at render time.
 - Opening an already-open project **focuses** it; a project held elsewhere →
   **collision chooser with live search**; unknown name → create-on-demand.
-- Per-tab header: live status dot + project name + ✕.
+- Per-tab header: live status dot + project name + ✕ (always visible, not hover-only —
+  a touchpad user has no hover).
 
 ### 3.2 Session pane
 - **Transcript**: streamed, colour-coded by role (answer / thinking / tool-call /
@@ -57,8 +68,10 @@ role colours while the shell keeps the slate/Tailwind skin.
   copy-all / copy-selection / open-as-HTML menus, wheel/scroll keys.
   Assistant answer/thinking is rendered as **Markdown** via `grog-web.md`
   (GFM pipe tables → real `<table>`; code → monospace `<pre>`/`<code>`) — see §3.7.
-- **Prompt**: multi-line; `Enter`/`Shift+Enter`/`Alt+Enter` insert newline,
-  `Ctrl+Enter` submits; drag-and-drop text in/out (web: paste + file drop).
+- **Prompt**: multi-line; `Ctrl+Enter` submits and `Enter`/`Shift+Enter` insert
+  a newline — **the two roles are swappable** via Settings' `send key` checkbox
+  (`Shift+Enter` is always a newline, in both modes); drag-and-drop text in/out
+  (web: paste + file drop).
 - **Toolbar**: Send · Stop · Mic (voice) · Terminal · Settings · Export ·
   Open-as-HTML · Clear · project button (project manager).
 - **Status bar**: model · status · trust/YOLO · tokens+cost. Status is one of
@@ -66,6 +79,15 @@ role colours while the shell keeps the slate/Tailwind skin.
   server's `running` event plus whether model output has started. The tab dot
   carries the same four states (amber = question pending, violet = waiting,
   sky = streaming, dim green = idle), and only the busy ones pulse.
+- **"Your turn" (a fifth tab state).** A turn that FINISHES in a tab you are not
+  looking at flags that tab: the dot turns bright static amber (the one state that
+  does not pulse — the blink means *still working*) and the tab is tinted like the
+  active one, because it is asking for the same thing. Opening the tab clears it,
+  and so does the next turn starting there; a turn that ends while you are reading
+  it never flags it, and a question/approval is its own (brown) state rather than a
+  second badge. Raised and cleared by `set-running` / `:select-tab` in
+  `grog-web.core` — a client-side latch (`:your-turn?`), like `:waiting?` — and
+  pinned by `clients/web/test/grog_web/renderer_test.cljs`.
 
 ### 3.3 Behaviour
 - **Turn model**: idle → queue prompt; running → **steer** (with resend-if-dropped);
@@ -73,12 +95,11 @@ role colours while the shell keeps the slate/Tailwind skin.
 - **Slash commands** routed by the server; their stdout is captured and shown as
   **status lines**; `/clear` wipes transcript and drops YOLO; `/quit` exits.
 - **Trust (YOLO)**: auto-approve all tool calls; toggle from toolbar/dialog/slash.
-- **Model**: change via settings or `/eca-model`; persists; footer + status bar
-  update. The settings dialog carries a **searchable model picker** (the feature
-  the Swing client had): source tabs — `ECA` (ECA's own catalogue, offline, filled
-  on connect), `OpenRouter`, `Ollama` — with a live filter over the selected
-  source's list. Click fills the field, double-click applies. The catalogue lives
-  on the server (`models` RPC) because that is where the config and the fetchers
+- **Model**: change via the **Models dialog** (`Ctrl+M`) or `/model`; persists;
+  footer + status bar update. The dialog is a list of **named** models
+  (`:llm :choices`) plus the recents, each with `[name url model]`; a baked-in
+  endpoint is a template, and **list ↻** asks the URL what it serves. The catalogue
+  lives on the server (`models` RPC) because that is where the config and the fetchers
   are; remote sources are fetched **in the background** and arrive as a `models`
   broadcast, so a slow network can never block the request loop or the dialog.
   The picked model's **source travels with it** on `set-model`, so an OpenRouter
@@ -209,7 +230,7 @@ app main process (Node)         renderer (CLJS/Reagent/re-frame)
   transport's bounded wait (`answer-question`) — the UI must reply from the event
   handler path, not asynchronously.
 
-## 5. Reuse from cms-estimate (lift wholesale)
+## 5. Tokens carried over from an earlier client (`cms-estimate`, not in this tree)
 
 | File | Use |
 |---|---|
@@ -220,9 +241,9 @@ app main process (Node)         renderer (CLJS/Reagent/re-frame)
 | `views/login.cljs` | form/input styling pattern (`:96-112`) |
 | `resources/public/css/input.css` | dark shell, scrollbars, grid texture (`:5-56`) |
 
-**Not present in cms-estimate — must be built here:** virtualized transcript list,
+**Not present in the reference design — must be built here:** virtualized transcript list,
 markdown/code-block rendering, ANSI-or-role-coloured segments, Enter/Ctrl+Enter
-key handling, and the entire streaming/event layer (cms-estimate has *no*
+key handling, and the entire streaming/event layer (the reference had *no*
 WebSocket/SSE/streaming code — verified by grep).
 
 ## 6. Phasing

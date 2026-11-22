@@ -1,11 +1,11 @@
 # grog-memory
 
 An **MCP server** (over stdio) exposing grog's **associative memory** — a
-persistent key→value SQL store an ECA-driven agent loop can read/write.
+persistent key→value SQL store grog's agent loop can read/write.
 
 It is byte-compatible with the Clojure/SQLite server in
 `grog_mcp/src/grog_mcp/memory.clj` (served by the `grog-mcp` bundle:
-`clojure -M:mcp --server grog-memory`) — same 7 tools, same SQLite schema, same
+`clojure -M:mcp --server grog-memory`) — same SQLite schema, same
 `memory.edn` `:db` — so existing stores work as-is.
 
 Backed by Python's built-in **`sqlite3`** (no native/system deps, no JDBC/babashka).
@@ -42,7 +42,8 @@ file to point at the **active project's** store, giving per-project isolation.
  :max-open 8}                              ;; max concurrently-open stores (LRU)
 ```
 
-(Env vars are intentionally **not** read — file-config normalization, like the
+(`GROG_MEMORY_CONFIG`, the per-project config path, IS read; the per-key env vars like
+`GROG_MEMORY_DB` are not — file-config normalization, like the
 other grog servers.)
 
 ## Tools

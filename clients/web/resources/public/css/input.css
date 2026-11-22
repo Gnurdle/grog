@@ -30,6 +30,14 @@ body{ background:#020617; color:#eaf7f8;
 ::-webkit-scrollbar-thumb{background:#334155;border-radius:6px}
 ::-webkit-scrollbar-thumb:hover{background:#64748b}
 
+/* the tab strip scrolls sideways only when it must, and a 10px bar under every
+   strip would be a permanent band taken out of the transcript for a case that is
+   rare. Keep it thin and let it merge into the strip's own background. */
+.tab-scroll{scrollbar-width:thin}
+.tab-scroll::-webkit-scrollbar{height:5px}
+.tab-scroll::-webkit-scrollbar-track{background:transparent}
+.tab-scroll::-webkit-scrollbar-thumb{background:#334155;border-radius:3px}
+
 /* Markdown in the transcript (grog-web.md → hiccup). Code and tables are the two
    things a plain `white-space: pre-wrap` span could never get right: code needs a
    FIXED font, tables need real borders/columns instead of a wall of `|`. */

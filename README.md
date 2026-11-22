@@ -47,21 +47,22 @@ like DSML tool tags.
 
 
 
-A **GUI chat that wraps ECA** (a real agent) with **OpenAI-compatible LLMs** and a
-**real tool loop**: the model calls tools, grog runs them on your machine (via local
-MCP servers for babashka, search, web fetch, RSS, project memory, Odoo, IMAP, …),
-and a turn ends when you get a plain-text answer (or an error). There is **no
-tool-round cap by default** in the grog/ECA loop; the legacy jobs/chron loop stays
-uncapped unless you set `:cli :chat-tool-loop-limit`. Behavior is shaped by
-**`grog.edn`**, optional **SOUL.md**, and a generated ECA config — no code changes
-required.
+A **GUI chat** with **OpenAI-compatible LLMs** and grog's **own agent loop**
+(`grog.agent.loop`): the model calls tools, grog runs them on your machine (via a
+local MCP bundle for babashka, search, web fetch, RSS, project memory, Odoo, IMAP,
+…), and a turn ends when you get a plain-text answer (or an error). There is **no
+tool-round cap by default**; set `:cli :chat-tool-loop-limit` to bound it. Behavior
+is shaped by **`grog.edn`** and optional **SOUL.md** — no code changes required.
+
+> **ECA is legacy.** grog used to attach to ECA as its agent loop; since v0.4 it
+> runs its own (`src/grog/agent/`). ECA survives only as a fallback and is not
+> required. Any doc in this repo that says "grog wraps ECA" predates that change.
 
 ---
 
 ## Contents
 
 - [Overview](#overview)
-- [What you get](#what-you-get)
 - [Tools](#tools)
 - [Chat commands](#chat-commands)
 - [Configuration](#configuration)
@@ -84,8 +85,8 @@ audience so nobody has to read everything.
 |---|---|
 | Understand the *point* — friend / projects / skills / transfer | [`operating-model.md`](operating-model.md) |
 | See every built-in MCP server + its tools (the full surface area) | [`mcp-servers.md`](mcp-servers.md) |
+| Enable the grog MCP servers inside an external MCP host (e.g. ECA in VS Code) | [`eca-users-guide.md`](eca-users-guide.md) |
 | Configure grog (config, secrets, providers) | [`USERS-GUIDE.md`](USERS-GUIDE.md) |
-| Enable the grog MCP servers inside ECA on a teammate's box | [`eca-users-guide.md`](eca-users-guide.md) |
 | Build a reusable skill | [`skills/SKILL-TEMPLATE.md`](skills/SKILL-TEMPLATE.md) |
 | Know the agent's rules of behavior | [`SOUL.md`](SOUL.md) |
 | Understand the internals / session history | [`state.md`](state.md) |
@@ -98,10 +99,12 @@ The rest of this README is the mechanics reference (commands, config, examples).
 | --- | --- |
 | **Local-first** | Project files, skills, and memory live on disk; remote calls are explicit (Brave, `with_api_key`). |
 | **Modest hardware** | Useful with smaller models (e.g. Qwen3.5-class on ~8 GB VRAM); tool use still buys you a lot. |
-| **GUI** | Swing desktop app (`clojure -M:gui` or `./grog-ui`): streaming transcript, model picker, **project picker**, appearance settings, integrated terminal, export. |
-| **Project-centric** | Grog is **always in a project**. Active project chosen via the GUI picker or `/project`; its context loads (notes/dialog/state), its directory is the agent's workspace (ECA `workspaceFolders` = project dir) and the shell cwd — the source tree is no longer special. |
-| **Jobs** | With **`:edn-store`**, **`/jobs`** enqueues goals per project; Grog runs the full tool loop with **SOUL + project dialog** loaded, writes **findings** under `grog-jobs/` in the store, and appends to **`thread.edn`**. |
-| **Chron** | **`:chron`** runs scheduled **instruction** strings on a timer **while chat is running** (stderr banner, same LLM+tools stack); respects **active project** and thread context when set. |
+| **GUI** | Electron desktop client (`scripts/grog-client`, or `scripts\grog-client.bat` on Windows): streaming transcript, model picker, **project picker**, **sessions list**, appearance settings, export. |
+| **Spine** | The backend ("the spine", `grog.server`) **stands alone**: `scripts/grog-server --daemon`. The window is one client of it — closing it detaches, it does not end a session. |
+| **Sessions park** | A session's state is a file (`~/grog-projects/<proj>/state/sessions/<uuid>.edn`). Idle sessions are **auto-parked** and can be resumed; the Sessions dialog (`Ctrl+Shift+S`) shows all of them. |
+| **Project-centric** | Grog is **always in a project**. Active project chosen via the GUI picker or `/project`; its context loads (notes/dialog/state), and its directory is the agent's workspace and the shell cwd — the source tree is no longer special. |
+| **Jobs** | **`/jobs`** enqueues goals per project (needs an active project, not `:edn-store`); grog runs the full tool loop with **SOUL + project dialog** loaded, writes **findings** under `~/grog-projects/<proj>/jobs/`, and appends to **`thread.edn`**. |
+| **Chron** | **`:chron`** runs scheduled **instruction** strings on a timer **while the spine runs** (stderr banner, same LLM+tools stack); respects **active project** and thread context when set. |
 | **Skills** | Packaged `skill.edn` + `SKILL.md` directories; the model can list, read, create, and update skills. |
 | **Babashka** | Always-on **`run_babashka`** for short scripted Clojure transforms (`bb` on `PATH`). |
 
@@ -112,17 +115,21 @@ Tool paths are taken as given — absolute, or relative to the repo/conversation
 ### Core runtime
 
 - **OpenAI-compatible `/v1/chat/completions`** with **tool calling** (use a model that supports tools) — either local (Ollama) or remote (OpenRouter etc.).
-- **Multi-step rounds** — **unlimited by default** in grog/ECA (the agent loops until it returns text without `tool_calls`). The legacy jobs/chron loop is also uncapped unless you opt into `:cli :chat-tool-loop-limit`.
+- **Multi-step rounds** — **unlimited by default** (the agent loops until it returns text without `tool_calls`). Set `:cli :chat-tool-loop-limit` to cap round-trips.
 - **Rich GUI transcript** — streaming assistant/thinking/tool cards, markdown, GFM tables, collapsible thinking, drag-to-select copy, and HTML preview/export.
 - **Session history** — `:cli :chat-history-turns` plus **`/clear`** / **`/fresh`**.
 - **Thinking streamed live** into collapsible sections; answer renders as markdown as it completes. (The old console ANSI streaming lives in the one-shot/background loop only.)
-- **On-the-fly model switching** — via the GUI model picker / footer, **`/eca-model <name>`**, or `:eca :model` in `grog.edn` (the active ECA model). The console `:llm :profiles` presets still exist for the one-shot/background loop. If grog can't find the `eca` server binary on Windows, set **`:eca :binary`** in `grog.edn` to its full path (PATH / scoop shims / npm global / `~/.vscode/extensions` are auto-searched).
+- **On-the-fly model switching** — via the GUI model picker / footer or **`/model`** (`<n>` | `<name>` | `<profile>` | `<id>`, plus `/model new` and `/model rm`). The named list is `:llm :choices`; picks are remembered in `:llm :recents` (LRU, `:llm :recents-max`, default 10).
 - **One-shot** — `clojure -M:run "…"` uses the same tool stack, then exits (prints to stdout/stderr).
-- **GUI** — `clojure -M:gui` (or `./grog-ui`) opens a Swing desktop app with streaming transcript, Settings, integrated terminal, and export. This is the primary chat surface (the old console chat was removed).
+- **GUI** — `scripts/grog-client` (or `scripts\grog-client.bat` on Windows) launches the Electron client. There is no Swing GUI and no `-M:gui`/`./grog-ui`.
 
-### Repo root
+### Where the workspace points
 
-Paths in tool calls are absolute or relative to the repo root. ECA's `workspaceFolders` (declared at connect) points at the repo root, so ECA's own file tools operate there too. The old `:workspace {:default-root …}` containment layer has been removed.
+The agent's workspace (`workspaceFolders`) is the **active project's directory**;
+when no project is active it falls back to the repo root (`grog.config/repo-root`,
+i.e. `grog.home` / `GROG_HOME` / cwd). The shell (`/shell`) runs in the same place.
+The old `:workspace {:default-root …}` containment layer has been removed — tool
+paths are taken as given.
 
 ---
 
@@ -139,9 +146,9 @@ Active set depends on `grog.edn`. Use **`/tools`** in chat for the live list and
 | **Web** | `brave_web_search` — Brave Search API key in OS keyring |
 | **HTTP + secrets** | `with_api_key` — allowlisted keyring names + optional URL prefixes |
 | **Skills** | `list_skills`, `read_skill`, `save_skill`, `delete_skill` — needs `:skills {:roots […]}` |
-| **Memory** | `assoc_store/get/keys/delete/search` — SQLite kv-store, **per active project** (`~/grog-projects/<proj>/state/mem.db`); named stores too (`<name>.db` beside it) |
+| **Memory** | `assoc_store/get/keys/delete/search` (and `assoc_span/append/count/prune/write/rename/changed/namespaces/import`) — SQLite kv-store, **per active project** (`~/grog-projects/<proj>/state/mem.db`); named stores too (`<name>.db` beside it) |
 | **Scripts** | `run_babashka` — always enabled; needs **`bb`** on `PATH` |
-| **MCP** | **`/mcp`** or **`mcp_*`** tools; persisted **`grog-mcp/servers.edn`** (project-scoped); after **`mcp_reload`**, tools **`<id>_<tool>`** |
+| **MCP** | **`/mcp`**; the model sees each server's tools as **`grog-mcp__<tool>`** (one bundle, one child process) |
 
 </details>
 
@@ -156,14 +163,14 @@ These are **user** commands, not model tools.
 | `/help` | Full in-app help |
 | `/clear`, `/fresh` | Clear session history |
 | `/tools`, `/skills` | Inspect tools / skill packs |
-| `/eca-model <name>` | Switch the running ECA model (GUI chat) |
-| `/project`, `/project <name>` | Projects: context from the project home `~/grog-projects/<name>/` (notes/dialog/state); `. = *` marks the active project. The active project's dir is also the agent workspace + shell cwd. |
-| `/job`, `/jobs` | Project job queue in the project home (`~/grog-projects/<proj>/jobs/`): **`add` \| `list` \| `next` \| `status`** |
+| `/project`, `/project <name>` | Projects: context from the project home `~/grog-projects/<name>/` (notes/dialog/state); `. = *` marks the active project. Also `/project new <name>` and `/project rm <name>`. The active project's dir is also the agent workspace + shell cwd. |
+| `/jobs` | Project job queue in the project home (`~/grog-projects/<proj>/jobs/`): **`add` \| `list` \| `next` \| `status`** |
 | `/tasks` | **Per-project tasks** (`~/grog-projects/<proj>/tasks.edn`), always user-instigated: **`add <title>`** (`|due +Nh` / `HH:mm` / `@epochms`, `|every Nh` for recurring), **`done <id>`**, **`rm <id>`**, **`due`**. Ask "what needs doing?" for reminders. |
 | `/chron` | Show whether the **`:chron`** scheduler is running |
 | `/model` | Show the current model + the numbered recents + the **named** list; **`<n>`** switches, **`<name>`** picks a named model (its url AND model), a bare id is a raw id on the current transport |
 | `/model new <endpoint> [name]` | Create a named model from a **baked-in endpoint** (strata, ollama, openrouter, …) — the template fills the URL, grog reads the id off the running server, the name defaults to the endpoint |
 | `/model rm <name>` | Delete a named model |
+| `/model reset` | Clear the session model override |
 | `/provider` | List the transport catalogue, marking the current one |
 | `/provider <id>` | Set the transport (strata, vllm, ollama, openrouter, …) |
 | `/provider <id> <port>` | Set it **and repoint a LOCAL server at `<port>`** — how a second Strata/vLLM launch is told from the first (the label then reads `strata:8081`) |
@@ -174,44 +181,54 @@ These are **user** commands, not model tools.
 | `/soul` | **show** \| **path** \| **add** *text* \| **reload** — SOUL.md management |
 | `@path` | Inline files into the prompt (whitespace-separated tokens) |
 
-> In the GUI, multi-line input is handled with **Ctrl+Enter** (Enter sends; Shift+Enter
-> inserts a newline) — `/paste` is a console-loop carryover and not needed there.
+> In the GUI, **Ctrl+Enter** sends and **Enter inserts a newline** — by default.
+> Settings has a **send key** checkbox that reverses them (**Enter** sends,
+> Ctrl+Enter is a newline), for people who would rather have the one-line habit.
+> **Shift+Enter** is always a newline in either mode.
 
 ---
 
 ## Configuration
 
-Config merges in order:
+Config merges in order (later wins):
 
-1. Code defaults — see `resources/grog.edn.example` for a full annotated template  
-2. `grog.edn` in your **user config home** (platform-aware):
-   - Every OS: `${XDG_CONFIG_HOME:-~/.config}/grog/grog.edn` (Windows: `C:\Users\you\.config\grog\grog.edn`)
-   - Override: `$GROG_CONFIG_HOME/grog.edn`
-   - Legacy `~/.config/grog/grog.edn` is still honored if present.
-3. `./grog.edn` — project overrides (in the run directory)  
+1. Code defaults — the classpath fragment `resources/grog.edn`, and
+   `resources/config.examples/grog.edn.example` is the annotated template
+2. Legacy `~/.config/grog/grog.edn` (skipped when it is the same file as the one below)
+3. **Your config home** `${GROG_CONFIG_HOME:-${XDG_CONFIG_HOME:-~/.config}}/grog/grog.edn`
+   (Windows: `C:\Users\you\.config\grog\grog.edn`) — **this one wins**
+
+There is deliberately **no `./grog.edn`** (working-directory) layer: it used to
+override the user config, which made saved settings revert on reload.
 
 **Required:** `:llm {:url "…/v1" :model "…"}`. For local Ollama use `:url "http://localhost:11434/v1"`.
 
 **Context budget — derived, not configured.** The budget comes from *the model you are running*: grog asks the endpoint's `/models` (or `/props`) for its window, caches it per `(url, model)` in `context-windows.edn`, and if the endpoint will not say, it sends the conversation intact and learns the ceiling from the provider's own refusal reply — then distills the conversation and **re-sends the same step**, rather than failing the turn. There is no default number any more, because a constant that fits one model cannot fit the next (`:llm :max-context-tokens` is now only an override that may *lower* the budget).
 
-**Optional:** `:llm` also accepts `:max-context-tokens` (an override that may only lower the derived budget), `:max-tool-result-chars` (truncate oversized tool outputs; default 50000, set `nil` to disable), `:temperature`, `:max-tokens`, `:api-key` (inline or `${LLM_API_KEY}` env-var interpolation; prefer OS keyring `LLM_API_KEY`), `:conn-timeout-sec` (default 60), `:socket-timeout-sec` (read timeout — how long a silent provider is tolerated on one attempt; default 300), `:stream-retries` (how many times a stalled stream that received *nothing* is re-sent before the turn fails; default 2 — a stall *after* the first token is never retried, since that would replay an answer the user already watched arrive), `:debug-payload` / `:debug-response` (print to stderr), `:provider-name` (human-readable label), and `:extra-payload` (provider-specific fields merged into every request — e.g. OpenRouter `{:transforms ["middle-out"]}` for context compression).
+**Optional:** `:llm` also accepts `:max-context-tokens` (an override that may only lower the derived budget), `:max-tool-result-chars` (truncate oversized tool outputs; default 50000, set `nil` to disable), `:temperature`, `:max-tokens`, `:conn-timeout-sec` (default 60), `:socket-timeout-sec` (read timeout — how long a silent provider is tolerated on one attempt; default 300), `:stream-retries` (how many times a stalled stream that received *nothing* is re-sent before the turn fails; default 2 — a stall *after* the first token is never retried, since that would replay an answer the user already watched arrive), `:debug-payload` / `:debug-response` (print to stderr), `:provider-name` (human-readable label), and `:extra-payload` (provider-specific fields merged into every request — e.g. OpenRouter `{:transforms ["middle-out"]}` for context compression).
 
 **Optional:** `:soul`, `:skills`, `:edn-store`, **`:projects`** (project home, default `~/grog-projects`), Brave / `:with-api-key`, `:babashka`, **`:chron`**, **`:jobs`**, `:appearance`, `:cli` (history, thinking, streaming, markdown, optional **`chat-tool-loop-limit`** only).
 
 ### MCP servers
 
-MCP is **not** configured in `grog.edn`. With **`:edn-store`**, the server list lives under the store as **`grog-memory/grog-mcp/servers.edn`**, or **`grog-memory/Projects/<project>/grog-mcp/servers.edn`** when **`/project`** is active (same scoping idea as **`memory_*`**). Use **`/mcp`** in chat or the tools **`mcp_config_load`**, **`mcp_config_save`**, **`mcp_servers_set`**, **`mcp_reload`**. On load/reload, each server is started briefly, `tools/list` is fetched and cached to `tools-cache.edn`, and processes stop. A server process starts lazily on the first matching `tools/call` and stays up until `stop-all!` (chat exit or config reload). The LLM sees remote tools as **`<id>_<tool>`** (longest `:id` prefix wins).
+MCP servers are **not** configured in `grog.edn`. grog spawns **one bundle child**
+(`grog_mcp`, jar `grog-mcp-<version>.jar`) that serves every server in a single
+JVM, and the model sees each server's tools as **`grog-mcp__<tool>`** (e.g.
+`grog-mcp__fetch_url`). `grog.eca-config/grog-mcp-servers` builds the spec and
+`grog.agent.mcp` spawns it.
 
-- **Filesystem (Node):** `@modelcontextprotocol/server-filesystem` via **`npx`** — example entry: **`{:id "fs" :command ["npx" "-y" "@modelcontextprotocol/server-filesystem" "/abs/path"]}`**.
-- **DataScript (Clojure):** [xlisp/datascript-mcp-server](https://github.com/xlisp/datascript-mcp-server) — clone the repo, set **`:cwd`** to that root, and run **`clojure -M -m datascript-mcp.core`** (needs **`clojure`** on `PATH` and a first-run dependency download). Tools include **`init_db`**, **`query`**, **`load_db`**, **`add_data`**, etc.
+`/mcp` (and the `mcp_*` admin tools) still exist for the legacy per-server
+registry, which needs `:edn-store`: the list lives under the store as
+`grog-memory/grog-mcp/servers.edn` (or `…/Projects/<project>/…` when a project is
+active), with `tools/list` cached to `tools-cache.edn`. A server in *that* registry
+starts lazily on its first `tools/call`. See **[`mcp-servers.md`](mcp-servers.md)**
+for the full per-server and per-tool inventory.
 
 ### Baked-in MCP servers
 
-The repo ships MCP servers under `grog-*` directories. Each is a self-contained
-stdio server with its own small toolset; `state.md` has the implementation detail.
-Most are optional — the model only sees servers that reach `running`, and the
-minimal useful set is `grog-memory` + `grog-babashka`. **For the complete
-per-server + per-tool inventory, see [`mcp-servers.md`](mcp-servers.md).**
+The repo ships MCP servers under `grog-*` directories. They are the live sources
+for the bundle (local/root deps), so an edit is picked up with no sync step.
+Most are optional — the minimal useful set is `memory` + `babashka`.
 
 <text/markdown>
 | Server | Stack | Tools (representative) | Needs |
@@ -221,22 +238,29 @@ per-server + per-tool inventory, see [`mcp-servers.md`](mcp-servers.md).**
 | `grog-fetch` | Clojure | `fetch_url` | — |
 | `grog-rss` | Clojure | `fetch_feed` | — |
 | `grog-project-search` | Clojure | `project_search` (current project's notes + dialog) | active project |
-| `grog-big` | Clojure | `big_model_ask` — delegate to a stronger model | provider URL/key |
-| `grog-imaging` | Clojure | `read_pdf_document`, `ocr_pdf_document`, `analyze_pdf_line_drawings`, `read_office_document`, `crop_workspace_image` | Tesseract, JVM deps |
-| `grog-office` | Clojure | `import_document`, `list_blocks`, `get_text`, `find_text`, `replace_text`, `render`, `save` | LibreOffice (optional) |
-| `grog-memory` | Python | `assoc_store / assoc_get / assoc_keys / assoc_delete / assoc_search` | `python` (pinned `mcp<2`) |
+| `grog-imaging` | Clojure | `read_pdf_document`, `ocr_pdf_document`, `analyze_pdf_line_drawings`, `read_office_document`, `crop_workspace_image`, `show_image` | Tesseract, JVM deps |
+| `grog-office` | Clojure | `import_document`, `list_blocks`, `get_text`, `find_text`, `replace_text`, `render`, `save`, `delete_table_row`, `close_document`, `list_handles` | LibreOffice (optional) |
+| `grog-memory` | Clojure/SQLite | the `assoc_*` store (16 tools) — the Python `grog-memory/` tree is a standalone twin | — |
 | `grog-odoo` | Clojure | `odoo_search_read`, `odoo_execute_sql`, … | Odoo creds in your instance config |
-| `grog-imap` | — | email account commands | IMAP creds |
+| `grog-imap` | Clojure | `imap_*` (13 tools) | IMAP creds |
+| `grog-gitlab` | Clojure | `gitlab_get_file`, `gitlab_list_merge_requests`, … (17 tools, read-only) | GitLab token in keyring |
+| `grog-alpaca` | Clojure | `alpaca_quote`, `alpaca_bars`, `alpaca_place_order`, … (12 tools) | Alpaca API keys |
 <text/markdown/>
 
-- `grog-babashka` is **always enabled**. `grog-memory` is the project-state store.
-- Wire them into ECA via the generated config: `grog.eca-config/generate-config!`
-  merges the server list + tool-approval allowlist + default model into
-  `~/.config/grog/eca-config.generated.json`; the GUI launches
-  `eca server --config-file <that>`.
-- The model sees each server's tools as **`<id>_<tool>`** (e.g. `grog-odoo__odoo_search_read`).
+- `babashka` is always enabled; `memory` is the project-state store.
+- Nothing here is spawned by an external agent any more: **grog's own loop spawns
+  the bundle** (`grog.agent.mcp`), using the spec from
+  `grog.eca-config/grog-mcp-servers`.
 - A teammate that only wants Odoo can grab just `grog-odoo/` and follow
-  [`eca-users-guide.md`](eca-users-guide.md).
+  [`eca-users-guide.md`](eca-users-guide.md) (which is about hosting these servers
+  in an *external* MCP host — grog no longer needs one).
+
+### Adding a third-party MCP server
+
+If you want a server grog does not ship, the legacy per-server registry accepts:
+
+- **Filesystem (Node):** `@modelcontextprotocol/server-filesystem` via **`npx`** — example entry: **`{:id "fs" :command ["npx" "-y" "@modelcontextprotocol/server-filesystem" "/abs/path"]}`**.
+- **DataScript (Clojure):** [xlisp/datascript-mcp-server](https://github.com/xlisp/datascript-mcp-server) — clone the repo, set **`:cwd`** to that root, and run **`clojure -M -m datascript-mcp.core`** (needs **`clojure`** on `PATH` and a first-run dependency download). Tools include **`init_db`**, **`query`**, **`load_db`**, **`add_data`**, etc.
 
 ### Persistent text
 
@@ -273,13 +297,14 @@ see **[`USERS-GUIDE.md`](USERS-GUIDE.md)**.
 
 ## Jobs and chron
 
-Both use the **same agent stack** as normal chat (`run-tool-loop-on-messages`) and the **edn-store** tree in your repo.
+Both use the **same agent stack** as normal chat (`run-tool-loop-on-messages`) and
+store their state in the **project home** (`~/grog-projects/<project>/`).
 
 ### Jobs (`/jobs`)
 
-- **Requires:** **`:edn-store`** and **`/project <name>`** (active project).
-- **Queue:** `grog-memory/Projects/<project>/grog-jobs/queue.edn`.
-- **Findings:** `grog-memory/Projects/<project>/grog-jobs/findings-<job-id>.edn`.
+- **Requires:** an **active project** (`/project <name>`). `:edn-store` is *not* required.
+- **Queue:** `~/grog-projects/<project>/jobs/queue.edn`.
+- **Findings:** `~/grog-projects/<project>/jobs/findings-<job-id>.edn`.
 - **Commands:** `/jobs add <goal>`, `/jobs list`, `/jobs next`, `/jobs status` (see **`/help`**).
 
 Each run loads **SOUL, skills, and recent project dialog** into the message list before the job prompt.
@@ -287,9 +312,9 @@ Each run loads **SOUL, skills, and recent project dialog** into the message list
 ### Chron (`:chron`)
 
 - **Requires:** **`:chron {:enabled true :tasks […]}`** in `grog.edn`.
-- **Runs while the app is running** — started with the GUI (`clojure -M:gui` / `./grog-ui`) or the one-shot program; stopped when you quit. (The old `clojure -M:run chat` console loop was removed.)
+- **Runs while the spine runs** — start it with `scripts/grog-server` (or a client that spawned one); it survives a client detaching. (The old `clojure -M:run chat` console loop was removed.)
 - Each task: **`:id`**, **`:instruction`** (or **`:prompt`**), plus **`:every-minutes`** or **`:interval-seconds`** (minimum **15** seconds if using seconds).
-- Output goes to **stderr** with a visible banner (it can interleave with typing). If a **project** is active, chron may append **`[chron] …`** turns to **`thread.edn`**. Last run summaries can live under **`grog-chron/last-run/…`** in the store.
+- Output goes to **stderr** with a visible banner (it can interleave with typing). If a **project** is active, chron may append **`[chron] …`** turns to **`thread.edn`**.
 
 ### `:jobs` config
 
@@ -299,7 +324,7 @@ Each run loads **SOUL, skills, and recent project dialog** into the message list
 
 ## Example `grog.edn`
 
-Save as **`./grog.edn`** next to your project or under your user config home (every OS: `~/.config/grog/grog.edn` — Windows uses the same `.config` path — or `$GROG_CONFIG_HOME`). Adjust model names and paths; merge order is `resources/` → user config → this file.
+Save in your **user config home** (`${XDG_CONFIG_HOME:-~/.config}/grog/grog.edn` — Windows uses the same `.config` path — or `$GROG_CONFIG_HOME`). Adjust model names and paths. There is no `./grog.edn` layer; the config home wins over the legacy path.
 
 **Secrets** (Brave, `with_api_key`, LLM key) normally live in the **OS keyring** — set with **`/secret set <ACCOUNT> <value>`** in chat, never in this file. If no OS secret backend is available (headless Linux, SSH/WSL, containers), grog automatically falls back to **`secrets.edn`** in your config home (created with owner-only permissions, outside the repo). `with_api_key` is gated by **`:with-api-key {:allowed-secrets […]}`**; additional named secrets that can be set with `/secret` are declared under **`:secrets {:accounts […]}`**.
 
@@ -309,8 +334,8 @@ Save as **`./grog.edn`** next to your project or under your user config home (ev
  ;; Required: OpenAI-compatible chat/completions endpoint (Ollama, OpenRouter, OpenAI, etc.)
  :llm {:url "http://localhost:11434/v1"
        :model "qwen3.5:4b"
-       ;; Optional: inline API key (supports ${ENV} interpolation). Prefer OS keyring LLM_API_KEY via /secret.
-       ;; :api-key "${LLM_API_KEY}"
+       ;; API keys are NOT a config field — store them in the OS keyring:
+       ;;   /secret set LLM_API_KEY <key>
        ;; Optional: an OVERRIDE that may only LOWER the context budget. There is no
        ;; default: grog derives the budget from the endpoint's own window, and if a
        ;; prompt still does not fit it distills the conversation and re-sends the
@@ -418,21 +443,28 @@ Save as **`./grog.edn`** next to your project or under your user config home (ev
 ## Quick start
 
 1. Run an **OpenAI-compatible server** (e.g., Ollama at `/v1`); pull a **tool-capable** model and name it in `grog.edn`.  
-2. **JDK 21+** (see `deps.edn` / `:run` `:jvm-opts` if needed).  
-3. Copy `resources/grog.edn.example` to `grog.edn` and edit — it has annotated examples of every option.
+2. **JDK 21+** (see `deps.edn` / `:run` `:jvm-opts` if needed), **Node 24** for the client.  
+3. Build once, then launch:
 
 ```bash
 cd grog
-clojure -M:gui          # or ./grog-ui
+bb dist --target linux --skip-web    # build the spine jar (see "CLI usage")
+scripts/grog-server --daemon          # optional: run the backend on its own
+scripts/grog-client                   # the desktop client (attaches, or spawns one)
 ```
 
-(`clojure -M:gui` / `./grog-ui` opens the Swing GUI; `clojure -M:run "your message"` is a one-shot reply. The old `clojure -M:run chat` console loop was removed in favor of the GUI.)
+`clojure -M:run "your message"` is a one-shot reply with no GUI. The old
+`clojure -M:run chat` console loop was removed — it prints a pointer and exits.
 
 At the prompt in the GUI:
 
 ```text
 /help
 ```
+
+> Config is written for you on first run: when there is no `grog.edn`, the client
+> seeds one from `resources/config.examples/grog.edn.example` and names the exact
+> path in its log. Edit it (at least `:llm :url` and `:llm :model`), then restart.
 
 ### Optional: Brave Search
 
@@ -442,7 +474,8 @@ At the prompt in the GUI:
 
 ### Optional: LLM API key
 
-For cloud providers (OpenAI, OpenRouter, Groq, etc.), store the key as **`LLM_API_KEY`** (or use `:api-key` with `${LLM_API_KEY}` env-var interpolation in `grog.edn`):
+For cloud providers (OpenAI, OpenRouter, Groq, etc.), store the key in the OS
+keyring as **`LLM_API_KEY`** (`:llm` has no `:api-key` field):
 
 - **GUI:** no key field — type **`/secret set LLM_API_KEY <key>`** in the composer.
 - **Chat:** `/secret set LLM_API_KEY <key>`.
@@ -453,9 +486,14 @@ For cloud providers (OpenAI, OpenRouter, Groq, etc.), store the key as **`LLM_AP
 
 | Command | Effect |
 | --- | --- |
-| `clojure -M:run "your message"` | One-shot reply, then exit |
+| `scripts/grog-client` | The desktop client (Linux/macOS). Attaches to a standing spine, else spawns one |
+| `scripts\grog-client.bat` | The same, on Windows |
+| `scripts/grog-server [--daemon\|--status\|--stop\|--install-unit]` | Run the backend (the spine) on its own |
+| `bb dist` / `bb dist:fast` / `bb release` | Build the jars, renderer and installers into `dist/` |
+| `bb dev` | Run straight from the dev tree (needs `cd clients/web && npm run build` once) |
+| `bb doctor` | Probe external deps + audit config |
+| `clojure -M:run "your message"` | One-shot reply, then exit (no GUI) |
 | `clojure -M:run help` | Print help |
-| `clojure -M:gui` | Swing GUI (or `./grog-ui` / `grog-ui.bat`) — the primary chat surface |
-| `clojure -M:run chat` | Removed — run the GUI instead (prints a pointer and exits) |
+| `clojure -M:run chat` | Removed — run the client instead (prints a pointer and exits) |
 
 ---

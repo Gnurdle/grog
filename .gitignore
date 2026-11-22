@@ -1,12 +1,13 @@
 grog.edn
 target/
 .*
-# ...but the CI workflow MUST be tracked — the `.*` rule above would otherwise
-# silently ignore .github/ (git status shows nothing, nothing gets pushed).
-# A directory cannot be re-included unless it is itself un-ignored first, hence
-# both lines.
+# ...but the CI workflows MUST be tracked — the `.*` rule above would otherwise
+# silently ignore .github/ AND .gitlab-ci.yml (git status shows nothing, nothing
+# gets pushed). A directory cannot be re-included unless it is itself un-ignored
+# first, hence the two `!` lines for .github/.
 !.github/
 !.github/**
+!.gitlab-ci.yml
 workspace/
 grog-memory/err.log
 grog-ui.log

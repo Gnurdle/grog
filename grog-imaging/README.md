@@ -1,7 +1,7 @@
 # grog-imaging
 
 An **MCP server** (over stdio) exposing grog's heavyweight **document & imaging**
-tools so an ECA-driven agent loop (or any MCP client) can call them.
+tools so grog's agent loop (or any MCP client) can call them.
 
 These are tools ECA does **not** provide natively: PDF text extraction, PDF OCR,
 PDF vector/line-drawing analysis, Office-document reading, image crop/write, and
@@ -15,7 +15,7 @@ JVM **Clojure** — required because the suite is built on heavy JVM imaging lib
 ## Running
 
 ```bash
-clojure -M:server -m grog-imaging.main
+clojure -M:mcp -m grog-imaging.main
 ```
 
 It speaks MCP over **stdio** (newline-delimited JSON-RPC), so it is trivial to
@@ -25,12 +25,12 @@ wire into ECA:
 { "mcpServers": {
     "grog-imaging": {
       "command": "clojure",
-      "args": ["-M:server", "-m", "grog-imaging.main"]
+      "args": ["-M:mcp", "-m", "grog-imaging.main"]
     }
 } }
 ```
 
-ECA spawns it once per session and keeps it warm.
+The bundle spawns it once per session, in-process with the other servers.
 
 ## Tools
 
@@ -39,7 +39,8 @@ ECA spawns it once per session and keeps it warm.
 | `read_pdf_document` | extract text from a PDF |
 | `ocr_pdf_document` | OCR raster pages of a PDF |
 | `analyze_pdf_line_drawings` | describe vector line drawings in a PDF |
-| `read_office_document` | extract text from .docx/.xlsx/.pptx |
+| `read_office_document` | extract text from .docx/.xlsx/.xls |
+| `show_image` | show an existing PNG/JPG inline (optional `max_width`) |
 | `write_workspace_png` | write a PNG image |
 | `crop_workspace_image` | crop an image region and return the result |
 | `read_png_image` | decode a PNG/JPG: metadata + optional dominant colors |
@@ -57,7 +58,8 @@ These operate on PNG/JPG rasters (none of the PDF machinery):
 - **`ocr_image`** — `path`, optional `dpi`, `language`, `page_seg_mode`,
   `preprocess`, `with_boxes`. Returns recognized text; with `with_boxes` also
   per-word `{text, confidence, x, y, width, height}`. Requires Tesseract
-  `*.traineddata` (see `ocr_pdf_document` hint / `TESSDATA_PREFIX`).
+  `*.traineddata`. Set `:tessdata` in `~/.config/grog/imaging.edn` (`TESSDATA_PREFIX`
+is deliberately ignored here).
 - **`analyze_image_shapes`** — `path` plus capping knobs (`region_size`,
   `max_lines`, `max_rectangles`, `max_ellipses`, `max_blobs`, `max_arrows`,
   `min_blob_area`). Returns line segments (RANSAC), rectangles (polygon

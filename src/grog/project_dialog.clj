@@ -51,11 +51,24 @@
                             slice)))))))
 
 (defn append-turn!
-  "Append one message to the active project's dialog log. No-op if no active project.
-  `role` is `:user` or `:assistant` (or strings). `content` is coerced to string."
-  [role content]
-  (when-let [pn (projects/resolve-active-project)]
-    (let [^File f (thread-file pn)
+  "Append one message to a project's dialog log. No-op when no project resolves.
+
+  `role` is `:user` or `:assistant` (or strings). `content` is coerced to string.
+
+  `project` IS THE SESSION'S PROJECT, and passing it is what keeps one tab's
+  conversation out of another project's file. This used to resolve the
+  PROCESS-GLOBAL active project instead, so a session belonging to project B
+  wrote its turns into project A's `dialog/thread.edn` whenever A happened to be
+  the tab the user looked at last — a transcript in the wrong project, and (on a
+  later `thread-as-system-appendix`) another project's conversation offered back
+  as context. A per-session write must name its session's project. Callers with
+  no session in hand (the CLI, jobs, chron) still get the active project as the
+  default, which is the right answer for them."
+  ([role content] (append-turn! role content nil))
+  ([role content project]
+   (when-let [pn (or (some-> project str str/trim not-empty)
+                     (projects/resolve-active-project))]
+     (let [^File f (thread-file pn)
           raw (read-thread-file f)
           turns (vec (if (sequential? (:turns raw)) (:turns raw) []))
           base (if (map? raw) raw {})
@@ -67,4 +80,4 @@
                  :content (str content)
                  :at (System/currentTimeMillis)}]
       (spit f (with-out-str (pprint/pprint (assoc base :turns (conj turns entry))))
-            :encoding "UTF-8"))))
+            :encoding "UTF-8")))))

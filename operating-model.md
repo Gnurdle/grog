@@ -32,9 +32,10 @@ The system has two kinds of reusable unit. That's all.
   it does and how to use it.
 - **Projects** — clusters of work built on skills, carrying their own state and history.
 
-Projects **declare** which skills they depend on. A new installation resolves those
-dependencies before first use; a missing dependency fails loudly and early, not later
-when the work is already wrong.
+Projects are clusters of skills. **Note:** there is no dependency-resolution
+mechanism — a project does not *declare* skills and nothing resolves or checks
+them at setup. This is an aspiration, not current behaviour; today the ordering
+of `:skills :roots` is the only scope control.
 
 Over time, a project's reusable core can be **promoted** to a skill. That is the only
 lifecycle transition there is: project → skill, and back to being depended on.
@@ -96,8 +97,8 @@ good design, not an afterthought.
 
 The model anticipates failure as part of normal operation:
 
-- **Missing dependency** — a project that declares capabilities its new home doesn't
-  have fails loudly at setup, with a clear statement of what's missing.
+- **Missing dependency** — *not implemented*: nothing checks that a project's
+  capabilities exist on a new machine, so a gap surfaces at run time instead.
 - **Cache vs canon** — runtime state is derived from the shared rules, not the source
   of them. Local tweaks are ephemeral and may be re-derived; anything that must persist
   is promoted to the shared layer.

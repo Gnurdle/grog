@@ -42,6 +42,7 @@ left out (several were, and the sources list says what they were).
 | 24 | File checkpoints / rewind | `--rewind-files` + file-history | ⬜ |
 | 25 | Named subagent types, and a read-only Explore | agent registry (6 built-in) | 🅿️ fold into #10 |
 | 26 | A truncated answer is retried with more output room | max-output-token escalation | ⬜ |
+| 27 | `edit_file`: no silent damage — absent ≠ empty, EOL-tolerant, parse-guarded, strict UTF-8, region mode | 2026-11-18 defect report (`/tmp/ef.md`) | ✅ 2026-11-18 |
 
 ---
 
@@ -390,7 +391,7 @@ tool error rather than being swallowed. See `scripts/stop-condition-test.clj`.
 **And the number that started it is gone.** `:max-steps` was hard-coded to 12 and
 the client coerced an *unset* `:cli :chat-tool-loop-limit` into it
 (`(or (config/chat-tool-loop-limit) 12)`) — so the "unlimited by default" this
-project documents (README.md:87, the knob's own docstring) was silently a 12-step
+project documents (README.md:53-55, the knob's own docstring) was silently a 12-step
 ceiling. It is now genuinely uncapped unless you ask for a cap, which is what
 makes (b) the *substitute* for the cap rather than an add-on. The residual (a
 ceiling is still not a stop condition) is why this stays parked rather than done:
@@ -918,6 +919,117 @@ turn, the frequency of this failure in grog's own history is unknown. Log the
 classification for a week before building the retry — if no turn has ever ended on
 `length`, the item is hypothetical and belongs in `Patterns deliberately NOT taken`
 instead.
+
+---
+
+## ✅ #27 — `edit_file` no longer damages files it reports as verified (2026-11-18)
+
+**Source.** A defect report from a long agent session against a Clojure repo
+(`/tmp/ef.md`): ~40 `edit_file` calls, ~8 of which left the file in a state nobody
+asked for — while the tool reported success and printed a `-`/`+` block that looked
+right. The report's own thesis was that the tool "reports a verified success while
+writing something different from what was asked", and it guessed the cause was a
+diff/patch applied in part, or a silent size cap.
+
+**What was actually true.** I reproduced every claim before changing a line, and the
+byte-verification itself was sound: a 1 MB `new_content`, a 4 MB file and 1999
+simultaneous hits all landed EXACTLY as asked, and there is no diff or patch path
+anywhere in the tool. Both of the report's guesses are refuted. But **nine real,
+silent, file-damaging behaviours** sat around that verification, and every one of
+them produces the report's symptom — "I asked for X, the file says Y, the tool says
+verified":
+
+1. **`new_content` ABSENT was coerced to `""`.** Absent is not empty: the handler
+   spliced `""` in place of the anchor, **deleted it**, and reported a verified
+   edit. This is the true mechanism behind the report's "the appended tail vanished"
+   and "`create!` was deleted from the file" incidents, and it explains why so many
+   of their failures involved a payload assembled by a shell heredoc. `new_content`
+   is now required to be *present*; `""` still means delete, explicitly.
+2. **`path` ABSENT fell back to cwd.** The report's `original_path` typo produced
+   `is a directory: /home/chopper/grog-projects`, which names the wrong problem.
+   Required means present, the refusal names the missing argument AND what arrived,
+   and a mutating tool never substitutes the working directory.
+3. **CRLF files were uneditable.** A byte-exact LF anchor never matched, so every
+   CRLF edit went through Python/heredoc — which is where the report's escaping
+   damage came from. Matching is now EOL-tolerant and the file keeps **its own**
+   endings; only the replaced span is rewritten, so editing one line in a
+   mixed-ending file cannot re-end the others.
+4. **The result was written without being read.** An unmatched delimiter or
+   unterminated string landed, verified (the bytes *were* right) and was reported —
+   the report's `Unmatched delimiter: }` and unbalanced `deftest`. For
+   `.clj/.cljs/.cljc/.cljx/.edn` and `project.clj`/`deps.edn`/`bb.edn` the result is
+   now delimiter-checked by a scanner that understands strings, `;` comments and
+   `\c` character literals — so `#js`, tagged literals and reader conditionals are
+   NOT false-positived. A regression is refused with the file untouched; an
+   already-broken file is still editable, with a warning.
+5. **Non-UTF-8 files were silently corrupted.** `slurp` replaces bad bytes with
+   U+FFFD, so a binary file came back rewritten and reported verified (measured:
+   `FF FE 41 42 0D 0A` → `EF BF BD EF BF BD 43 44 0D 0A`). Reads for a WRITE now
+   decode strictly and refuse; `slurp` remains for the readers.
+6. **`all_occurrences: "false"` was truthy**, so "replace the first hit" replaced
+   all of them.
+7. **An anchor miss answered with the first 900 chars of the file** — the ASCII
+   banner. It now reports the nearest region with line numbers and the differing
+   column, and says when the anchor matches once whitespace is ignored.
+8. **No way to address a region.** The report's #5: changing 3 lines of a 40-line
+   function required the complete old text and the complete new text — exactly where
+   brackets get miscounted, and a mistake in a resend is indistinguishable from a
+   tool failure. `start_line`/`end_line` is now a first-class mode.
+9. A no-op still says `NO CHANGE` rather than "1 replacement(s)" (#14, kept).
+
+**What is deliberately NOT done.** A `.clj` "parse check" via `read-string`, which
+the report suggests: it would reject valid source and turn a real edit into a false
+refusal. The delimiter scanner catches every case in the report and nothing else.
+And no size cap, because there is no truncation to cap — the 256 KB regression test
+now proves the payload lands byte for byte.
+
+**The description is now 466 chars, down from 929** — the first version after this
+rewrite was 2.8x the next-longest tool, and it rode EVERY request. It stated
+facts a model needs only AFTER a mistake: CRLF tolerance, the delimiter check,
+binary files. Those now live in the refusals, which are read once and only when
+needed — the same rule as the loop's lazy toolbelt, and the same reason: do not pay
+per-turn for a fact needed once. Belt JSON went 6,781 -> 6,318 chars.
+
+The split was considered and rejected, with numbers rather than taste: two tools
+would be **12** against `default-tool-threshold` **20**, so no search round-trip;
+two ~650-char descriptions cost the same as one; and — decisively — two tools whose
+NAMES don't imply their modes would let `line_edit` accept `all_occurrences` and
+ignore it, which is the exact defect this rewrite exists to remove. One tool with
+mutually-exclusive arguments REFUSED BY NAME is the honest shape.
+
+What stayed, and why: "Edit ONE UTF-8 text file (code included)" — without it
+nothing says code files are editable, which is the report's own case — and `""`
+deletes, because deletion is a BEFORE-the-call decision.
+
+Section 8 of the test **asserts the budget** (520 chars) and asserts that each
+deferred fact is absent from the description AND carried by a refusal instead — so a
+future sentence fails as a test rather than passing as a review. Its first version
+wrongly listed `start_line` as deferred; the test caught its own author, because
+`start_line` is how a model SELECTS region mode and is needed before the call.
+
+**Tests.** `scripts/edit-file-verify-test.clj` grew from 19 to **79 checks**: the
+behaviours above, each written so it FAILS on the pre-fix build (absent
+`new_content`, cwd fallback, CRLF anchor, three parse regressions, three legitimate
+Clojure forms that must NOT be refused, binary bytes-unchanged, `"false"`, the
+nearby-region diagnostic, region mode, a 256 KB payload, and the prompt budget).
+Run:
+`clojure -M scripts/edit-file-verify-test.clj` → `=== ALL PASS`.
+
+**Three more found by probing the rewrite itself**, all shipped in the same fix and
+worth recording because no user report would have named them:
+an anchor **and** a line range were resolved silently in favour of the region (an
+anchor the caller believed was protecting a one-line change was IGNORED); a line
+number sent as the string `"2"` — which a model that just read a listing will
+send — reached the model as a bare `ClassCastException`; and `all_occurrences`
+alongside a region was accepted and then ignored. Contradictory or mistyped mode
+arguments are now refused by name. This is the "reproduce, then fix what the
+reproduction shows" lesson pointing the other way: my first draft was probed by the
+same tests that caught the original, and it failed three of them.
+
+**The lesson worth keeping.** The report was right that the tool was dangerous and
+wrong about why, and both halves matter: a lying *guess* about the mechanism would
+have produced a diff-applying verifier that fixed nothing. Reproduce first, then
+fix what the reproduction shows.
 
 ---
 
