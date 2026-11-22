@@ -141,6 +141,12 @@ jobs:
       - name: Procedures runner (:when, :each, the gate, stop-at-first-failure)
         run: clojure -M scripts/procedures-test.clj
 
+      # The runner working is not the same as the MODEL reaching it. The skill
+      # loader taught that expensively: the function was fine, the wiring was dead,
+      # and it shipped twice. This drives session-tools exactly as the loop does.
+      - name: Procedure tool (the agent can list, check and run one)
+        run: clojure -M scripts/procedure-tool-test.clj
+
       # THE STOP BUTTON, measured. Stop was reported broken, "fixed", and was
       # still broken twice over — it survived that because nothing measured it.
       # THREE defects were live at once: the transport never received the cancel

@@ -34,7 +34,8 @@
             [grog.providers :as providers]
             [grog.secrets :as secrets]
             [grog.session :as session]
-            [grog.session-store :as session-store])
+            [grog.session-store :as session-store]
+            [grog.procedures :as procedures])
   (:import (java.io File)
            (java.util Base64)
            (java.util.concurrent LinkedBlockingQueue)))
@@ -615,10 +616,17 @@
             (or (not-empty (str/trim (str (:text res))))
                 (str "[subagent finished with status " (:status res) " and no answer]"))))
 
+        ;; PROCEDURES live under the ACTIVE PROJECT (`<proj>/procedures/`), and the
+        ;; tool exists only when there is a project to read them from — a tool that
+        ;; can only explain its own absence is a lie (`grog.agent.tools` header).
+        procedure-dir (when-let [d (projects/project-dir-for-active)]
+                        (procedures/procedures-dir (str d)))
         st (tools/session-tools {:ask-user! ask-user!
                                  :load-skill! load-skill!
                                  :spawn-agent! spawn-agent!
                                  :view-image! view-image!
+                                 :procedure-dir procedure-dir
+                                 :!procedure-run procedures/run-procedure
                                  :!tasks !tasks})
         connect-fn!
         (fn []

@@ -24,7 +24,11 @@
             [clojure.string :as str]
             [grog.brave :as brave]
             [grog.fs.walk :as walk]
-            [grog.platform :as platform])
+            [grog.platform :as platform]
+            ;; the procedure RUNNER — a separate namespace on purpose: it must work
+            ;; with no model at all (a headless run, a chron job), so it cannot
+            ;; depend on this belt.
+            [grog.procedures :as procedures])
   (:import (java.nio ByteBuffer CharBuffer)
            (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.nio.file FileSystems LinkOption Path Paths)
@@ -1095,6 +1099,45 @@
          (bad (str "unknown task op " (pr-str op)
                    " — use read|plan|add|update|start|complete|delete|clear")))))})
 
+(defn procedure-tool-spec
+  "The `procedure` meta-tool's schema — one tool, four ops, like `skill` and `task`.
+
+  A procedure is a work loop written down once and run again on demand. It is NOT a
+  skill: a skill is instructions the MODEL reads, a procedure is a sequence of shell
+  commands a RUNNER executes with no model at all. That distinction is the whole
+  reason to have both."
+  []
+  {:name "procedure"
+   :description (str "Run a saved PROCEDURE for this project: a work loop written down "
+                     "once and re-run on demand, with no model in the loop. "
+                     "op=list|check|run. "
+                     "list shows the project's procedures. "
+                     "check validates one against the format contract WITHOUT running "
+                     "anything — always do this before run. "
+                     "run executes it: its `check` forms must all pass or NOTHING runs "
+                     "(that is the gate), then its `step` forms run in order and stop at "
+                     "the first failure. "
+                     "`inputs` fills the procedure's declared inputs; an undeclared name is "
+                     "an error, not a silent default. "
+                     "A step marked :mutating needs either yes=true (you are claiming the "
+                     "user approved ALL of them) or it will refuse to run — never set "
+                     "yes=true to get past a refusal; ask the user instead.")
+   :parameters {:type "object"
+                :properties {:op {:type "string"
+                                  :description "list | check | run"}
+                             :name {:type "string"
+                                    :description "the procedure id (its file name, sans .edn)"}
+                             :inputs {:type "object"
+                                      :description "values for the procedure's declared inputs"}
+                             :yes {:type "boolean"
+                                   :description (str "run :mutating steps without asking. Only "
+                                                     "when the user has approved them all.")}
+                             :from {:type "integer"
+                                    :description "resume at this form number (printed after a failure)"}
+                             :only {:type "array" :items {:type "string"}
+                                    :description "run only these form ids"}}
+                :required ["op"]}})
+
 (defn session-tools
   "The SESSION-scoped half of the belt. Returns {:tools <schemas> :handlers
   {name fn}}; the loop merges these over the static `tools` table. Callbacks are
@@ -1104,9 +1147,10 @@
   `ask-user!` is the one that matters most: it is how the model asks a question,
   and it must BLOCK until a human answers — the same contract ECA's
   `chat/askQuestion` had."
-  [{:keys [ask-user! load-skill! spawn-agent! view-image! !tasks]
+  [{:keys [ask-user! load-skill! spawn-agent! view-image! !tasks
+           procedure-dir !procedure-run]
     :or {!tasks (atom [])}}]
-  (let [schemas
+  (let [schemas-base
         [{:name "ask_user"
           :description (str "Ask the human a question and WAIT for the answer. Use when a "
                             "decision is genuinely the user's (an ambiguous instruction, a "
@@ -1150,7 +1194,18 @@
                                     :status {:type "string"}
                                     :blocked_by {:type "array" :items {:type "integer"}}
                                     :tasks {:type "array" :items {:type "object"}}}
-                       :required ["op"]}}]
+                       :required ["op"]}}
+
+         ;; A PROCEDURE is a different thing from a skill and from a task: a skill is
+         ;; text the MODEL reads, a task is a thing a HUMAN does, and a procedure is
+         ;; a sequence of shell commands a RUNNER executes with no model at all.
+         ]
+
+        ;; the procedure tool only exists when the loop supplies a directory to run
+        ;; procedures from — a tool that can only explain its own absence is a lie.
+        schemas (if procedure-dir
+                  (conj (vec schemas-base) (procedure-tool-spec))
+                  (vec schemas-base))
 
         handlers
         (cond-> (task-handlers !tasks)
@@ -1170,7 +1225,109 @@
                                                    (catch Throwable e (bad (str "subagent failed: " (.getMessage e)))))))
           view-image!  (assoc "view_image" (fn [{:keys [path]}]
                                              (try (view-image! {:cwd (System/getProperty "user.dir") :path path})
-                                                  (catch Throwable e (bad (.getMessage e)))))))]
+                                                  (catch Throwable e (bad (.getMessage e))))))
+          ;; THE PROCEDURE TOOL. Deliberately NOT a thin pass-through to the runner:
+          ;; `run` is a bundle of arbitrary shell commands, so it is gated like the
+          ;; `shell` tool, and the model cannot self-approve — `yes` is the model
+          ;; ASSERTING the user agreed, which is why the schema tells it not to.
+          procedure-dir
+          (assoc "procedure"
+                 (fn [{:keys [op name inputs yes from only]}]
+                   (try
+                     (let [dir procedure-dir
+                           op (or (not-empty (str op)) "list")]
+                       (case op
+                         "list"
+                         (ok (let [rows (procedures/list-procedures dir)]
+                               (if (empty? rows)
+                                 (str "no procedures in " (str dir)
+                                      " — a procedure is a <name>.edn file there")
+                                 (str/join "\n"
+                                           (for [r rows
+                                                 :let [proc (when (:about r)
+                                                              (try (procedures/load-procedure
+                                                                    dir (:id r))
+                                                                   (catch Throwable _ nil)))
+                                                       probs (when proc
+                                                               (try (procedures/check-procedure
+                                                                     proc (:id r))
+                                                                    (catch Throwable _ nil)))]]
+                                             (cond
+                                               ;; unreadable (it did not parse)
+                                               (:error r)
+                                               (format "%-20s BROKEN: %s" (:id r) (:error r))
+
+                                               ;; readable but NOT RUNNABLE — a
+                                               ;; procedure that cannot run must not
+                                               ;; look like one that can; `list` is
+                                               ;; where a careless `run` starts.
+                                               (seq probs)
+                                               (format "%-20s INVALID (%d problem(s)) — run op=check %s"
+                                                       (:id r) (count probs) (:id r))
+
+                                               :else
+                                               (format "%-20s %-4s %s  [%d check(s), %d step(s)]"
+                                                       (:id r)
+                                                       (str (or (:provenance r) ""))
+                                                       (:about r)
+                                                       (:checks r) (:steps r))))))))
+
+                         "check"
+                         (if (str/blank? (str name))
+                           (bad "check needs a name")
+                           (let [proc (procedures/load-procedure dir (str name))]
+                             (if-not proc
+                               (bad (str "no such procedure: " (pr-str (str name))
+                                         " — call procedure op=list to see them"))
+                               (let [probs (procedures/check-procedure proc (str name))]
+                                 (if (empty? probs)
+                                   (ok (str (:id proc) " is runnable: "
+                                             (or (:about proc) "")
+                                             " (" (count (:inputs proc)) " input(s), "
+                                             (count (:checks proc)) " check(s), "
+                                             (count (:claims proc)) " claim(s), "
+                                             (count (:steps proc)) " step(s))"))
+                                   (bad (str (:id proc) " has " (count probs)
+                                             " problem(s) — it will not run:\n  "
+                                             (str/join "\n  " probs))))))))
+
+                         "run"
+                         (if (str/blank? (str name))
+                           (bad "run needs a name")
+                           (let [proc (procedures/load-procedure dir (str name))]
+                             (if-not proc
+                               (bad (str "no such procedure: " (pr-str (str name))))
+                               (if-let [probs (not-empty (procedures/check-procedure
+                                                          proc (str name)))]
+                                 (bad (str (:id proc) " will not run — "
+                                           (count probs) " problem(s):\n  "
+                                           (str/join "\n  " probs)))
+                                 ;; The runner reports through :emit; collect it so
+                                 ;; the model sees the SAME log a human would.
+                                 (let [log (atom [])
+                                       res (!procedure-run
+                                            proc {:inputs (into {} (map (fn [[k v]] [(str k) (str v)])
+                                                                       (or inputs {})))
+                                                  :yes? (true? yes)
+                                                  :from from
+                                                  :only only
+                                                  :emit (fn [e] (swap! log conj
+                                                                        (str (:text e)
+                                                                             (when-let [o (not-empty (str (:out e)))]
+                                                                               (str "\n" o)))))})
+                                       body (str/join "\n" (remove str/blank? @log))
+                                       summary (case (:status res)
+                                                 :refused (str "REFUSED — a check failed, so nothing ran")
+                                                 :failed (str "FAILED at step " (:stopped-at res)
+                                                              " (resume with from=" (:resume-from res) ")")
+                                                 :ok (str "OK — " (:ran res) " step(s) passed")
+                                                 (str (:status res)))]
+                                   (if (= :ok (:status res))
+                                     (ok (str body "\n\n" summary))
+                                     (bad (str body "\n\n" summary))))))))
+
+                         (bad (str "unknown op " (pr-str op) " — use list, check or run"))))
+                     (catch Throwable e (bad (.getMessage e)))))))]
     {:tools (if (seq handlers) schemas [])
      :handlers handlers}))
 
