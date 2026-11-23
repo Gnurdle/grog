@@ -154,6 +154,12 @@ jobs:
       - name: Procedure command (reachable with no model at all)
         run: clojure -M scripts/procedure-command-test.clj
 
+      # A slash command must NEVER also be sent to the model, and that was true of
+      # /procedure list when it landed: it printed its output AND handed the line to
+      # the model. Both dispatchers (GUI + console) are pinned here.
+      - name: Slash routing (a command is never also sent to the model)
+        run: clojure -M scripts/slash-routing-test.clj
+
       # The walkthrough's worked example (doc/example-wavesim-deploy.edn) must
       # VALIDATE, and every behaviour the walkthrough claims for it must be true:
       # a refused gate runs nothing, a failed step stops the run, :expect AND

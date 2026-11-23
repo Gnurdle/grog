@@ -1052,48 +1052,71 @@
     :grog.core/handled — a command handler consumed the line
     :grog.core/llm     — not a command; send it to the LLM
 
+  THE HANDLER'S RETURN VALUE IS NOT THE ROUTING. Every handler is written
+  `(when-let [match …] …)`, so it returns nil for a line that is not its own. The
+  old dispatch was `(handle-jobs-command! line) ::handled`, which a `cond`
+  evaluates as BOTH forms — so ::handled came back whether or not the handler
+  matched, and the routing only worked by accident. When `handle-procedure-command!`
+  was written to gate itself and be reached as a TEST, its nil made the `cond` fall
+  through to `:else ::llm`: `/procedure list` printed its output AND was then sent
+  to the model as a message to answer.
+
+  So each branch is `(and (handler line) ::handled)`. The handler runs for its
+  effect, its truthiness IS the test, and the result is a constant. A handler can
+  no longer fall through to the model.
+
   TRIM FIRST. The GUI sends what its input box holds, and Enter (or a pasted
   command) leaves a trailing newline — so the line arrives as `\"/clear\\n\"`. The
-  exact-set match below missed it, the line fell through to `::llm`, and the user
+  exact-set match below missed it, the line fell through to ::llm, and the user
   watched a 1-step LLM turn answer the WORD `/clear` while the context they asked
-  to drop stayed exactly where it was (seen 2026-10-27: `worker take: \"/clear\\n\"`
-  followed by `loop turn: :done steps= 1`). Every handler here already trims its
-  own argument (`/tools`, `/shell`, `/model`, …); the two exact-set matches were
-  the only ones that did not, so the trim belongs at the dispatch, once."
+  to drop stayed exactly where it was (seen 2026-10-27)."
   [line]
-  (let [lc (-> (str/trim (str line)) str/lower-case)]
+  (let [lct (str/trim (str line))               ; the line, TRIMMED — a pasted
+        ;; `/procedure list ` with leading or trailing spaces must still route, and
+        ;; testing the untrimmed `line` in the regexes below is how it did not.
+        lc (str/lower-case lct)]
     (cond
-      (#{"quit" "exit" "/quit" "/exit"} lc)
-      ::quit
-
-      (= "/shutdown" lc)
-      (handle-shutdown-command! [])
-
+      (contains? #{"quit" "exit" "/quit" "/exit"} lc) ::quit
+      (= "/shutdown" lc) (handle-shutdown-command! [])
       (= "/paste" lc)
       (do (binding [*out* *err*]
             (println "GUI: /paste isn't needed — Enter inserts a new line, then Ctrl+Enter sends "
                      "(or the other way round: Settings has a send-key checkbox)."))
           ::handled)
+      (= "/help" lc) (do (println (help-text)) (println) ::handled)
 
-      (= "/help" lc)
-      (do (println (help-text)) (println) ::handled)
-
-      (handle-tools-command! line)  ::handled
-      (handle-skills-command! line) ::handled
-      (#{"/clear" "/fresh"} lc)     ::clear
-      (handle-shell-command! line)  ::handled
-      (handle-project-command! line) ::handled
-      (handle-jobs-command! line)   ::handled
-      (handle-procedure-command! line) ::handled
-      (handle-tasks-command! line)  ::handled
-      (handle-chron-command! line)  ::handled
-      (handle-mcp-command! line)    ::handled
-      (handle-secret-command! line) ::handled
-      (handle-doctor-command! line) ::handled
-      (handle-reset-command! line)  ::handled
-      (handle-soul-command! line)   ::handled
-      (handle-provider-command! line) ::handled
-      (handle-model-command! line)  ::handled
+      ;; THE TEST IS THE COMMAND NAME, AND THE RESULT IS A CONSTANT.
+      ;;
+      ;; Every handler is `(when-let [match …] …)`, so it returns nil for a line
+      ;; that is not its own — its return value must never decide anything. The old
+      ;; dispatch was `(handle-jobs-command! line) ::handled`, which a `cond`
+      ;; evaluates as BOTH forms: ::handled came back whether or not the handler
+      ;; matched, so the routing only worked by accident. When
+      ;; `handle-procedure-command!` was written to gate itself and be reached as a
+      ;; TEST, its nil made the `cond` fall through to `:else ::llm` — and the
+      ;; user's `/procedure list` was printed as command output AND sent to the
+      ;; model to answer.
+      ;;
+      ;; So each branch is a PAIR: the regex is the test, and `(do (handle…)
+      ;; ::handled)` is the result. `cond` needs an even number of forms, and
+      ;; `(and (handle… line) ::handled)` — which this replaced — is ONE form, so
+      ;; fifteen of them made the count odd and `cond` refused to compile.
+      (re-find #"(?i)^/tools(?:\s|$)" lct)    (do (handle-tools-command! line)    ::handled)
+      (re-find #"(?i)^/skills(?:\s|$)" lct)   (do (handle-skills-command! line)   ::handled)
+      (re-find #"(?i)^/shell(?:\s|$)" lct)    (do (handle-shell-command! line)    ::handled)
+      (re-find #"(?i)^/project(?:\s|$)" lct)  (do (handle-project-command! line)  ::handled)
+      (re-find #"(?i)^/procedure(?:\s|$)" lct) (do (handle-procedure-command! line) ::handled)
+      (re-find #"(?i)^/jobs(?:\s|$)" lct)     (do (handle-jobs-command! line)     ::handled)
+      (re-find #"(?i)^/tasks(?:\s|$)" lct)    (do (handle-tasks-command! line)    ::handled)
+      (re-find #"(?i)^/chron(?:\s|$)" lct)    (do (handle-chron-command! line)    ::handled)
+      (re-find #"(?i)^/mcp(?:\s|$)" lct)      (do (handle-mcp-command! line)      ::handled)
+      (re-find #"(?i)^/secret(?:\s|$)" lct)   (do (handle-secret-command! line)   ::handled)
+      (re-find #"(?i)^/doctor(?:\s|$)" lct)   (do (handle-doctor-command! line)   ::handled)
+      (re-find #"(?i)^/reset(?:\s|$)" lct)    (do (handle-reset-command! line)    ::handled)
+      (re-find #"(?i)^/soul(?:\s|$)" lct)     (do (handle-soul-command! line)     ::handled)
+      (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) ::handled)
+      (re-find #"(?i)^/model(?:\s|$)" lct)    (do (handle-model-command! line)    ::handled)
+      (contains? #{"/clear" "/fresh"} lc) ::clear
       :else ::llm)))
 
 (defn- brave-status-line []
@@ -1956,40 +1979,35 @@
                 ;; an exact-set match on an untrimmed line misses `/clear ` or a
                 ;; pasted `/clear\n`, and the command would be sent to the model
                 ;; instead of clearing.
-                lc (-> (str/trim (str line)) str/lower-case)]
+                lct (str/trim (str line))
+                lc (str/lower-case lct)]
             (if (= ::cancel line)
               (recur history)
               (cond
-                (#{"quit" "exit" "/quit" "/exit"} lc)
-                nil
-                (= "/shutdown" lc)
-                (handle-shutdown-command! history)
-                (= "/help" lc)
-                (do (println (help-text)) (println) (recur history))
-            (handle-tools-command! line)
-            (recur history)
-            (handle-skills-command! line)
-            (recur history)
-            (#{"/clear" "/fresh"} lc)
-            (do (println "History cleared.") (recur []))
-            (handle-shell-command! line)
-            (recur history)
-            (handle-project-command! line)
-            (recur history)
-            (handle-jobs-command! line)
-            (recur history)
-            (handle-chron-command! line)
-            (recur history)
-            (handle-mcp-command! line)
-            (recur history)
-            (handle-secret-command! line)
-            (recur history)
-            (handle-soul-command! line)
-            (recur history)
-            (handle-provider-command! line)
-            (recur history)
-            (handle-model-command! line)
-            (recur history)
+              ;; THE SAME ROUTING AS `route-slash-command!`, and for the same
+              ;; reason: a handler is called for its EFFECT and the `cond` test is
+              ;; the command NAME. `(handle-tools-command! line)` as a bare test
+              ;; meant every non-matching line fell through to the model, and its
+              ;; `#{"/clear" …}` set literal made the `cond` count odd.
+              (contains? #{"quit" "exit" "/quit" "/exit"} lc) nil
+              (= "/shutdown" lc) (handle-shutdown-command! history)
+              (= "/help" lc) (do (println (help-text)) (println) (recur history))
+              (re-find #"(?i)^/tools(?:\s|$)" lct) (do (handle-tools-command! line) (recur history))
+              (re-find #"(?i)^/skills(?:\s|$)" lct) (do (handle-skills-command! line) (recur history))
+              (re-find #"(?i)^/procedure(?:\s|$)" lct) (do (handle-procedure-command! line) (recur history))
+              (re-find #"(?i)^/jobs(?:\s|$)" lct) (do (handle-jobs-command! line) (recur history))
+              (re-find #"(?i)^/tasks(?:\s|$)" lct) (do (handle-tasks-command! line) (recur history))
+              (contains? #{"/clear" "/fresh"} lc) (do (println "History cleared.") (recur []))
+              (re-find #"(?i)^/shell(?:\s|$)" lct) (do (handle-shell-command! line) (recur history))
+              (re-find #"(?i)^/project(?:\s|$)" lct) (do (handle-project-command! line) (recur history))
+              (re-find #"(?i)^/chron(?:\s|$)" lct) (do (handle-chron-command! line) (recur history))
+              (re-find #"(?i)^/mcp(?:\s|$)" lct) (do (handle-mcp-command! line) (recur history))
+              (re-find #"(?i)^/secret(?:\s|$)" lct) (do (handle-secret-command! line) (recur history))
+              (re-find #"(?i)^/doctor(?:\s|$)" lct) (do (handle-doctor-command! line) (recur history))
+              (re-find #"(?i)^/soul(?:\s|$)" lct) (do (handle-soul-command! line) (recur history))
+              (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) (recur history))
+              (re-find #"(?i)^/model(?:\s|$)" lct) (do (handle-model-command! line) (recur history))
+              (re-find #"(?i)^/reset(?:\s|$)" lct) (do (handle-reset-command! line) (recur history))
             :else
             (let [prompt (if (str/includes? line "@")
                            (expand-line-at-paths line true)
