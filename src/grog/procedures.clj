@@ -483,14 +483,21 @@
 
 (defn- selected
   "The forms the caller asked for, numbered so `--from N` can resume after a
-  failure. An empty selection is an ERROR, not a silent no-op."
+  failure.
+
+  An empty selection is an ERROR **only when there was something to select**. A
+  procedure that is entirely `(check …)` forms has no steps, so `selected` over it is
+  legitimately empty and refusing it made every such procedure unrunnable — a real
+  deploy was refused with 'the selection matched nothing — forms are: ' followed by
+  nothing. An empty INPUT is not a caller error; a caller naming something that
+  matches nothing is."
   [forms {:keys [only from]}]
   (let [chosen (filter (fn [f]
                          (and (or (not only)
                                   (some #{(str (::n f)) (str (:id f))} only))
                               (or (not from) (>= (::n f) from))))
                        forms)]
-    (when (empty? chosen)
+    (when (and (seq forms) (empty? chosen))
       (throw (ex-info (str "the selection matched nothing — forms are: "
                            (str/join ", " (map (fn [f] (str (:id f) "(#" (::n f) ")")) forms)))
                       {:only only :from from})))

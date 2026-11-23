@@ -89,6 +89,7 @@ audience so nobody has to read everything.
 | Configure grog (config, secrets, providers) | [`USERS-GUIDE.md`](USERS-GUIDE.md) |
 | Build a reusable skill | [`skills/SKILL-TEMPLATE.md`](skills/SKILL-TEMPLATE.md) |
 | **Run a job again with no model** | **[`doc/procedures-guide.md`](doc/procedures-guide.md)** |
+| **A real deploy, walked through end to end** | **[`doc/procedures-walkthrough.md`](doc/procedures-walkthrough.md)** |
 | Know the agent's rules of behavior | [`SOUL.md`](SOUL.md) |
 | Understand the internals / session history | [`state.md`](state.md) |
 

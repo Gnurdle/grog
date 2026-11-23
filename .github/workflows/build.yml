@@ -154,6 +154,13 @@ jobs:
       - name: Procedure command (reachable with no model at all)
         run: clojure -M scripts/procedure-command-test.clj
 
+      # The walkthrough's worked example (doc/example-wavesim-deploy.edn) must
+      # VALIDATE, and every behaviour the walkthrough claims for it must be true:
+      # a refused gate runs nothing, a failed step stops the run, :expect AND
+      # :not-expect both bite, approval is per step, and from=N resumes.
+      - name: Walkthrough (the deploy example behaves as documented)
+        run: clojure -M scripts/walkthrough-test.clj
+
       # Run history + provenance. A history that records only successes answers
       # "when did this last pass" with a lie by omission, and the KEY FORMAT is
       # what makes "latest run" work at all: an unpadded stamp sorts T9:05 AFTER

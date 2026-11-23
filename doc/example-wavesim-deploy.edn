@@ -1,0 +1,147 @@
+;; wavesim-deploy — the 2026-11-18 deploy, written down.
+;;
+;; DISTILLED FROM session engage-box/4c8b5bf8: 82 tool calls, of which 12 were
+;; state-changing, 35 were checks, and 35 were orientation and dead ends. The 35 were
+;; dropped — a procedure is not a transcript.
+;;
+;; WHAT IS NOT IN THE SESSION and therefore not in here without a `:why` saying so:
+;; the ORDER below is the agent's, which was discovered by having it go wrong. Keep
+;; the order.
+(command wavesim-deploy
+  :about "build cms-wavesim from GitLab, ship it to the box, swap it in, verify"
+  :provenance :agent
+
+  ;; --- inputs: everything that differed from the previous deploy ------------
+  (input tag     :required true :desc "the image tag for this build, e.g. 20261118")
+  (input prev    :required true :desc "the tag to keep as rollback, e.g. 20261117")
+  (input box     :default "engage"   :desc "the ssh host alias for the cloud box")
+  (input key     :default "~/.ssh/cms-gitlab" :desc "the ssh key for the box")
+  (input builddir :default "/d/cms-aero/cms-devops/Docker/wavesim" :desc "the build tree")
+  (input box-ip  :required true :desc "the box's PUBLIC address, e.g. 144.202.65.138 — the proxy is reached from here, not over ssh")
+
+  ;; --- the gate: every one must pass or NOTHING runs ----------------------
+
+  (check disk-on-box
+    :why "the box's / is a 23G volume and this image is 4.1 GB, so a load with under ~6 GB free fails halfway and leaves a half-written image"
+    :expect "ok"
+    (sh "ssh -i ${key} ${box} 'df --output=avail -k / | tail -1' | awk '{exit !($1>6000000)}' && echo ok"))
+
+  (check rollback-image-exists
+    :why "a deploy with no fallback is a rebuild if it goes wrong — this costs one command now"
+    :expect "ok"
+    (sh "ssh -i ${key} ${box} 'docker image inspect cms-wavesim:${prev} >/dev/null 2>&1 && echo ok'"))
+
+  ;; --- the build --------------------------------------------------------
+
+  ;; THE FETCH IS NOT A "CHECK". Its output is a log you read to find out WHY it
+  ;; failed — but its effect (stamp.edn, the tarballs) is what the build uses, so it
+  ;; is a step, and `:mutating` because it writes into the build tree.
+  (step fetch
+    :why "devices.edn comes from GitLab configurations/g550-5204 @ lmp/mobile-orientation, fetched as a raw repo file — NEVER from a local copy, which goes stale silently and yields an image whose stamp lies"
+    :mutating true
+    :timeout 1800000
+    (sh "cd ${builddir} && export GITLAB_TOKEN=$(grep -oP 'access-token \"\\K[^\"]+' /d/cms-aero/cms-wave/cdh-wip/drink) && ./fetch > /tmp/fetch.log 2>&1 && tail -20 /tmp/fetch.log"))
+
+  (step uncork
+    :why "assembles app/ from the fetched artifacts; uncork now defaults DEVICES_EDN=./devices.edn and hard-fails if it is absent"
+    :mutating true
+    :timeout 900000
+    (sh "cd ${builddir} && ./uncork > /tmp/uncork.log 2>&1 && tail -30 /tmp/uncork.log"))
+
+  (step build
+    :why "the Makefile tags with a PLAIN DATE (cms-wavesim:YYYYMMDD) and bakes stamp + constituents as build args, so no suffix and no scratch of the existing tag"
+    :mutating true
+    :timeout 1800000
+    (sh "cd ${builddir} && make build IMAGE_VERSION=${tag} > /tmp/build.log 2>&1 && tail -5 /tmp/build.log"))
+
+  ;; --- verify the artifact BEFORE shipping it -----------------------------
+
+  (check provenance-baked
+    :why "every image bakes /app/PROVENANCE.txt with full shas, refs, the devices.edn md5 and the raw stamp.edn — this is the archaeology, and it is how a 'which build am I running' question is answered without guessing"
+    :expect "sha"
+    (sh "docker run --rm --network none --entrypoint head cms-wavesim:${tag} -5 /app/PROVENANCE.txt"))
+
+  (check devices-md5
+    :why "the image must carry the devices.edn this build fetched — a stale local copy gives a stamp that lies"
+    :expect "devices.cms"
+    (sh "docker run --rm --network none --entrypoint md5sum cms-wavesim:${tag} /app/cms-wave/data/wave/devices.cms"))
+
+  ;; --- the rollback image, BEFORE the load -------------------------------
+
+  ;; ORDER IS THE WHOLE POINT. `docker load` over a tag the box already holds MOVES
+  ;; the tag and leaves the previous content only as <none>, where a prune reaps it.
+  (step keep-prior
+    :why "docker load over a colliding tag MOVES the tag and leaves the previous content only as <none>, where nothing references it and a prune reaps it. Re-tag FIRST, and only after proving the tag id equals the running container's .Image"
+    :mutating true
+    :timeout 600000
+    (sh "ssh -i ${key} ${box} 'set -e; run=$(docker inspect wavesim --format {{.Image}}); id=$(docker inspect cms-wavesim:${tag} --format {{.Id}} 2>/dev/null); if [ \"$id\" = \"$run\" ]; then docker tag \"$run\" cms-wavesim:${tag}-prev && echo tagged; else echo no-collision; fi'"))
+
+  ;; --- ship -------------------------------------------------------------
+
+  (step ship
+    :why "stream, never a tarball on disk — the box has about 4 GB free and the image is about 4 GB, so a tarball cannot fit"
+    :mutating true
+    :timeout 3600000
+    :expect "Loaded image"
+    (sh "cd ${builddir} && docker save cms-wavesim:${tag} | gzip -1 | ssh -i ${key} -o ConnectTimeout=15 ${box} 'gunzip | docker load'"))
+
+  ;; --- swap ------------------------------------------------------------
+
+  (step swap
+    :why "park the old container STOPPED so a rollback is one docker start. Do NOT pass --user: the box's login uid is 1001 and /app is owned 1000, which kills all three peers with EACCES. The parked name MUST be unique, or the rename fails, docker run exits 125, and there is NO running sim"
+    :mutating true
+    :timeout 600000
+    (sh "ssh -i ${key} -o ConnectTimeout=15 ${box} 'bash -s' <<'EOF' 2>&1
+set -e
+docker inspect wavesim --format 'old: {{.Config.Image}} restart={{.HostConfig.RestartPolicy.Name}}'
+docker stop wavesim && docker rename wavesim wavesim-${tag}-prev
+docker run -d --name wavesim --restart unless-stopped -p 4444:13060 cms-wavesim:${tag}
+sleep 3; docker ps --filter name=^wavesim$ --format '{{.Names}} {{.Image}} {{.Status}}'
+EOF"))
+
+  ;; --- verify the deploy ------------------------------------------------
+
+  ;; A CONTAINER THAT JUST STARTED SAYS "Restarting" AND IS NOT BROKEN YET: three
+  ;; peers have to elect a raft leader. `settle` exists so every check below reads a
+  ;; settled cluster and not a restarting one.
+  (step settle
+    :why "three peers must elect a raft leader; a check run too early reports Restarting and looks exactly like a failed deploy"
+    (sh "sleep 80; echo settled"))
+
+  (check changed-image
+    :why "the deploy question in one line: the running image IS the tag that was shipped, not the one that was replaced"
+    :expect "CHANGED-IMAGE"
+    :not-expect "SAME-AS-REPLACED"
+    (sh "ssh -i ${key} ${box} 'run=$(docker inspect wavesim --format {{.Image}}); tag=$(docker inspect cms-wavesim:${tag} --format {{.Id}}); old=$(docker inspect cms-wavesim:${tag}-prev --format {{.Id}} 2>/dev/null); if [ \"$run\" = \"$tag\" ]; then echo CHANGED-IMAGE; elif [ \"$run\" = \"$old\" ]; then echo SAME-AS-REPLACED; else echo OTHER; fi'"))
+
+  (check peers
+    :why "three peer processes, or the cluster never came up. NOT '[n]ode cms-wave': the command line is 'node --report', so a pattern naming cms-wave counts 0 on a healthy box"
+    :expect "3"
+    :not-expect "0"
+    (sh "ssh -i ${key} ${box} 'docker exec wavesim ps ax | grep -c \"[n]ode --report\"'"))
+
+  (check no-mult-tap
+    :why "an apiarist J/get field-renaming bug throws inside a setImmediate callback and kills that peer, so the container exits with an OOM-looking crash — zero occurrences is the only acceptable count"
+    :not-expect "1"
+    (sh "ssh -i ${key} ${box} 'docker logs wavesim 2>&1 | grep -c Mult.tap || true'"))
+
+  (check raft
+    :why "exactly one raft leader and two relays, or the cluster is not healthy whatever else says it is"
+    :expect "leader"
+    (sh "ssh -i ${key} ${box} 'docker logs wavesim 2>&1 | grep \"apiarist state\" | sed \"s/.*apiarist/apiarist/\" | sort | uniq -c'"))
+
+  (check on-box
+    :why ":4444 is filtered from outside by the provider firewall, so the on-box port is the only place :4444 can be tested; :80 via the nginx proxy is the path a user actually takes"
+    :expect "engage=200"
+    :not-expect "000"
+    (sh "ssh -i ${key} ${box} 'curl -s -m 10 -o /dev/null -w \"engage=%{http_code}\\n\" http://localhost:4444/engage/'"))
+
+  (check through-nginx
+    :why ":80, the path a user actually takes — :4444 being healthy from on the box says nothing about the proxy config"
+    :expect "200"
+    (sh "curl -s -m 10 -o /dev/null -w '%{http_code}' http://${box-ip}/engage/"))
+
+  (check mobile-urls
+    :why "the mobile config is live: the uiMobile :urls plus this box's executive page, derived from the request host"
+    :expect "executive"
+    (sh "curl -s -m 10 http://${box-ip}/mobile-urls")))

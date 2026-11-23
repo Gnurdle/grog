@@ -1,0 +1,66 @@
+;; engage-box — what this system does that will bite you.
+;;
+;; Written 2026-11-22 from the same material the memory store holds
+;; (`engage-box:wavesim-deploy`, `engage-box:rollback-policy`) plus the runbook.
+;; It is deliberately SHORT and one-rule-per-form: the store's two 5,000-character
+;; JSON blobs are the haystack this file replaces the index for.
+;;
+;; Each `:matches` is a regex over the COMMAND TEXT. `:why` is what gets quoted
+;; verbatim into a drafted procedure's `:why`, so it is written as the sentence you
+;; want to read in that file, not as a note to yourself.
+{:rules
+ [(rule rollback-before-same-tag-load
+    :about "re-tag the running image before a same-date load"
+    :why "docker load over a tag the box already holds MOVES the tag and leaves the previous content only as <none>, where nothing references it and a prune reaps it. Re-tag the running image as <tag>-prev FIRST, and only after proving the tag id equals the running container's .Image."
+    :matches ("docker\\s+load" "docker\\s+tag[^&|;]*-prev")
+    :because "measured 2026-11-18: the rollback image was only <none> after a same-day rebuild")
+
+  (rule device-config-from-gitlab
+    :about "devices.edn must come from GitLab, never a local copy"
+    :why "devices.edn comes from GitLab configurations/g550-5204 @ lmp/mobile-orientation, fetched by ./fetch as a raw repo file. NEVER from a local copy: a local copy goes stale silently and yields an image whose stamp lies."
+    :matches ("devices\\.edn" "\\buncork\\b")
+    :because "a local copy went stale and the built image reported the wrong devices")
+
+  (rule peer-count-is-three
+    :about "three peers: one leader and two relays"
+    :why "the cluster needs exactly three node processes — one raft leader and two relays. Fewer means it never came up; more means an orphan from a previous container."
+    :matches ("grep\\s+-c\\s+[\"']?\\[n\\]node" "peers")
+    :expect "3"
+    :because "a peer died inside a setImmediate callback and the count was 2 with the container still Up")
+
+  (rule no-mult-tap-in-logs
+    :about "a Mult.tap error kills a peer"
+    :why "an apiarist J/get field-renaming bug throws 'No protocol method Mult.tap* defined for type undefined' inside a setImmediate callback, which kills that peer and exits the container. Zero occurrences in the logs is the only acceptable count."
+    :matches ("Mult\\.tap" "docker\\s+logs")
+    :because "2026-11-17: the container exited with 4GB heap exhaustion caused by this throw")
+
+  (rule restarting-is-not-failure-yet
+    :about "a container 'Restarting' right after a swap is normal"
+    :why "three peers must elect a raft leader, so a health check run too early reports 'Restarting' and looks like a failed deploy. Settle first, then verify."
+    :matches ("docker\\s+ps[^&|;]*\\bwavesim\\b" "docker\\s+inspect[^&|;]*\\.State")
+    :because "measured 2026-11-18: checked at 20s, saw Restarting, waited, saw healthy")
+
+  (rule port-4444-is-filtered
+    :about "only :80 answers from outside"
+    :why ":4444 is filtered upstream by the provider firewall, so it never answers from outside and using it to test a deploy gives a false failure. :80 via the nginx proxy is the path a user actually takes."
+    :matches ("curl[^\\n]*:4444" "curl[^\\n]*/engage/")
+    :expect "200"
+    :because "a deploy was declared broken because :4444 timed out while :80 was serving 200")
+
+  (rule ssh-heredoc-not-nested-quotes
+    :about "no nested quoting inside an ssh argument"
+    :why "an ssh argument is already single-quoted by your own shell, so a nested quote pair is eaten before it reaches the box and the remote command becomes a syntax error. Use a quoted heredoc (bash -s <<'EOF') for anything with quotes in it."
+    :matches ("ssh\\b[^\\n]*<<'EOF'" "ssh\\b[^\\n]*\"[^\\n]*\"[^\\n]*\"")
+    :because "a nested-quote deploy step failed with a bare 'unexpected EOF' and nothing else")
+
+  (rule pgrep-bracket-own-command
+    :about "pkill/pgrep match your own shell"
+    :why "pkill and pgrep -f match against YOUR OWN command line, so a pattern naming the process also matches the shell running the pattern. Use a bracket pattern ('[d]ocker save') so the pattern cannot match itself."
+    :matches ("pkill\\s+-f" "pgrep\\s+-[a-z]*f")
+    :because "a 'kill the stuck fetch' step killed its own shell and reported success")
+
+  (rule disk-before-large-load
+    :about "check free space before a multi-gigabyte load"
+    :why "the box's / is a 23G volume and an image is 4.1 GB, so a load with less than ~6 GB free fails halfway and leaves a half-written image. Check the available space BEFORE the stream, not after it fails."
+    :matches ("docker\\s+load" "df\\s+-h\\s+/|df\\s+--output=avail")
+    :because "a load failed halfway and left an unusable image because the volume was full")]}
