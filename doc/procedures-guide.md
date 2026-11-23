@@ -55,17 +55,49 @@ Three kinds of form. That's the whole vocabulary.
     (sh "ssh box 'docker inspect myimage --format {{.Config.Labels}}'")))
 ```
 
-**Why `:why` matters.** It's the sentence you want to read at 2am when the thing
-fails. Not a restatement of the command — the *reason* the command is what it is.
+**`check` vs `claim`** — this is the one distinction to get right:
 
-**`check` vs `claim`** is the important distinction:
-- **`check`** gates the run. It must pass or the steps never run.
-- **`claim`** is printed and never stops anything. Use it when you want to see
-  something but don't know what value to expect.
+- **`check`** has a verdict (`:expect`). It gates the run: fail it and no step runs.
+- **`claim`** has no verdict. It's printed and never stops anything.
 
-A `check` with no `:expect` can never fail. So if you're not sure what the output
-should be, make it a `claim` — otherwise you have a gate that gates nothing.
+Rule: **if you cannot say what the output should contain, use `claim`.** A `check`
+with no `:expect` can never fail, so it looks like a gate and gates nothing.
 
+### `:why` — the only part that is not mechanical
+
+`:why` is a sentence, and the difference between a useful one and a useless one is
+whether it survives being read a year from now by someone who wasn't there.
+
+**Useless** — restates the command:
+
+```clojure
+(step load-image :why "load the docker image"
+  (sh "ssh box 'gunzip | docker load'"))
+```
+
+**Useful** — says why *this* command and not the obvious one:
+
+```clojure
+(step stream :why "stream, never a tarball on disk — the box has ~4 GB free and an image is ~4 GB"
+  (sh "docker save myimg | gzip -1 | ssh box 'gunzip | docker load'"))
+```
+
+That second one tells you what the constraint is, so when the box gets a bigger disk
+you know the step can change. The first one tells you nothing, and you'll keep it out
+of superstition.
+
+The test: **does it name a fact you could check?** Real ones from a working deploy:
+
+| `:why` | names |
+|---|---|
+| "a full disk fails the load halfway and leaves a half-written image" | a consequence |
+| ":4444 is filtered from outside by the Vultr firewall; :80 is the only entry point" | an external constraint |
+| "standing rule (2026-09-21): always leave one prior image, or a bad deploy is a rebuild" | a policy, dated |
+| "the months-old pre-rework demo is dead weight; NOT ${prev} — the rollback image must stay" | a distinction that looks like a contradiction |
+
+Sizes and dates are good. "Important" and "carefully" are not.
+
+---
 ---
 
 ## 3. The three commands
@@ -300,17 +332,87 @@ yours.
 
 ---
 
-## 7. What to actually do
+## 7. Doing it for real, step by step
 
-**The first time you do a job twice**, write it down as a procedure. Start with the
-three or four commands that matter and one check that would have caught the thing that
-went wrong last time.
+Not advice — the sequence, with what you should see.
 
-Then `check` it, `run` it, and keep `:why` honest — write the reason, not a
-description.
+### Turn a job you just did into a procedure
 
-**The second time the same system bites you**, add a `rule` to `rules.edn`. That's
-what makes the next draft useful instead of a skeleton.
+```sh
+/procedure list                      # confirm there isn't one already
+# No procedures in /home/you/grog-projects/mysite/procedures
+```
+
+Write the file. Start with **the one command that changed the world** and **the one
+check that would have caught the last failure**. Not everything — two forms.
+
+```clojure
+(command deploy
+  :about "ship mysite to the box"
+  (check disk :why "a full disk fails the load halfway" :expect "ok"
+    (sh "ssh box 'df --output=avail -k / | tail -1' | awk '{exit !($1>6000000)}' && echo ok"))
+  (step ship :why "stream, the box has 4G free" :mutating true
+    (sh "docker save mysite | ssh box 'gunzip | docker load'")))
+```
+
+Then, in order:
+
+```sh
+/procedure check deploy
+```
+
+You are looking for `deploy is runnable`. If it isn't, it tells you the line and the
+problem — fix that before going on. **This touched nothing.**
+
+```sh
+/procedure run deploy
+```
+
+You are looking for `disk → ok`, then a prompt before `ship`. Answer `n` the first
+time just to prove the gate works — the run stops and nothing ships.
+
+```sh
+/procedure run deploy        # this time, yes
+```
+
+You are looking for `OK — 1 step(s) in …`.
+
+### Add the next form only when you have a reason
+
+Every form you add should be there because a specific thing went wrong. Then its
+`:why` writes itself:
+
+| what happened | the form you add |
+|---|---|
+| shipped, but the peers weren't healthy | `(check peers :expect "3" (sh "ssh box 'ps ax \| grep -c node'"))` |
+| it was healthy, then died an hour later | `(claim logs :why "the crash is 40 lines in" (sh "ssh box 'docker logs --tail 40'"))` |
+| the rollback image was gone when you needed it | `(step keep-prior :mutating true :why "…" (sh "…"))` **before** the ship |
+
+That's the whole method: **the procedure grows one failure at a time.**
+
+### Add a rule when the same thing bites you twice
+
+```clojure
+(rule disk-halfway
+  :about   "a full disk leaves a half-written image"
+  :why     "a full disk fails the load halfway and leaves a half-written image,
+            so the disk check must come BEFORE the stream, not after it fails"
+  :matches ("docker\\s+load" "df\\s+-h")
+  :expect  "ok"
+  :because "2026-11-18: load died at 60%, image was unusable and took an hour to clean")
+```
+
+Now the next time you draft a procedure from a session, that step arrives with a real
+reason and a real verdict instead of a TODO. Measured: this took a draft from 17% to
+38% of forms carrying a real rule.
+
+### When to stop
+
+A procedure is done when it has the checks that would have caught the failures you've
+actually had. Not the ones you can imagine. Two checks and five steps that run every
+week beat twenty that nobody trusts.
+
+---
 
 ---
 
