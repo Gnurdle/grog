@@ -28,13 +28,14 @@
   it did not."
   (:require [clojure.string :as str]
             [grog.procedure-history :as history]
-            [grog.teach :as teach]))
+            [grog.teach :as teach]
+            [grog.teach.rules :as rules]))
 
 ;; ---------------------------------------------------------------------------
 ;; reading the store — the half no other tool has
 ;; ---------------------------------------------------------------------------
 
-(defn- store-entries
+(defn store-entries
   "Every key/value in the project's store — the raw material for a step's `:why`.
 
   Read directly (not through the MCP memory tool) because drafting must work in a
@@ -213,7 +214,11 @@
   [labelled-session opts]
   (let [id (or (:id opts) "drafted")
         session-id (or (:session-id opts) "?")
-        entries (or (:entries opts) [])
+        ;; BOTH sources, in precedence order: the digest (explicit triggers) then
+        ;; the store (keyword overlap). `:store? false` gives a digest-only draft,
+        ;; which is what a project that keeps a digest wants — the blob path is a
+        ;; fallback for a project that only has memory entries.
+        entries (if (false? (:store? opts)) [] (or (:entries opts) (store-entries)))
         keepers (->> labelled-session
                      (filter #(contains? #{:step :check} (:label %)))
                      ;; A call that is, say, `skill {}` yields an EMPTY command: it
@@ -223,21 +228,44 @@
                      (filter #(seq (str/trim (str (or (get-in % [:args :command])
                                                       (get-in % [:args :path]) ""))))))
         named (unique-names keepers)
+        ;; A RULE DIGEST OUTRANKS THE STORE. A digest rule declares its own
+        ;; triggers, so a hit is evidence; the store is two 5,000-char blobs where
+        ;; any three words match somewhere. When the digest has a rule, use it and do
+        ;; not consult the blobs at all — mixing them lets a blob hit override an
+        ;; explicit trigger, which is backwards.
+        rules (or (:rules opts) [])
+        why-of-form (fn [cmd]
+                      (if-let [r (rules/match rules cmd)]
+                        (str (:why r) "  [rule: " (:about r) "]")
+                        (why-of (match-rule entries cmd) cmd session-id)))
+        expect-of (fn [cmd]
+                    (some-> (rules/match rules cmd) :expect))
         forms (for [c named
                     :let [cmd (unquote-cmd (or (get-in c [:args :command])
-                                               (get-in c [:args :path])))]]
+                                               (get-in c [:args :path])))
+                          exp (expect-of cmd)]]
                 (if (= :step (:label c))
-                  {:kind :step :name (:name c) :why (why-of (match-rule entries cmd) cmd session-id)
+                  {:kind :step :name (:name c) :why (why-of-form cmd)
                    :mutating true :cmd cmd}
-                  {:kind :check :name (:name c) :why (why-of (match-rule entries cmd) cmd session-id)
-                   :cmd cmd}))
-        matched (count (filter #(match-rule entries (:cmd %)) forms))
+                  ;; A digest rule with an :expect is the ONLY way a drafted
+                  ;; observation can be a `check`: the human said what the output
+                  ;; must contain, so it can fail. Otherwise it stays a `claim`.
+                  (if exp
+                    {:kind :check :name (:name c) :why (why-of-form cmd)
+                     :expect exp :cmd cmd}
+                    {:kind :claim :name (:name c) :why (why-of-form cmd) :cmd cmd})))
+        why-digest (count (filter #(rules/match rules (:cmd %)) forms))
+        why-store (count (filter #(and (not (rules/match rules (:cmd %)))
+                                      (match-rule entries (:cmd %)))
+                                forms))
+        why-todo (- (count forms) why-digest why-store)
         edn-text
         (str ";; DRAFTED by grog.teach from session " session-id "\n"
              ";;\n"
-             ";; NOT a finished procedure. Every :why below came from the memory store or\n"
-             ";; is an explicit TODO, and NO :expect verdicts were inferred — a check with\n"
-             ";; no verdict passes on any output, which is not a check at all. Run\n"
+             ";; NOT a finished procedure. Every :why below came from the project's\n"
+             ";; rules.edn or its memory store, or is an explicit TODO. A `claim` is\n"
+             ";; REPORTED and never blocks; a `check` gates the run and is emitted only\n"
+             ";; where the project's digest supplied the verdict. Run\n"
              ";; `procedure op=check` before `run`, and edit before trusting it.\n"
              ";;\n"
              ";; Provenance is :agent. A human-written procedure keeps :human, and this\n"
@@ -248,11 +276,22 @@
              "  :provenance :agent\n\n"
              (str/join "\n\n"
                        (for [f forms]
-                         (if (= :step (:kind f))
+                         (case (:kind f)
+                           :step
                            (str "  (step " (:name f) "\n"
                                 "    :why " (pr-str (:why f)) "\n"
                                 "    :mutating true\n"
                                 "    (sh " (pr-str (:cmd f)) "))")
+
+                           :check
+                           (str "  (check " (:name f) "\n"
+                                "    :why " (pr-str (:why f)) "\n"
+                                "    :expect " (pr-str (:expect f)) "\n"
+                                "    (sh " (pr-str (:cmd f)) "))")
+
+                           ;; a claim: an observation with no verdict, so it can
+                           ;; never fail. That is the honest form for something
+                           ;; the drafter could not judge.
                            (str "  (claim " (:name f) "\n"
                                 "    :why " (pr-str (:why f)) "\n"
                                 "    (sh " (pr-str (:cmd f)) "))"))))
@@ -262,6 +301,8 @@
      :edn edn-text
      :report {:steps (count (filter #(= :step (:kind %)) forms))
               :checks (count (filter #(= :check (:kind %)) forms))
-              :why-from-store matched
-              :why-todo (- (count forms) matched)
+              :claims (count (filter #(= :claim (:kind %)) forms))
+              :why-from-digest why-digest
+              :why-from-store why-store
+              :why-todo why-todo
               :dropped (- (count labelled-session) (count keepers))}}))

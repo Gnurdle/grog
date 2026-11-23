@@ -105,8 +105,13 @@
   (check! "the steps are steps" (get-in d [:report :steps]) (count (:steps proc)))
   (check! "the observations are CLAIMS (they cannot gate without a verdict)"
           0 (count (:checks proc)))
+  ;; This test passes NO digest, so nothing can supply a verdict and there are no
+  ;; checks — the report now carries :checks and :claims separately, and asserting
+  ;; the wrong key made this fail while the behaviour was right.
   (check! "…and there are as many claims as the report said"
-          (get-in d [:report :checks]) (count (:claims proc)))
+          (get-in d [:report :claims]) (count (:claims proc)))
+  (check! "…with no digest, no observation became a check"
+          0 (get-in d [:report :checks]))
   (check-true! "the draft has steps" (pos? (count (:steps proc)))))
 
 ;; ---------------------------------------------------------------------------

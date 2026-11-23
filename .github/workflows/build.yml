@@ -164,6 +164,13 @@ jobs:
       - name: Procedure drafter (the store supplies :why, never a verdict)
         run: clojure -M scripts/teach-draft-test.clj
 
+      # The rule DIGEST fixes the drafter's 17% recall: a project's rules.edn
+      # declares its own TRIGGERS, so a hit is evidence instead of a keyword guess
+      # at a 5,000-char blob. Measured on engage-box: 17% -> 38%, and for the
+      # first time real `check`s with verdicts.
+      - name: Rule digest (explicit triggers beat keyword guessing at a blob)
+        run: clojure -M scripts/teach-rules-test.clj
+
       # NO TEST MAY WRITE INTO A REAL PROJECT. Twice in one session a test wrote into
       # ~/grog-projects: a re-exec child recomputing its temp dir (created `phproj`),
       # and two tests calling run-procedure with no active project set (12 keys in

@@ -1,0 +1,76 @@
+;;======================================================================+
+;;  rules.edn — a project's RULE DIGEST: what the system does that will bite you.
+;;
+;;  This file exists because of a measured result. Drafting a procedure from a
+;;  session recovered 12 of 12 commands but only 17% of the `:why` reasoning, even
+;;  with the project's memory store available. The reason was not a bug in the
+;;  matcher: the store held two 5,000-character JSON blobs, and ANY three words from
+;;  a command appear somewhere in a blob that size. A haystack cannot be a lookup
+;;  key.
+;;
+;;  A digest is the missing index: ONE rule per form, each with the TRIGGERS that
+;;  say which commands it is about. It is short on purpose — if a rule cannot be
+;;  stated in a sentence with three or four trigger patterns, it is not a rule yet,
+;;  it is a transcript.
+;;
+;;  THE FORMAT, and it is the same idea as a procedure: the form head IS the type.
+;;
+;;    (rule <id>
+;;      :about  "one line — the row a human scans"
+;;      :why    "the reason, in the words you would want quoted in a procedure"
+;;      :matches ("regex" "regex")     ; what makes a command THIS rule's business
+;;      :because "what went wrong, dated — evidence, not a preference"
+;;      :expect "3")                   ; OPTIONAL: a verdict, when it is knowable
+;;
+;;  `:matches` IS THE WHOLE POINT. They are regexes matched against the COMMAND
+;;  TEXT, not keywords matched against the rule. That inverts the old problem: the
+;;  rule says what it is about, instead of the matcher hoping a blob contains the
+;;  right words. A rule with no `:matches` is a note to self and the loader will
+;;  refuse it — a rule that cannot be triggered is a rule that will never fire.
+;;
+;;  `:expect` is OPTIONAL and usually ABSENT. The drafter must never invent a
+;;  verdict; when a human writes one here, the drafter MAY use it, and then the
+;;  form is emitted as a `check` (it can fail) rather than a `claim`.
+;;
+;;  WHERE IT LIVES: `~/grog-projects/<proj>/rules.edn`, beside `procedures/`.
+;;  A project with no digest is fine — every `:why` becomes a TODO, which is the
+;;  honest outcome and what happened before this file existed.
+;;======================================================================+
+{:meta/validators
+ {:string        [:fn (fn [x] (string? x))]
+  :non-blank     [:fn (fn [x] (and (string? x) (not (clojure.string/blank? x))))]
+  :regex-list    [:fn (fn [x] (and (sequential? x) (seq x) (every? string? x)))]
+
+  ;; A regex must COMPILE. A trigger that does not compile is a rule that silently
+  ;; never fires, which looks exactly like a rule with nothing to say.
+  :compilable    [:fn (fn [x]
+                        (and (sequential? x) (seq x)
+                             (every? (fn [p]
+                                       (try (re-pattern p) true
+                                            (catch Exception _ false)))
+                                     x)))]
+
+  :form          [:fn (fn [x] (and (seq? x) (symbol? (first x))))]}
+
+ :forms
+ {rule
+  {:docstring
+   "One rule: what the system does that will bite you, and what triggers it.
+    (rule <id> :about \"…\" :why \"…\" :matches (\"…\") [:because \"…\"] [:expect \"…\"])"
+
+   :positional [{:name :id :validator :symbol
+                 :help "the rule's name — it must be unique in the digest"}]
+
+   :attrs
+   {:about   {:validator :non-blank :required true
+              :help "one line, the row a human scans in a listing"}
+    :why     {:validator :non-blank :required true
+              :help "the reason, in the words you want quoted verbatim in a procedure's :why"}
+    :matches {:validator :compilable :required true
+              :help "regexes matched against the COMMAND. At least one; a rule that cannot fire is not a rule"}
+    :because {:validator :string
+              :help "the dated incident that earned the rule — evidence, not a preference"}
+    :expect  {:validator :string
+              :help "OPTIONAL verdict. Only when it is genuinely knowable; the drafter emits a `check` instead of a `claim` when you supply one"}}
+
+   :body ()}}}
