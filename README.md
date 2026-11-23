@@ -88,6 +88,7 @@ audience so nobody has to read everything.
 | Enable the grog MCP servers inside an external MCP host (e.g. ECA in VS Code) | [`eca-users-guide.md`](eca-users-guide.md) |
 | Configure grog (config, secrets, providers) | [`USERS-GUIDE.md`](USERS-GUIDE.md) |
 | Build a reusable skill | [`skills/SKILL-TEMPLATE.md`](skills/SKILL-TEMPLATE.md) |
+| **Run a job again with no model** | **[`doc/procedures-guide.md`](doc/procedures-guide.md)** |
 | Know the agent's rules of behavior | [`SOUL.md`](SOUL.md) |
 | Understand the internals / session history | [`state.md`](state.md) |
 

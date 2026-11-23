@@ -331,7 +331,13 @@
                        (seq? x) (doseq [y x] (scan y))
                        (coll? x) (doseq [y x] (scan y))))]
       (doseq [f (concat (:checks proc) (:claims proc) (:steps proc))] (scan f))
-      (doseq [n @refs :when (not (contains? declared n))]
+      (doseq [n @refs
+              :when (and (not (contains? declared n))
+                         ;; `__step` is SUPPLIED BY THE RUNNER for a check with
+                         ;; `:each` — not by an input. Without this exemption
+                         ;; every `:each` check is reported invalid, so a
+                         ;; documented feature could not be used at all.
+                         (not= "__step" n))]
         (add! "uses ${" n "} but no (input " n " …) declares it")))
     (doseq [[id n] (frequencies (keep :id (concat (:checks proc) (:claims proc) (:steps proc))))]
       (when (> n 1) (add! "the id " (pr-str id) " appears " n " times")))
@@ -373,18 +379,35 @@
             [(name k) (str v)]))))
 
 (defn merge-inputs
-  "Apply caller-supplied inputs over the defaults, REFUSING an undeclared name.
+  "Apply caller-supplied inputs over the defaults, REFUSING an undeclared name and
+  REFUSING a missing `:required` one.
 
-  A typo'd `--set tagg=…` silently leaving the default in place is how a deploy
-  ships yesterday's tag and reports success."
+  Two silent failures are prevented here, and both ship the wrong thing:
+
+    * a typo'd `tagg=…` leaving the default in place is how a deploy ships
+      yesterday's tag and reports success;
+    * a `:required` input with nothing supplied became the EMPTY STRING, so
+      `${tag}` substituted to nothing and `docker save image:` is a plausible-looking
+      command that fails deep inside — or worse, on a `rm -rf ${dir}/`, does not.
+      The format says `:required` is 'prompt on stdin when not given'; a caller with
+      no way to prompt must SAY SO rather than substitute a blank."
   [proc supplied]
   (let [declared (set (map (fn [i] (name (:id i))) (:inputs proc)))
-        unknown (remove declared (keys supplied))]
+        unknown (remove declared (keys supplied))
+        missing (->> (:inputs proc)
+                     (filter #(and (:required (:attrs %))
+                                   (not (contains? supplied (name (:id %))))
+                                   (not (contains? (:attrs %) :default))))
+                     (map #(name (:id %))))]
     (when (seq unknown)
       (throw (ex-info (str "unknown input(s): " (str/join ", " (sort unknown))
                            "; this procedure declares: "
                            (str/join ", " (sort declared)))
                       {:unknown (vec unknown) :declared (vec (sort declared))})))
+    (when (seq missing)
+      (throw (ex-info (str "missing required input(s): " (str/join ", " (sort missing))
+                           " — pass " (str/join " " (map #(str % "=…") (sort missing))))
+                      {:missing (vec (sort missing))})))
     (merge (substitution-vars proc)
            (into {} (map (fn [[k v]] [(name k) (str v)]) supplied)))))
 

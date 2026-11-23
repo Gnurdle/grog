@@ -76,7 +76,11 @@
     :expect   {:validator :string :help "the output must CONTAIN this"}
     :not-expect {:validator :string :help "the output must NOT contain this"}
     :timeout  {:validator :pos-int :help "hard kill (ms); a killed check has NOT passed"}
-    :each     {:validator :string :help "re-run this check once per matching step id prefix"}}
+    ;; :each takes a step-id PREFIX. Accept a symbol or a string: the runner
+    ;; stringifies it, so `:each ship` (the natural thing to write) must not be
+    ;; refused just because the validator said :string.
+    :each     {:validator :symbol-or-string
+               :help "re-run this check once per matching step id prefix"}}
    :body (sh)}
 
   claim

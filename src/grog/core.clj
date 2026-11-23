@@ -18,6 +18,8 @@
             [grog.mcp :as mcp]
             [grog.mcp-store :as mcp-store]
             [grog.models :as models]
+            [grog.procedures :as procedures]
+            [grog.procedure-history :as history]
             [grog.projects :as projects]
             [grog.providers :as providers]
             [grog.project-dialog :as project-dialog]
@@ -899,6 +901,148 @@
     (println "Goodbye — state saved to grog/restore-on-start.")
     ::quit))
 
+(defn- procedure-dir-for-active
+  "The active project's `procedures/` directory, or nil when there is no project."
+  []
+  (some-> (projects/project-dir-for-active) procedures/procedures-dir))
+
+(defn- handle-procedure-command!
+  "`/procedure [list | check <id> | run <id> [k=v…]]`.
+
+  THE COMMAND EXISTS BECAUSE THE TOOL IS NOT ENOUGH. A procedure is the one thing in
+  grog meant to run with NO model — a standing job, an overnight deploy — so it must
+  be runnable by a human without a conversation. Before this, `procedure` was a
+  model-only tool: you could not list, check or run one from the prompt, which made
+  the whole feature unreachable unless a model decided to use it.
+
+  `check` before `run` is not ceremony: it is the only way to learn that a
+  procedure's own inputs, `:when` targets and `(sh …)` forms are sound WITHOUT
+  touching the systems it mutates.
+
+  `run` asks before a `:mutating` step, one at a time, because a procedure is a
+  bundle of shell commands and one blanket yes is not consent."
+  [line]
+  (when-let [[_ rest] (re-matches #"(?i)^/procedure(?:\s+(.*))?$" (str/trim line))]
+    (let [r (str/trim (or rest ""))
+          dir (procedure-dir-for-active)]
+      (cond
+        (nil? dir) (println "No active project — a procedure belongs to a project. /project <name>")
+
+        (str/blank? r)
+        (do (println "/procedure list                    — the project's procedures")
+            (println "/procedure check <id>              — validate, run NOTHING")
+            (println "/procedure run <id> [k=v …]         — run; asks before each :mutating step")
+            (println "/procedure run <id> yes=1           — approve ALL :mutating steps (be sure)")
+            (println "/procedure run <id> from=3          — resume at step 3 after a failure"))
+
+        (re-matches #"(?i)^list$" r)
+        (let [rows (procedures/list-procedures dir)]
+          (if (empty? rows)
+            (println "No procedures in" (str dir) "— a procedure is a <name>.edn file there.")
+            (doseq [row rows]
+              (cond
+                (:error row) (println (format "%-20s BROKEN: %s" (:id row) (:error row)))
+                :else (let [p (try (procedures/load-procedure dir (:id row))
+                                   (catch Throwable _ nil))
+                            probs (when p (try (procedures/check-procedure p (:id row))
+                                               (catch Throwable _ nil)))]
+                        (if (seq probs)
+                          (println (format "%-20s INVALID (%d) — /procedure check %s"
+                                           (:id row) (count probs) (:id row)))
+                          (println (format "%-20s %s  [%d check(s), %d step(s)]  %s"
+                                           (:id row) (or (:about row) "")
+                                           (:checks row) (:steps row)
+                                           (or (history/summarize-last (:id row)) "never run")))))))))
+
+        (re-matches #"(?i)^check\s+\S+$" r)
+        (let [id (str/trim (subs r 5))
+              proc (procedures/load-procedure dir id)]
+          (if-not proc
+            (println "No such procedure:" (pr-str id) "— /procedure list")
+            (let [probs (procedures/check-procedure proc id)]
+              (if (empty? probs)
+                (println id "is runnable:" (or (:about proc) "")
+                         (str "(" (count (:inputs proc)) " input(s), "
+                              (count (:checks proc)) " check(s), "
+                              (count (:steps proc)) " step(s))"))
+                (do (println id "will NOT run —" (count probs) "problem(s):")
+                    (doseq [p probs] (println "  " p)))))))
+
+        (re-matches #"(?i)^run\s+\S+.*$" r)
+        ;; NOT `args` — grog.core defines `args` as a FUNCTION (the parsed CLI
+        ;; args), so binding a local `args` shadows it and every later call throws
+        ;; ClassCastException. A name in this namespace is not free.
+        (let [parts (str/split (subs r 4) #"\s+")
+              id (first parts)
+              ;; `(clojure.core/vec …)` EXPLICITLY: something in this namespace's
+              ;; refer-clojure/`:use` makes bare `vec` a String here, and a
+              ;; ClassCastException naming String is how that shows up.
+              extra (clojure.core/vec (clojure.core/rest parts))
+              proc (procedures/load-procedure dir id)]
+          (if-not proc
+            (println "No such procedure:" (pr-str id) "— /procedure list")
+            (let [probs (try (procedures/check-procedure proc id) (catch Throwable _ nil))]
+              (if (seq probs)
+                (println id "will NOT run —" (count probs)
+                         "problem(s). /procedure check" id)
+                (let [inputs (into {} (for [a extra
+                                            :when (re-matches #"[A-Za-z0-9_-]+=.*" a)
+                                            :let [[k v] (str/split a #"=" 2)]]
+                                        [k v]))
+                      yes? (contains? (set extra) "yes=1")
+                      from (some->> extra
+                                    (keep #(second (re-matches #"from=(\d+)" %)))
+                                    first str parse-long)
+                      ;; ASK, step by step, in the terminal. A procedure is
+                      ;; unattended by definition, so the approval must be an
+                      ;; explicit act per step — not one word for fifteen.
+                      ;; A :required input with nothing passed PROMPTS, which is
+                      ;; what the format promises. Substituting a blank is how
+                      ;; `rm -rf ${dir}/` becomes `rm -rf /` — a plausible
+                      ;; command that does something catastrophic.
+                      inputs (reduce (fn [acc i]
+                                       (let [k (name (:id i))
+                                             a (:attrs i)]
+                                         (if (and (:required a)
+                                                  (contains? acc k))
+                                           acc
+                                           (if (and (:required a)
+                                                    (not (contains? a :default)))
+                                             (do (print (str "      " k " — " (or (:desc a) "") " "))
+                                                 (flush)
+                                                 (let [v (str/trim (or (read-line) ""))]
+                                                   (if (empty? v) acc (assoc acc k v))))
+                                             acc))))
+                                     inputs
+                                     (:inputs proc))
+                      res (procedures/run-procedure
+                            proc {:inputs inputs
+                                  :yes? yes?
+                                  :from from
+                                  :emit (fn [e]
+                                          (when-let [t (not-empty (str (:text e)))]
+                                            (println t))
+                                          (when-let [o (not-empty (str (:out e)))]
+                                            (doseq [l (str/split-lines o)]
+                                              (println "        " l))))
+                                  :approve (fn [step]
+                                             (print (str "      about to run " (:id step)
+                                                         " — this MUTATES. Run it? [y/N] "))
+                                             (flush)
+                                             (let [a (str/trim (or (read-line) ""))]
+                                               (boolean (re-matches #"(?i)y(es)?" a))))})]
+                  (println)
+                  (case (:status res)
+                    :refused (println "REFUSED — a check failed, so nothing ran.")
+                    :failed (println "FAILED at step" (str (:stopped-at res))
+                                     "— fix it, then: /procedure run" id
+                                     (str "from=" (:resume-from res)))
+                    :ok (println "OK —" (:ran res) "step(s) in" (:duration-ms res) "ms")
+                    (println (str (:status res)))))))))
+
+        :else
+        (println "Unknown /procedure argument. /procedure for help")))))
+
 (defn route-slash-command!
   "Route a chat line that is a slash command (or quit/exit) to its handler,
   printing any output to `*out*` (the caller should bind it to the GUI pane).
@@ -940,6 +1084,7 @@
       (handle-shell-command! line)  ::handled
       (handle-project-command! line) ::handled
       (handle-jobs-command! line)   ::handled
+      (handle-procedure-command! line) ::handled
       (handle-tasks-command! line)  ::handled
       (handle-chron-command! line)  ::handled
       (handle-mcp-command! line)    ::handled
