@@ -452,6 +452,51 @@
                (check! "the reason names the field that is missing"
                        true (boolean (re-find #"NAME" (:choice-msg (sub)))))))
 
+      ;; A RENAME is an EDIT of one row, so the form must say WHICH row it started
+      ;; as. Without it the spine has no way to tell "rename `strata` to `desk`"
+      ;; from "save a second row called `desk`", and it would leave the old name in
+      ;; the file — the reported "I renamed it and the old name is still there":
+      ;; a duplicate row in the list, `/model <old name>` still picking it, and the
+      ;; status line naming whichever of the two sorts first.
+      (.then (fn [_]
+               (println "\nrenaming a row sends the row it started as:")
+               (reset! sent [])
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1"
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}
+                  :dialog :models :choice-edit "strata" :choice-name "desk"
+                  :choice-url "http://localhost:8080/v1" :choice-model "qwen3-32b"}])
+               (rf/dispatch-sync [:choice-save])
+               (settle)))
+      (.then (fn [_]
+               (check! "the write carries the row it STARTED as"
+                       {:name "desk" :url "http://localhost:8080/v1"
+                        :model "qwen3-32b" :renamed-from "strata"}
+                       (second (first (filter #(= "save-choice" (first %)) @sent))))
+               (check! "the status line says it was a RENAME, and what it was"
+                       true (boolean (re-find #"renamed.*desk.*was strata"
+                                              (:text (last (transcript))))))))
+
+      ;; …while saving with the name UNTOUCHED is a plain replace, and adds no
+      ;; `renamed-from` (which would retire a row the user did not rename).
+      (.then (fn [_]
+               (println "\nsaving without touching the name is not a rename:")
+               (reset! sent [])
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1"
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}
+                  :dialog :models :choice-edit "strata" :choice-name "STRATA "
+                  :choice-url "http://localhost:8081/v1" :choice-model "qwen3-32b"}])
+               (rf/dispatch-sync [:choice-save])
+               (settle)))
+      (.then (fn [_]
+               (check! "no renamed-from is sent when the name is only re-cased"
+                       {:name "STRATA " :url "http://localhost:8081/v1"
+                        :model "qwen3-32b"}
+                       (second (first (filter #(= "save-choice" (first %)) @sent))))))
+
       ;; A validation failure from the spine (a bad URL, an id with a space in it)
       ;; must appear BESIDE THE FIELDS, and must not blow away the half-typed form
       ;; the user still has to fix.

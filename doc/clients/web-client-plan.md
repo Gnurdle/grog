@@ -104,7 +104,12 @@ role colours while the shell keeps the slate/Tailwind skin.
   broadcast, so a slow network can never block the request loop or the dialog.
   The picked model's **source travels with it** on `set-model`, so an OpenRouter
   catalog id is never misread as a native provider of the same name
-  (`deepseek/x` → `openrouter/deepseek/x`).
+  (`deepseek/x` → `openrouter/deepseek/x`). **Renaming** a named model is an edit
+  of that row: the dialog sends `:renamed-from` with the save, so the old name is
+  retired (`:llm :choices`, and the legacy `:llm :profiles` key it came from)
+  instead of leaving a duplicate, and the spine republishes `model` so the live
+  tabs' toolbar and status line say the new name at once — a session's name is
+  derived from its `[url model]`, never a stale copy on the record.
 - **Usage**: per-turn and per-session tokens/cost folded from ECA `usage` content.
 
 ### 3.4 Dialogs

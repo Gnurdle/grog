@@ -42,6 +42,10 @@
 
 (def ^:private answer-timeout-ms 600000)   ; 10 minutes, then reject — never wedge
 
+;; Defined far below (it walks the whole live-session registry), but the session's
+;; `/model rm` handler up here also has to tell the live tabs a name is gone.
+(declare refresh-model-labels!)
+
 (defn- dbg! [& xs]
   (.println System/err (str "[grog-debug] " (apply str (interpose " " (map str xs))))))
 
@@ -240,6 +244,34 @@
      :label label
      :choice (try (models/choice-for url (:model r)) (catch Throwable _ nil))
      :text (str "model: " label)}))
+
+(defn- choice-of
+  "The NAME the user gave the `[url model]` a snapshot runs, or nil.
+
+  Read at the EDGE (this is what `session` and `sessions` report), not stored on
+  the session, because a name is a fact about the CONFIG: rename a row and every
+  session already running it has a new name without anything being told. Deriving
+  here is what makes `session` honest right after a rename, even for a client that
+  has not painted the pushed `model` event yet.
+
+  A snapshot with no ENDPOINT (url) or no model id has nothing to match, and
+  matching on the url alone would claim a name for a pair the user never saved.
+  Never throws."
+  [snapshot]
+  (let [u (some-> (:url snapshot) str str/trim not-empty)
+        m (some-> (:model snapshot) str str/trim not-empty)]
+    (when (and u m)
+      (try (models/choice-for u m) (catch Throwable _ nil)))))
+
+(defn- snapshot+
+  "A session snapshot with the model NAME derived — what every client reads.
+
+  `chat/snapshot` is the observability map and knows nothing about named rows;
+  a NAME is a config fact (see `choice-of`), so it is added here, at the one
+  place a snapshot leaves this adapter. `:choice` is nil when the pair is
+  unnamed, which is the ordinary case for a model tried from recents."
+  [snapshot]
+  (assoc snapshot :choice (choice-of snapshot)))
 
 (defn- session-llm
   "The transport a turn must ACTUALLY call, taken from the SESSION's own state —
@@ -1099,6 +1131,11 @@
               (if-let [name (second toks)]
                 (try
                   (models/remove-choice! name)
+                  ;; removing a NAME leaves the sessions running that pair with no
+                  ;; name (they keep the model and the endpoint), so the tabs that
+                  ;; were showing it have to be told — the server does the same
+                  ;; for `remove-choice` (see `refresh-model-labels!`)
+                  (refresh-model-labels!)
                   (line! state (str "removed model choice " (models/choice-name name)))
                   (catch Throwable e (line! state (.getMessage e))))
                 (line! state "usage: /model rm <name>"))
@@ -1232,9 +1269,9 @@
   ;; against the writing process — see `session-store/observed-state`).
   (sessions [_]
     (let [live (into {} (map (fn [[id s]]
-                               (let [snap (chat/snapshot (:state s))]
+                               (let [snap (snapshot+ (chat/snapshot (:state s)))]
                                  [id (cond-> (select-keys snap [:model :model-label :provider
-                                                                :trust :usage])
+                                                                :choice :trust :usage])
                                        true       (assoc :id id
                                                          :project (:project s)
                                                          :state (name ((:record-status s)))
@@ -1254,9 +1291,13 @@
 
   (session [_ id]
     (if-let [s (get @!sessions id)]
-      (assoc (chat/snapshot (:state s)) :id id :state (name ((:record-status s))))
+      (assoc (snapshot+ (chat/snapshot (:state s))) :id id :state (name ((:record-status s))))
       (when-let [rec (session-store/find-record id)]
-        (session-store/summarize rec false))))
+        (let [sum (session-store/summarize rec false)]
+          ;; A PARKED record carries the model it parked with, so a rename must be
+          ;; visible on it too — otherwise the sessions list shows the old name
+          ;; for every session that is asleep, which is most of them.
+          (assoc sum :choice (choice-of sum))))))
 
   ;; the conversation of a session that is NOT awake — what a fresh client needs
   ;; to paint a tab it just attached to (an asleep session cannot be
@@ -1345,6 +1386,51 @@
   "Install this adapter as the active `grog.client` implementation."
   []
   (client/set-impl! (->LoopClient)))
+
+(defn refresh-model-labels!
+  "Re-derive every live session's model NAME and push it, returning how many
+  sessions were told.
+
+  A model's name is DERIVED, not stored: it is the row the user named that
+  matches the `[url model]` a session runs (`models/choice-for`). That is the
+  right shape (one reader, so nothing can go stale), but it means a rename is
+  invisible to a RUNNING tab — the name was read when the tab opened, so the
+  toolbar and the status line keep showing the old one. The reported bug,
+  \"if I edit a model, and change its name, it doesn't update things with the new
+  name\", is exactly that: the list says the new name, the tab still says the old.
+
+  So a rename (`save-choice`) and a `remove-choice` republish the `model` event
+  the session already understands, carrying the freshly derived `:choice`. Nothing
+  else moves: the id, the endpoint, the provider and the running turn are all
+  unchanged, because renaming a row renames it; it does not re-point a session.
+  A session that is ASLEEP needs nothing: it is not live, and its name is derived
+  again when it wakes."
+  []
+  (let [n (count (filter (fn [[_ s]]
+                           (try
+                             (let [st (:state s)
+                                   snap (chat/snapshot st)
+                                   url (some-> (:url snap) str str/trim not-empty)
+                                   mid (some-> (:model snap) str str/trim not-empty)]
+                               ;; a session with NO model (a fresh one before its
+                               ;; first pick) has no name to re-derive, and
+                               ;; publishing an empty `model` event would only
+                               ;; overwrite what the tab already shows with nothing
+                               (when mid
+                                 (chat/publish! st {:type :model
+                                                    :value (:model snap)
+                                                    :choice (when url
+                                                              (models/choice-for url mid))
+                                                    :label (or (:model-label snap) "")
+                                                    :provider (or (:provider snap) "")
+                                                    :url (or url "")}))
+                               (boolean mid))
+                             (catch Throwable e
+                               (sdbg! (:state s) "refresh model label failed:"
+                                       (.getMessage e))
+                               false)))
+                         @!sessions))]
+    (long n)))
 
 (defn live?
   "Is `id` an AWAKE session in this process? The question `revive!` needs to ask

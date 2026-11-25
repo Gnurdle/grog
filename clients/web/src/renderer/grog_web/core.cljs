@@ -673,6 +673,10 @@
                        :model-label (:model-label snap)
                        :provider (:provider snap)
                        :url (:url snap)
+                       ;; the NAME the user gave that url+model pair. The spine
+                       ;; DERIVES it on every snapshot (see `loop/snapshot+`), so
+                       ;; a rename is already correct here and no push is needed.
+                       :model-choice (:choice snap)
                        :trust (boolean (:trust snap))
                        :running? (boolean (:running? snap))
                        ;; THE CONVERSATION'S RUNNING TOTAL COMES WITH THE SNAPSHOT.
@@ -1342,7 +1346,16 @@
 
 (rf/reg-event-fx :choice-save
   "Save the form. ONE call, THREE fields — name, URL (port included, because it
-  is part of the URL the user typed) and model id.
+  is part of the URL the user typed) and model id — plus the row this edit
+  STARTED as, when it is an edit and the name changed.
+
+  `:renamed-from` is what makes a rename an EDIT rather than a second row: the
+  spine retires the old name in the same write (see `models/save-choice!`). Without
+  it, editing `workstation` to `desk` left BOTH rows in grog.edn with the same url
+  and model id, so the list showed a duplicate, `/model workstation` still picked
+  the row the user had just renamed away from, and the status line kept the old
+  name — which is only some of the \"it doesn't use the new name\" report: the spine
+  also REPUBLISHES it to the live tabs.
 
   On a validation failure the spine's message goes into `:choice-msg`, i.e. into
   the form itself; the list is NOT re-read, because the file did not change and
@@ -1350,21 +1363,30 @@
   (fn [{:keys [db]} _]
     (let [editing (:choice-edit db)
           new? (= "new" editing)
-          nm (if new? (:choice-name db) (or (:choice-name db) editing))]
+          nm (if new? (:choice-name db) (or (:choice-name db) editing))
+          ;; the row this form was OPENED on — nil for a new row, and nil when
+          ;; the name was not touched, which is the ordinary replace by name
+          was (when-not new?
+                (let [w (some-> db :choice-edit str str/trim str/lower-case not-empty)
+                      n (some-> nm str str/trim str/lower-case not-empty)]
+                  (when (and w n (not= w n)) w)))]
       (if (and new? (str/blank? (str nm)))
         ;; the message is shown in the form, not the status line: the field the
         ;; user has to fix is right there on screen
         {:db (assoc db :choice-msg "give it a NAME — that is what you pick a model with (/model <name>)")}
         (do
           (-> (.call js/window.grogAPI "save-choice"
-                     (clj->js {:name nm :url (:choice-url db) :model (:choice-model db)}))
+                     (clj->js (cond-> {:name nm :url (:choice-url db) :model (:choice-model db)}
+                                 was (assoc :renamed-from was))))
               (.then (fn [_]
                        ;; landed: the form closes, the list re-reads, and the
                        ;; status line says what happened
                        (rf/dispatch [:choice-cancel])
                        (rf/dispatch [:choices-load])
                        (rf/dispatch [:status-line nil
-                                     (str "[grog] saved model " (str/lower-case (str nm))
+                                     (str "[grog] " (if was "renamed" "saved")
+                                          " model " (str/lower-case (str nm))
+                                          (when was (str " (was " was ")"))
                                           " — pick it with /model " (str/lower-case (str nm)))])))
               (.catch (fn [e] (rf/dispatch [:choice-msg (.-message e)]))))
           {:db (assoc db :choice-busy? true)})))))
@@ -2183,6 +2205,10 @@
                               :model-label (:model-label snap)
                               :provider (:provider snap)
                               :url (:url snap)
+                              ;; see `:open-ok`: the spine derives the name on
+                              ;; the snapshot, so a parked tab restored after a
+                              ;; rename already reads the new one
+                              :model-choice (:choice snap)
                               :status (or (:state snap) (:status snap) "parked")
                               :trust (boolean (:trust snap))
                               ;; ASLEEP. Not "running?", not connected — the tab is

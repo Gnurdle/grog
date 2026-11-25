@@ -195,6 +195,37 @@
      (or (and cfg (or (:url cfg) (:token cfg) (:token-file cfg)))
          (.exists inst-file)))))
 
+(defn homeassistant-config-path
+  "Path to the **user-maintained** grog-homeassistant config (EDN), in the grog
+  config home. Edit it directly — the token is NOT here; it lives in the OS
+  keyring and is only ever NAMED (`:token-secret`)."
+  ^String []
+  (str (config/ensure-config-dir!) "/homeassistant.edn"))
+
+(defn- read-homeassistant-config
+  "Read `homeassistant.edn` if present; nil when absent/unreadable."
+  []
+  (let [f (io/file (homeassistant-config-path))]
+    (when (.exists f)
+      (try (edn/read-string {:eof nil} (slurp f :encoding "UTF-8"))
+           (catch Exception _ nil)))))
+
+(defn homeassistant-configured?
+  "True when Home Assistant is configured: `homeassistant.edn` carries inline
+  `:instances`, a single-instance config (`:url`), or names a `:config`
+  instances file that exists."
+  []
+  (let [home (or (System/getenv "HOME") (System/getProperty "user.home"))
+        cfg (read-homeassistant-config)
+        cfg-file (some-> cfg :config str str/trim)
+        cfg-file (when cfg-file (str/replace-first cfg-file #"^~(?=/|$)" home))
+        inst-file (io/file (or cfg-file
+                               (str home "/.config/grog/homeassistant-instances.edn")))]
+    (boolean
+     (or (and cfg (sequential? (:instances cfg)) (seq (:instances cfg)))
+         (and cfg (:url cfg))
+         (.exists inst-file)))))
+
 ;; NOTE: there is deliberately no `gitlab-env` any more.
 ;;
 ;; It used to inject the token as `GROG_GITLAB_TOKEN` — and everything in this

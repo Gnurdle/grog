@@ -649,6 +649,98 @@
           (not-any? #(= "workstation" (:name %)) (get-in (result-of "choices" {}) [:choices])))
   (result-of "remove-choice" {:name "on-this-transport"}))
 
+;; --- 11. RENAMING a named model updates EVERYTHING that names it -------------
+;;
+;; The report: "if I edit a model, and change its name, it doesn't update things
+;; with the new name."
+;;
+;; A model is a NAMED record, and the name is its KEY — so editing the name is
+;; editing the KEY, and a key that changes must move the row rather than add a
+;; second one. Three things followed the old name when it did not:
+;;
+;;   * the FILE — `workstation` stayed beside the new row, with the same url and
+;;     model id, so the list showed the pair twice;
+;;   * `/model workstation` — still a row, so the console kept picking the model
+;;     the user had renamed away from;
+;;   * the STATUS LINE and the live tabs — the name is not session state (it is
+;;     derived from the `[url model]` a session runs), so a tab that read it when
+;;     it opened kept saying the old name until it was reopened.
+;;
+;; This drives the REAL `save-choice` RPC the dialog calls, and the real `session`
+;; snapshot a live tab paints from.
+(println)
+(println "=== 11. renaming a model updates the file, /model and the live tabs ===")
+
+(let [dead "http://127.0.0.1:59322/v1"]
+  (write-config! {:llm {:url "https://openrouter.ai/api/v1" :model "aion-labs/aion-2.0"
+                        ;; a row that came from the LEGACY map: renaming it must
+                        ;; retire THAT key too, or it reappears on the next read
+                        :profiles {:legacyrow {:url "http://127.0.0.1:59323/v1"
+                                               :model "legacy-model"}}}})
+  (result-of "save-choice" {:name "workstation" :url dead :model "qwen3-32b"})
+
+  ;; a live session running that row — where the status line's name comes from
+  (let [sid (:id (result-of "open" {:project "rename-probe"}))]
+    (result-of "set-model" {:id sid :model "qwen3-32b" :url dead})
+    (eq! "the live tab starts on the name it was opened under"
+         "workstation" (:choice (result-of "session" {:id sid})))
+
+    ;; THE EDIT: the dialog sends the fields plus the row it STARTED as
+    (result-of "save-choice" {:name "desk" :url dead :model "qwen3-32b"
+                              :renamed-from "workstation"})
+
+    (let [names (mapv :name (:choices (result-of "choices" {})))]
+      (eq! "the OLD row is gone and the new one is there"
+           ["desk" "legacyrow"] names)
+      (eq! "the pair is not duplicated in the file"
+           1 (count (filter #(= dead (:url %)) (get-in (cfg) [:llm :choices]))))
+      (check! "/model workstation no longer names a SAVED row"
+              (nil? (:named? (config/resolve-model-choice "workstation")))
+              (str "got " (pr-str (config/resolve-model-choice "workstation")))))
+    (eq! "/model desk resolves to the renamed row"
+         "qwen3-32b" (:model (config/resolve-model-choice "desk")))
+    (eq! "the status line names the NEW name"
+         "desk" (models/choice-for dead "qwen3-32b"))
+    (eq! "the LIVE tab's snapshot says the new name"
+         "desk" (:choice (result-of "session" {:id sid})))
+    (eq! "…and so does the sessions list"
+         "desk" (->> (result-of "sessions" {})
+                     (filter #(= sid (:id %))) first :choice))
+
+    ;; (b) a rename of a row that came from the legacy :profiles map must clear
+    ;;     that key, or the old name lives on in the file
+    (result-of "save-choice" {:name "legacy-renamed" :url "http://127.0.0.1:59323/v1"
+                              :model "legacy-model" :renamed-from "legacyrow"})
+    (check! "a renamed legacy row is gone from the list"
+            (not-any? #(= "legacyrow" (:name %)) (:choices (result-of "choices" {}))))
+    (eq! "…and gone from the FILE (not just shadowed)"
+         nil (get-in (cfg) [:llm :profiles :legacyrow]))
+
+    ;; (c) REMOVING a name unnames the live tab: it keeps running the same
+    ;;     url+model, it just has no name any more
+    (result-of "remove-choice" {:name "desk"})
+    (eq! "after a removal the tab has no name, and runs the same model"
+         [nil "qwen3-32b"]
+         (let [s (result-of "session" {:id sid})] [(:choice s) (:model s)])))
+
+  ;; (d) a save with NO :renamed-from is a SECOND row, not a rename. `/model new`,
+  ;;     a hand edit and a caller that does not know better must keep working.
+  (write-config! {:llm {:url "https://openrouter.ai/api/v1" :model "aion-labs/aion-2.0"}})
+  (result-of "save-choice" {:name "one" :url dead :model "m1"})
+  (result-of "save-choice" {:name "two" :url dead :model "m1"})
+  (eq! "two saves with no renamed-from are two rows"
+       ["one" "two"] (mapv :name (:choices (result-of "choices" {}))))
+
+  ;; (e) a rename ONTO a name another row already holds: the target is replaced
+  ;;     and the source retired, so exactly one row survives
+  (write-config! {:llm {:url "https://openrouter.ai/api/v1" :model "aion-labs/aion-2.0"}})
+  (result-of "save-choice" {:name "one" :url dead :model "m1"})
+  (result-of "save-choice" {:name "two" :url "http://127.0.0.1:59324/v1" :model "m2"})
+  (result-of "save-choice" {:name "two" :url dead :model "m1" :renamed-from "one"})
+  (eq! "a rename onto an existing name leaves exactly one row"
+       [["two" dead "m1"]]
+       (mapv (juxt :name :url :model) (:choices (result-of "choices" {})))))
+
 (println)
 (if (pos? @fails)
   (do (println (str "model-picker-test: FAILED — " @fails " check(s)"))

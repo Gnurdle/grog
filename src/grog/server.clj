@@ -71,12 +71,17 @@
                                         `:llm :choices` (what the dialog writes)
                                         with the legacy `:llm :profiles` folded
                                         in. No network on a plain read.
-    save-choice     {:name .. :url? .. :model? ..}      -> {:choice .. :choices [..]}
+    save-choice     {:name .. :url? .. :model? .. :renamed-from? ..}
+                                                        -> {:choice .. :choices [..]
+                                                            :renamed-from ..}
                                         create/replace a named model. The name is
                                         the key; the url is free text the user
-                                        owns. Validation failures come back as a
-                                        server error whose MESSAGE is the sentence
-                                        to show in the form.
+                                        owns. `:renamed-from` names the row this
+                                        edit STARTED as, so changing a row's name
+                                        retires the old row instead of leaving a
+                                        duplicate behind. Validation failures come
+                                        back as a server error whose MESSAGE is
+                                        the sentence to show in the form.
     seed-choice     {:template <catalogue id|url> :name? ..}
                                                         -> {:choice .. :choices [..]}
                                         create one from a BAKED-IN endpoint: the
@@ -821,14 +826,38 @@
                                info)
               "save-choice" (let [r (models/save-choice!
                                      {:name (:name params) :url (:url params)
-                                      :model (:model params)})]
+                                      :model (:model params)
+                                      ;; the row this edit STARTED as: a rename
+                                      ;; is an edit of one row, so the old name
+                                      ;; must be retired with it (see
+                                      ;; `models/save-choice!`)
+                                      :renamed-from (or (:renamed-from params) (:was params))})]
                               (reload-config!)
+                              ;; A NAME IS NOT SESSION STATE (see
+                              ;; `loop-client/refresh-model-labels!`), so a
+                              ;; rename is invisible to a tab that read it when it
+                              ;; opened. Tell the live ones the name they are
+                              ;; running under has changed — the reported "I
+                              ;; renamed it and everything still says the old
+                              ;; name".
+                              (try (loop-client/refresh-model-labels!)
+                                   (catch Throwable e
+                                     (log! "[grog-server] model label refresh failed:"
+                                           (.getMessage e))))
                               (assoc r :choices (models/choices-info)))
               "seed-choice" (let [r (models/seed-choice! (:template params) (:name params))]
                               (reload-config!)
                               (assoc r :choices (models/choices-info)))
               "remove-choice" (do (models/remove-choice! (:name params))
                                   (reload-config!)
+                                  ;; removing a name UNNAMES the sessions that
+                                  ;; were running it (they keep running the same
+                                  ;; url+model, they just have no name now), so
+                                  ;; the same republish as a rename
+                                  (try (loop-client/refresh-model-labels!)
+                                       (catch Throwable e
+                                         (log! "[grog-server] model label refresh failed:"
+                                               (.getMessage e))))
                                   {:choices (models/choices-info)})
               "pick-choice" (let [c (models/use-choice (:name params))]
                               {:url (:url c) :model (:model c) :name (:name c)})

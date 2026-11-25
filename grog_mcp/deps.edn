@@ -14,6 +14,7 @@
         grog/grog-babashka       {:local/root "../grog-babashka"}
         grog/grog-fetch          {:local/root "../grog-fetch"}
         grog/grog-gitlab         {:local/root "../grog-gitlab"}
+        grog/grog-homeassistant  {:local/root "../grog-homeassistant"}
         grog/grog-imaging        {:local/root "../grog-imaging"}
         grog/grog-imap           {:local/root "../grog-imap"}
         grog/grog-odoo           {:local/root "../grog-odoo"}

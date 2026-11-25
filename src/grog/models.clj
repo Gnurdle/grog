@@ -1293,8 +1293,20 @@
   `:profiles` map, that key is dropped in the same write, so the new
   `:choices` row is the only thing the file says about that name.
 
+  A DIFFERENT name -> RENAMED, not duplicated. `m` may carry `:renamed-from`
+  (or `:was`) naming the row this edit started as — the dialog sends it, and
+  leaving it out is what the other callers do. Editing a row's name is an EDIT,
+  and an edit that leaves the old row behind is the report this fixes: the list
+  grows a second row with the same url and model id, `/model <old name>` still
+  picks the row the user just renamed away from, and `choice-for` — which names
+  the status line — says whichever row happens to sort first, i.e. the OLD name
+  whenever it sorts before the new one. So the old row is dropped in the same
+  write, from `:llm :choices` AND from the legacy `:llm :profiles` map it may
+  have come from (a renamed `:profiles` row would otherwise reappear on the next
+  read, exactly as `remove-choice!` guards against).
+
   Saves a choice; does NOT select it (that is `use-choice!`). Returns
-  `{:choice <row> :choices [the stored rows]}`."
+  `{:choice <row> :choices [the stored rows] :renamed-from <name or nil>}`."
   [m]
   (let [n (choice-name (:name m))
         _ (when (nil? n)
@@ -1319,7 +1331,14 @@
         _ (when (and (nil? u) (nil? mid))
             (throw (ex-info "a choice needs a URL, or a model id to run on the transport you are already on"
                             {:name n :reason :empty})))
-        row (normalize-choice (assoc m :name n :url u :model mid))
+        ;; THE NAME THIS EDIT STARTED AS. A rename is an edit of one row, so the
+        ;; caller says which row that was; when it says nothing the old row is
+        ;; left alone (the pre-rename behaviour, which is what a second
+        ;; independent row looks like — and what `/model new` and a hand edit do).
+        was (some-> (or (:renamed-from m) (:was m)) choice-name)
+        was (when (and was (not= was n)) was)
+        row (normalize-choice (assoc (dissoc m :renamed-from :was)
+                                     :name n :url u :model mid))
         written (persist!
                  (fn [cfg]
                    (let [cur (get-in cfg [:llm :choices])
@@ -1327,11 +1346,13 @@
                          ;; stored rows are de-duplicated by name on the way in,
                          ;; so rows hand-written with duplicates collapse to the
                          ;; one just saved rather than shadowing each other
-                         kept (vec (remove #(= n (choice-name (:name %))) cur))
+                         retired (set (cond-> [n] was (conj was)))
+                         kept (vec (remove #(contains? retired (choice-name (:name %))) cur))
                          profiles (get-in cfg [:llm :profiles])
                          profiles (when (map? profiles) profiles)
                          shadowed (when profiles
-                                    (filter #(= n (str/lower-case (if (keyword? %) (name %) (str %))))
+                                    (filter #(contains? retired
+                                                        (str/lower-case (if (keyword? %) (name %) (str %))))
                                             (keys profiles)))
                          llm (-> (get cfg :llm {})
                                  (assoc :choices (into kept [row])))]
@@ -1339,7 +1360,7 @@
                                        (apply dissoc (dissoc llm :profiles) shadowed)
                                        llm)))))]
     (reload-config!)
-    {:choice row :choices (get-in written [:llm :choices])}))
+    {:choice row :choices (get-in written [:llm :choices]) :renamed-from was}))
 
 (defn remove-choice!
   "Delete the choice named `name`. A row that also exists in the legacy

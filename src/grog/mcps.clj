@@ -67,6 +67,11 @@
     :needs "a GitLab URL, plus /secret set GITLAB_TOKEN <value> (or a per-instance :token-secret)"
     :check 'grog.eca-config/gitlab-configured?}
 
+   {:id "grog-homeassistant" :label "home assistant"
+    :what "Read and control a Home Assistant instance over its REST API."
+    :needs "a Home Assistant URL and /secret set HA_TOKEN <value>; :allow-write true on the instance to call services"
+    :check 'grog.eca-config/homeassistant-configured?}
+
    {:id "grog-alpaca" :label "alpaca"
     :what "Market data and quotes — and trading, if you ever allow it."
     :needs "/secret set ALPACA_API_KEY <value> and /secret set ALPACA_SECRET_KEY <value>"}])
