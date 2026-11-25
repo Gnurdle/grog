@@ -456,6 +456,7 @@ There is **no `${ENV}` interpolation in the `:llm` block** — `:llm` has no
 | `/provider <id> <port>` | set it AND repoint it at `<port>` — a second local server (e.g. a Strata launch on 8081) |
 | `/provider url <base>` | set an explicit base URL |
 | `/project`, `/project <name>` | switch per-project context home |
+| `/proc` | list this project's procedures; `/proc check <id>` — validate, run NOTHING; `/proc run <id> [k=v …]` — run with no model, asking before each `:mutating` step (see `doc/procedures-guide.md`; `/procedure` also works) |
 | `/reset` / `/reset --yes` | factory reset — plan first, then perform (see §10) |
 
 ---

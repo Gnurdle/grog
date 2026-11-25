@@ -46,6 +46,13 @@
       (core/route-slash-command! line))
     (str sw)))
 
+(defn- capture-route
+  "The ROUTING verdict for a slash line, its output discarded — the question
+  `does this line reach a handler, or does it go to the model?`"
+  [line]
+  (binding [*out* (java.io.StringWriter.)]
+    (core/route-slash-command! line)))
+
 (defn- says? [out needle] (str/includes? out needle))
 
 (defn- check-true! [label actual] (check! label true (boolean actual)))
@@ -99,10 +106,68 @@
 (println "\n=== 5-6. messages, not exceptions ===")
 (let [out (capture "/procedure run nosuch")]
   (check-true! "a missing id is a message" (says? out "No such procedure")))
-(let [out (capture "/procedure")]
-  (check-true! "no argument prints the help" (says? out "/procedure run")))
-(let [out (capture "/procedure frobnicate")]
+(let [out (capture "/proc")]
+  (check-true! "no argument prints the help" (says? out "/proc run")))
+(let [out (capture "/proc frobnicate")]
   (check-true! "an unknown argument says so" (says? out "Unknown")))
+
+(println "\n=== 7. /proc is the name; /procedure is the alias ===")
+;; THE REPORTED DEAD END: a user typed `/proc`, nothing recognised it, and the
+;; line went to the model to be *deciphered* — an LLM turn spent guessing that a
+;; half-remembered command existed. `/proc` must route on its own, and the long
+;; name must still work for anyone whose fingers learned it first.
+(doseq [line ["/proc" "/proc list" "/proc check ok" "/proc run ok"
+              "/proc\n" "  /proc list  " "\t/proc\t"]]
+  (check! (pr-str line) :grog.core/handled (capture-route line)))
+(doseq [line ["/procedure" "/procedure list" "/procedure check ok"]]
+  (check! (str (pr-str line) " (alias)") :grog.core/handled (capture-route line)))
+
+;; …and the near misses must NOT be swallowed by the command itself: `/project`
+;; is a DIFFERENT command and keeps its own routing, and a line that is prose —
+;; not a near miss of any command — still reaches the model.
+(check! "/project is still its own command" :grog.core/handled (capture-route "/project"))
+(doseq [line ["/process list" "/proceed help" "run /proc" "what does /proc do?"
+              "/tmp is full"]]
+  (check! (str (pr-str line) " → the model") :grog.core/llm (capture-route line)))
+;; A near miss of a real command is a TYPO, and a typo is answered locally (see
+;; section 9) — `/procedures list` is one edit from `/procedure`, so it must not
+;; be paid for with a model turn.
+(check! "/procedures list is a typo, not prose" :grog.core/handled
+        (capture-route "/procedures list"))
+(check! "/procX list is a typo, not prose" :grog.core/handled
+        (capture-route "/procX list"))
+
+(println "\n=== 8. the messages name the command the user must type ===")
+;; A message that says `/procedure list` while the help says `/proc` sends the
+;; user to a name that (now) only works as an alias. Every hint names `/proc`.
+(doseq [[line needle] [["/proc list" "INVALID (1) — /proc check"]
+                       ["/proc run nosuch" "— /proc list"]
+                       ["/proc check nosuch" "— /proc list"]
+                       ["/proc frobnicate" "Unknown /proc argument"]]]
+  (check-true! (str (pr-str line) " names /proc") (says? (capture line) needle)))
+
+(println "\n=== 9. an unrecognised command is answered WITHOUT a model ===")
+;; The other half of the report: `/proc` reached the MODEL because nothing local
+;; claimed it, and a typo must not cost a turn. A bare `/word` is answered here,
+;; with a suggestion when it is a near miss.
+(let [out (capture "/modle")]
+  (check! "a near miss is handled locally" :grog.core/handled (capture-route "/modle"))
+  (check-true! "…and says it is not a command" (says? out "Not a command: /modle"))
+  (check-true! "…and names the command it meant" (says? out "Did you mean /model?")))
+(let [out (capture "/procedres list")]
+  (check-true! "a near miss WITH arguments is handled too"
+               (says? out "Did you mean /proc?")))
+(let [out (capture "/xyzzy")]
+  (check! "an unrecognisable command is still handled" :grog.core/handled
+          (capture-route "/xyzzy"))
+  (check-true! "…and points at /help instead of inventing a suggestion"
+               (and (says? out "/help lists every command")
+                    (not (says? out "Did you mean")))))
+
+;; …and the narrow part REALLY is narrow: prose that merely MENTIONS a command
+;; must reach the model, because it is a question about a command, not a typo.
+(doseq [line ["what does /proc do?" "run /proc now" "explain /proc" "hello"]]
+  (check! (str (pr-str line) " → the model") :grog.core/llm (capture-route line)))
 
 (println "\n=== cleanup ===")
 (sandbox/cleanup! sb)

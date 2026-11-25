@@ -21,8 +21,9 @@
 ;;   1. every handled command returns ::handled — never ::llm
 ;;   2. leading/trailing whitespace and a trailing newline still route
 ;;   3. ordinary text DOES go to the model (the fix must not swallow real prompts)
-;;   4. a slash command that does not exist goes to the model, because the user may
-;;      be asking ABOUT it
+;;   4. a slash command that does not exist is answered WITHOUT a model — a typo
+;;      must not cost a turn — EXCEPT a sentence that merely mentions one, which
+;;      still goes to the model because the user is asking ABOUT it
 ;;   5. /clear and /fresh still return ::clear
 ;;   6. no handler's return value can change the routing
 ;;
@@ -52,26 +53,50 @@
 ;; ---------------------------------------------------------------------------
 (println "=== 1. every handled command returns ::handled, NEVER ::llm ===")
 ;; The bug was that ::llm came back for a command that had already printed its
-;; output — so the user saw the answer twice and paid for it once.
-(doseq [cmd ["/procedure" "/procedure list" "/procedure check x" "/procedure run x"
-             "/procedure frobnicate"
-             "/jobs" "/jobs list" "/jobs status"
-             "/tasks" "/tools" "/model" "/provider" "/chron" "/mcp"
-             "/secret" "/doctor" "/soul" "/skills" "/project"]]
-  (check! (str cmd " → ::handled") :grog.core/handled (route cmd)))
+;; output — so the user saw the answer twice and paid for it once. The list is
+;; `grog.core/known-slash-commands`, the SAME list the typo suggestion uses, so a
+;; command added to the dispatch but forgotten in that list (or the reverse) fails
+;; the build rather than drifting. The four commands that answer with something
+;; other than `::handled` are named explicitly, so nothing can quietly join them.
+(let [special {"/clear" :grog.core/clear, "/fresh" :grog.core/clear
+               "/quit" :grog.core/quit, "/exit" :grog.core/quit
+               "/shutdown" :grog.core/quit}
+      ;; TWO commands are not safe to invoke BARE in a test, and both are here
+      ;; for the same reason: they are long-lived or write. `/shell` with no
+      ;; argument opens an interactive subshell and blocks on read-line (it hung
+      ;; this suite the first time the list drove it), and `/shutdown` saves the
+      ;; session state to the KV store. Each is still pinned — by routing a line
+      ;; that DOES something, below — so the assertion stays honest.
+      probe {"/shell" "/shell echo hi" "/shutdown" "/shutdown"}
+      names @(resolve 'grog.core/known-slash-commands)]
+  (check! "the command list is not empty" true (boolean (seq names)))
+  (doseq [cmd (map #(str "/" %) names)]
+    (check! (str cmd " → " (get special cmd :grog.core/handled))
+            (get special cmd :grog.core/handled)
+            (route (get probe cmd cmd)))))
 
 (println "\n=== 2. whitespace and a trailing newline still route ===")
 ;; The GUI sends what the input box holds; a paste can carry either.
-(doseq [line ["/procedure list\n" "  /procedure list  " "\t/procedure\t"
-              "/procedure  list\n\n"]
+(doseq [line ["/proc list\n" "  /proc list  " "\t/proc\t" "/proc  list\n\n"
+               "/procedure list\n" "  /procedure list  "]
         :let [r (route line)]]
   (check! (pr-str line) :grog.core/handled r))
 
 (println "\n=== 3. ordinary text DOES go to the model ===")
 ;; The fix must not swallow a real prompt. These are the shapes users send.
+;; A sentence that MENTIONS a command is a question about it, and `/process` is
+;; not a near miss of anything — both still reach the model.
 (doseq [line ["hello there" "explain the deploy" "procedure list"
-              "/notacommand" "/procedureX list" "what does /procedure do?"]]
+              "/process list" "what does /proc do?" "run /proc now"]]
   (check! (pr-str line) :grog.core/llm (route line)))
+
+(println "\n=== 3b. a bare unrecognised /word is answered WITHOUT a model ===")
+;; The other half of the `/proc` report: an unrecognised command used to reach
+;; the model to be deciphered. A typo now costs nothing: a bare command-shaped
+;; line is answered locally with a pointer at /help, and a near miss gets a
+;; suggestion. `/procedures`/`/procX` are one edit from `/procedure`/`/proc`.
+(doseq [line ["/notacommand" "/xyzzy" "/procedures list" "/procX list"]]
+  (check! (pr-str line) :grog.core/handled (route line)))
 
 (println "\n=== 4. /clear and /fresh return ::clear ===")
 (doseq [line ["/clear" "/fresh" "/clear\n"]]
@@ -87,7 +112,7 @@
 (let [orig @(resolve 'grog.core/handle-procedure-command!)]
   (with-redefs [grog.core/handle-procedure-command! (fn [_] nil)]
     (check! "a handler returning nil still routes ::handled"
-            :grog.core/handled (route "/procedure list")))
+            :grog.core/handled (route "/proc list")))
   (with-redefs [grog.core/handle-procedure-command! (fn [_] nil)]
     (check! "…and ordinary text still reaches the model"
             :grog.core/llm (route "hello"))))

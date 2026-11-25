@@ -906,14 +906,28 @@
   []
   (some-> (projects/project-dir-for-active) procedures/procedures-dir))
 
+(def ^:private procedure-command-pattern
+  "`/proc` — the command, matched with its arguments. `/procedure` is accepted as
+  an alias and nothing else is: `/project` and `/procedures` must NOT match, so the
+  name is anchored and the `edure` tail is optional but the boundary is mandatory."
+  #"(?i)^/proc(?:edure)?(?:\s+(.*))?$")
+
 (defn- handle-procedure-command!
-  "`/procedure [list | check <id> | run <id> [k=v…]]`.
+  "`/proc [list | check <id> | run <id> [k=v…]]` (`/procedure` still works).
 
   THE COMMAND EXISTS BECAUSE THE TOOL IS NOT ENOUGH. A procedure is the one thing in
   grog meant to run with NO model — a standing job, an overnight deploy — so it must
   be runnable by a human without a conversation. Before this, `procedure` was a
   model-only tool: you could not list, check or run one from the prompt, which made
   the whole feature unreachable unless a model decided to use it.
+
+  WHY THE SHORT NAME. It shipped as `/procedure`, and the complaint was exact: you
+  type `/proc`, nothing recognises it, and the line goes to the model to be
+  *deciphered* — an LLM turn spent guessing that a typo meant a command that
+  already exists. A command a user half-remembers must be cheap to spell, so
+  `/proc` is the name now. `/procedure` is kept as an alias (docs, older
+  transcripts, muscle memory, and the plural `/procedures` still correctly means
+  nothing) — a rename that breaks a name people already type is a second bug.
 
   `check` before `run` is not ceremony: it is the only way to learn that a
   procedure's own inputs, `:when` targets and `(sh …)` forms are sound WITHOUT
@@ -922,18 +936,19 @@
   `run` asks before a `:mutating` step, one at a time, because a procedure is a
   bundle of shell commands and one blanket yes is not consent."
   [line]
-  (when-let [[_ rest] (re-matches #"(?i)^/procedure(?:\s+(.*))?$" (str/trim line))]
+  (when-let [[_ rest] (re-matches procedure-command-pattern (str/trim line))]
     (let [r (str/trim (or rest ""))
           dir (procedure-dir-for-active)]
       (cond
         (nil? dir) (println "No active project — a procedure belongs to a project. /project <name>")
 
         (str/blank? r)
-        (do (println "/procedure list                    — the project's procedures")
-            (println "/procedure check <id>              — validate, run NOTHING")
-            (println "/procedure run <id> [k=v …]         — run; asks before each :mutating step")
-            (println "/procedure run <id> yes=1           — approve ALL :mutating steps (be sure)")
-            (println "/procedure run <id> from=3          — resume at step 3 after a failure"))
+        (do (println "/proc list                    — the project's procedures")
+            (println "/proc check <id>              — validate, run NOTHING")
+            (println "/proc run <id> [k=v …]         — run; asks before each :mutating step")
+            (println "/proc run <id> yes=1           — approve ALL :mutating steps (be sure)")
+            (println "/proc run <id> from=3          — resume at step 3 after a failure")
+            (println "(/procedure also works.)"))
 
         (re-matches #"(?i)^list$" r)
         (let [rows (procedures/list-procedures dir)]
@@ -947,7 +962,7 @@
                             probs (when p (try (procedures/check-procedure p (:id row))
                                                (catch Throwable _ nil)))]
                         (if (seq probs)
-                          (println (format "%-20s INVALID (%d) — /procedure check %s"
+                          (println (format "%-20s INVALID (%d) — /proc check %s"
                                            (:id row) (count probs) (:id row)))
                           (println (format "%-20s %s  [%d check(s), %d step(s)]  %s"
                                            (:id row) (or (:about row) "")
@@ -958,7 +973,7 @@
         (let [id (str/trim (subs r 5))
               proc (procedures/load-procedure dir id)]
           (if-not proc
-            (println "No such procedure:" (pr-str id) "— /procedure list")
+            (println "No such procedure:" (pr-str id) "— /proc list")
             (let [probs (procedures/check-procedure proc id)]
               (if (empty? probs)
                 (println id "is runnable:" (or (:about proc) "")
@@ -980,11 +995,11 @@
               extra (clojure.core/vec (clojure.core/rest parts))
               proc (procedures/load-procedure dir id)]
           (if-not proc
-            (println "No such procedure:" (pr-str id) "— /procedure list")
+            (println "No such procedure:" (pr-str id) "— /proc list")
             (let [probs (try (procedures/check-procedure proc id) (catch Throwable _ nil))]
               (if (seq probs)
                 (println id "will NOT run —" (count probs)
-                         "problem(s). /procedure check" id)
+                         "problem(s). /proc check" id)
                 (let [inputs (into {} (for [a extra
                                             :when (re-matches #"[A-Za-z0-9_-]+=.*" a)
                                             :let [[k v] (str/split a #"=" 2)]]
@@ -1035,13 +1050,92 @@
                   (case (:status res)
                     :refused (println "REFUSED — a check failed, so nothing ran.")
                     :failed (println "FAILED at step" (str (:stopped-at res))
-                                     "— fix it, then: /procedure run" id
+                                     "— fix it, then: /proc run" id
                                      (str "from=" (:resume-from res)))
                     :ok (println "OK —" (:ran res) "step(s) in" (:duration-ms res) "ms")
                     (println (str (:status res)))))))))
 
         :else
-        (println "Unknown /procedure argument. /procedure for help")))))
+        (println "Unknown /proc argument. /proc for help")))))
+
+(def ^:private known-slash-commands
+  "Every slash command the router below answers, WITHOUT its arguments. The one
+  source for the suggestion when a line is not recognised.
+  Kept beside the dispatch so the two cannot drift far: `scripts/slash-routing-test.clj`
+  asserts each of these routes to `::handled`, and that a near miss does not."
+  ["help" "paste" "shutdown" "tools" "skills" "proc" "procedure" "jobs" "tasks"
+   "chron" "mcp" "secret" "doctor" "reset" "soul" "provider" "model" "shell"
+   "project" "clear" "fresh" "quit" "exit"])
+
+(defn- command-distance
+  "Levenshtein distance between two strings — the suggestion metric. Written out
+  rather than depended on: this is the only place grog needs it, and a typo
+  correction is not worth a dependency."
+  [a b]
+  (let [al (count a) bl (count b)]
+    (if (zero? bl) al
+        (loop [i 1 prev (vec (range (inc bl)))]
+          (if (> i al)
+            (peek prev)
+            (let [row (loop [j 1 r [(inc i)]]
+                        (if (> j bl)
+                          r
+                          (recur (inc j)
+                                 (conj r (min (inc (peek r))          ; deletion
+                                              (inc (nth prev j))       ; insertion
+                                              (+ (nth prev (dec j))    ; substitution
+                                                 (if (= (.charAt a (dec i))
+                                                        (.charAt b (dec j))) 0 1)))))))]
+              (recur (inc i) row)))))))
+
+(def ^:private command-aliases
+  "Canonical name for a command that has an alias, so a typo of the LONG name is
+  corrected to the SHORT one. `/procedure` still works; `/proc` is what the help
+  prints, and the suggestion must point at what the help prints."
+  {"procedure" "proc"})
+
+(defn- suggest-command
+  "The closest known command to `typed` (lower-case, no slash), or nil.
+  Only a near miss is worth naming: one edit for a short name, two for a longer
+  one. `/xy` is one edit from `/mcp` by that metric, so the budget is scaled by
+  the candidate's length — a confidently wrong suggestion is worse than none."
+  [typed]
+  (->> known-slash-commands
+       (map (fn [c] [c (command-distance typed c)]))
+       (filter (fn [[c d]] (<= d (if (<= (count c) 4) 1 2))))
+       (sort-by (fn [[c d]] [d (count c) c]))
+       ffirst
+       (#(get command-aliases % %))))
+
+(defn- handle-unknown-command!
+  "A line that LOOKS like a command but is not one: say so, and suggest.
+  Returns `::handled` when it answered, nil when the line was not a bare command.
+
+  WHY THIS EXISTS. `/proc` used to be an unrecognised word, and an unrecognised
+  `/word` fell through to `:else ::llm`: the user paid a model turn to be told
+  that a command they half-remembered did not exist. A typo must be cheap, so a
+  bare `/word` that is NOT a command is answered HERE, out of the command list,
+  and never reaches the model.
+
+  NARROW ON PURPOSE, in two ways.
+  (1) It must START the line. `what does /proc do?` and `run /proc now` are
+      sentences ABOUT a command and must still reach the model — swallowing them
+      answers a question nobody asked.
+  (2) A line WITH arguments is only answered when the first word is a near miss of
+      a real command (`/procedres list`). Otherwise it is prose: `/tmp is full`
+      starts with a slash and is a message, not a typo."
+  [line]
+  (let [lct (str/trim (str line))]
+    (when-let [[_ word more] (re-matches #"/([A-Za-z][A-Za-z0-9_-]*)(?:\s+(.*))?" lct)]
+      (let [w (str/lower-case word)
+            args? (not (str/blank? (str more)))
+            s (suggest-command w)]
+        (when (or s (not args?))
+          (println (str "Not a command: /" w))
+          (if s
+            (println (str "  Did you mean /" s "?  (/help lists every command.)"))
+            (println "  /help lists every command."))
+          ::handled)))))
 
 (defn route-slash-command!
   "Route a chat line that is a slash command (or quit/exit) to its handler,
@@ -1058,7 +1152,7 @@
   evaluates as BOTH forms — so ::handled came back whether or not the handler
   matched, and the routing only worked by accident. When `handle-procedure-command!`
   was written to gate itself and be reached as a TEST, its nil made the `cond` fall
-  through to `:else ::llm`: `/procedure list` printed its output AND was then sent
+  through to `:else ::llm`: `/proc list` printed its output AND was then sent
   to the model as a message to answer.
 
   So each branch is `(and (handler line) ::handled)`. The handler runs for its
@@ -1072,7 +1166,7 @@
   to drop stayed exactly where it was (seen 2026-10-27)."
   [line]
   (let [lct (str/trim (str line))               ; the line, TRIMMED — a pasted
-        ;; `/procedure list ` with leading or trailing spaces must still route, and
+        ;; `/proc list ` with leading or trailing spaces must still route, and
         ;; testing the untrimmed `line` in the regexes below is how it did not.
         lc (str/lower-case lct)]
     (cond
@@ -1094,7 +1188,7 @@
       ;; matched, so the routing only worked by accident. When
       ;; `handle-procedure-command!` was written to gate itself and be reached as a
       ;; TEST, its nil made the `cond` fall through to `:else ::llm` — and the
-      ;; user's `/procedure list` was printed as command output AND sent to the
+      ;; user's `/proc list` was printed as command output AND sent to the
       ;; model to answer.
       ;;
       ;; So each branch is a PAIR: the regex is the test, and `(do (handle…)
@@ -1105,7 +1199,7 @@
       (re-find #"(?i)^/skills(?:\s|$)" lct)   (do (handle-skills-command! line)   ::handled)
       (re-find #"(?i)^/shell(?:\s|$)" lct)    (do (handle-shell-command! line)    ::handled)
       (re-find #"(?i)^/project(?:\s|$)" lct)  (do (handle-project-command! line)  ::handled)
-      (re-find #"(?i)^/procedure(?:\s|$)" lct) (do (handle-procedure-command! line) ::handled)
+      (re-find #"(?i)^/proc(?:edure)?(?:\s|$)" lct) (do (handle-procedure-command! line) ::handled)
       (re-find #"(?i)^/jobs(?:\s|$)" lct)     (do (handle-jobs-command! line)     ::handled)
       (re-find #"(?i)^/tasks(?:\s|$)" lct)    (do (handle-tasks-command! line)    ::handled)
       (re-find #"(?i)^/chron(?:\s|$)" lct)    (do (handle-chron-command! line)    ::handled)
@@ -1117,6 +1211,14 @@
       (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) ::handled)
       (re-find #"(?i)^/model(?:\s|$)" lct)    (do (handle-model-command! line)    ::handled)
       (contains? #{"/clear" "/fresh"} lc) ::clear
+
+      ;; A BARE `/word` THAT IS NOT A COMMAND IS ANSWERED HERE, NOT BY A MODEL.
+      ;; It sits LAST so it can never shadow a real command, and it only fires on
+      ;; a whole-line single token (`/proc`, `/modle`) — a sentence mentioning a
+      ;; command still reaches the model, because `what does /proc do?` is a
+      ;; question and this is a typo.
+      (handle-unknown-command! line) ::handled
+
       :else ::llm)))
 
 (defn- brave-status-line []
@@ -1189,10 +1291,12 @@
     ""
     "In chat:"
     "  /help /clear /fresh  — help; clear session history"
+    "  (a bare /word that is not a command is answered here, with a suggestion — a typo costs no model turn)"
     "  /paste               — enter multi-line input mode (blank line submits; Ctrl-D cancels)"
     "  /tools — list tool names plus a one-line role from each tool’s description (reflects current grog.edn)"
     "  /skills — list skills when :skills :roots is set; /skills <id> — print SKILL.md (same as read_skill)"
     "  /project — list project dirs (active = *); /project <name> — switch; /project new <name> — create+switch; /project rm <name> — delete"
+    "  /proc — list this project's procedures; /proc check <id> — validate, run NOTHING; /proc run <id> [k=v …] — run with NO model, asking before each :mutating step (alias: /procedure)"
     "  /jobs — add|list|next|status (needs :edn-store + active project); queue in memory namespace grog-jobs under the project"
     "  /chron — show chron scheduler status"
     "  /shell [command] — run one line via sh -lc under repo root cwd, or /shell alone for interactive subshell (exit to return)"
@@ -1994,7 +2098,7 @@
               (= "/help" lc) (do (println (help-text)) (println) (recur history))
               (re-find #"(?i)^/tools(?:\s|$)" lct) (do (handle-tools-command! line) (recur history))
               (re-find #"(?i)^/skills(?:\s|$)" lct) (do (handle-skills-command! line) (recur history))
-              (re-find #"(?i)^/procedure(?:\s|$)" lct) (do (handle-procedure-command! line) (recur history))
+              (re-find #"(?i)^/proc(?:edure)?(?:\s|$)" lct) (do (handle-procedure-command! line) (recur history))
               (re-find #"(?i)^/jobs(?:\s|$)" lct) (do (handle-jobs-command! line) (recur history))
               (re-find #"(?i)^/tasks(?:\s|$)" lct) (do (handle-tasks-command! line) (recur history))
               (contains? #{"/clear" "/fresh"} lc) (do (println "History cleared.") (recur []))
@@ -2008,6 +2112,9 @@
               (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) (recur history))
               (re-find #"(?i)^/model(?:\s|$)" lct) (do (handle-model-command! line) (recur history))
               (re-find #"(?i)^/reset(?:\s|$)" lct) (do (handle-reset-command! line) (recur history))
+              ;; same rule as `route-slash-command!`: a bare typo is answered
+              ;; here, so it costs no model turn. LAST, so nothing shadows it.
+              (handle-unknown-command! line) (recur history)
             :else
             (let [prompt (if (str/includes? line "@")
                            (expand-line-at-paths line true)

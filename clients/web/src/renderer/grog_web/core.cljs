@@ -301,6 +301,12 @@
    ;; exists cannot tell the difference between "parked" and "lost".
    ["sessions" "everything running AND everything parked — pick one back up"
     "the Sessions dialog (Ctrl+Shift+S) — a closed tab is kept, not deleted"]
+   ;; `/proc`, not `/procedure`: the long name was the reported dead end — you
+   ;; type what you remember, nothing recognises it, and the line goes to the
+   ;; model to be deciphered. `/procedure` still routes, but this table shows the
+   ;; short one because this table is what a user copies.
+   ["/proc"    "list · check <id> · run <id> [k=v …] — a procedure runs with NO model; `check` before `run` is free"
+    "—"]
    ["/model"   "show the current model + recents, or switch: /model <n> / <name>" "the Models dialog (Ctrl+M) — and the status bar's model line"]
    ["/provider"
     "list the transport catalogue, or set it: /provider <id> · add a port for a LOCAL server (/provider strata 8081 — a second launch)"
@@ -390,7 +396,8 @@
   onboarding panel exactly. Markdown (the transcript renders it)."
   [enter-sends?]
   (str "**Commands** — anything starting with `/` is a command, not a message to "
-       "the model. Most also have a UI trigger.\n\n"
+       "the model. Most also have a UI trigger. A bare `/word` that is not a command "
+       "is answered here with a suggestion — a typo costs no model turn.\n\n"
        "| Command | Does | Also via |\n|---|---|---|\n"
        (apply str (for [[c d t] help-rows] (str "| `" c "` | " d " | " t " |\n")))
        "\n**Keys / controls with no command:**\n\n"
@@ -4163,10 +4170,15 @@
       ;; slash commands + how to get help
       [:div {:class "card rounded-xl p-4 space-y-3"}
        [:div {:class "text-slate-200 text-sm font-medium"} "Commands and help"]
+       ;; the onboarding panel says the same thing in one clause, because a user
+       ;; who has just been told "anything starting with / is a command" needs the
+       ;; corollary: a command that does not exist is answered, not sent on.
        [:div {:class "text-sm text-slate-400"}
         "Anything you type that starts with " [:code "/"] " is a command, not a message to the model. "
         "Most of them ALSO have a UI trigger — a tab, a dialog, a key. Type " [:code "/help"] " any time "
-        "and this exact list prints into the conversation — the two never drift."]
+        "and this exact list prints into the conversation — the two never drift. A "
+        [:code "/word"] " that is not a command is answered here with a suggestion, so a typo "
+        "costs no model turn."]
        ;; rows come from `help-rows` — the SAME data `/help` renders (see help-markdown)
        (into [:div {:class "grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm"}]
              (mapcat (fn [[c d t]]

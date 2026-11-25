@@ -188,7 +188,22 @@
                  (check! "…and points at the Models dialog, not a field that is gone"
                          true (boolean (re-find #"Models dialog" text)))
                  (check! "…never mentioning a port FIELD (the port lives in the URL now)"
-                         false (boolean (re-find #"port field" text))))))
+                         false (boolean (re-find #"port field" text)))
+                 ;; `/proc` is the name a user types — the reported dead end was
+                 ;; a half-remembered command going to the model to be
+                 ;; deciphered. A command absent from this table is one the GUI
+                 ;; user cannot discover at all, so assert the SHORT name, and
+                 ;; that the row says what `check` buys.
+                 (check! "the help mentions /proc (the short name)" true
+                         (boolean (re-find #"\| `/proc` \|" text)))
+                 (check! "…and says a procedure runs with no model" true
+                         (boolean (re-find #"NO model|no model" text)))
+                 ;; …and the corollary of "anything starting with / is a
+                 ;; command" now prints here too: a typo is answered locally,
+                 ;; so the user knows it costs no model turn.
+                 (check! "…and that a typo is answered without the model" true
+                         (boolean (re-find #"typo costs no model turn|answered here with a suggestion"
+                                           text))))))
 
       ;; A blank send must NOT dismiss: nothing was asked, so there is no output
       ;; to reveal, and taking the page away would be pure loss.

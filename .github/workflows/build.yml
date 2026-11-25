@@ -147,16 +147,19 @@ jobs:
       - name: Procedure tool (the agent can list, check and run one)
         run: clojure -M scripts/procedure-tool-test.clj
 
-      # A procedure is the one thing meant to run with NO model, so `/procedure`
-      # must work from the prompt. Also pins the two bugs it caught: `args` and
-      # `vec` are shadowed in grog.core, and a `:required` input used to
-      # substitute an EMPTY STRING (`rm -rf ${dir}/` becomes `rm -rf /`).
+      # A procedure is the one thing meant to run with NO model, so `/proc`
+      # must work from the prompt (`/procedure` is the alias). Also pins the two
+      # bugs it caught: `args` and `vec` are shadowed in grog.core, and a
+      # `:required` input used to substitute an EMPTY STRING (`rm -rf ${dir}/`
+      # becomes `rm -rf /`). And it pins the name itself: `/proc` used to reach
+      # the MODEL to be deciphered while `/procedures` and `/process` must not.
       - name: Procedure command (reachable with no model at all)
         run: clojure -M scripts/procedure-command-test.clj
 
       # A slash command must NEVER also be sent to the model, and that was true of
-      # /procedure list when it landed: it printed its output AND handed the line to
-      # the model. Both dispatchers (GUI + console) are pinned here.
+      # /proc list when it landed: it printed its output AND handed the line to
+      # the model. Both dispatchers (GUI + console) are pinned here, for `/proc`
+      # and its `/procedure` alias alike.
       - name: Slash routing (a command is never also sent to the model)
         run: clojure -M scripts/slash-routing-test.clj
 

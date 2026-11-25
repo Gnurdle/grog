@@ -11,18 +11,22 @@ This guide covers what works today. Everything below was run before it was writt
 ## 1. The one-minute version
 
 ```sh
-/procedure list                 # what this project can run
-/procedure check deploy         # validate — runs NOTHING
-/procedure run deploy tag=20261123
+/proc list                       # what this project can run
+/proc check deploy               # validate — runs NOTHING
+/proc run deploy tag=20261123
 ```
 
 A procedure lives at `~/grog-projects/<proj>/procedures/<name>.edn`. If the project
 has none:
 
 ```sh
-/procedure list
+/proc list
 # No procedures in /home/you/grog-projects/mysite/procedures
 ```
+
+`/proc` is the command — it is short because a command you half-remember must be
+cheap to spell. `/procedure` is a longer alias that still works everywhere, and
+nothing about the format depends on the name.
 
 Write one (section 4), or have the agent draft one (section 6).
 
@@ -102,26 +106,26 @@ Sizes and dates are good. "Important" and "carefully" are not.
 
 ## 3. The three commands
 
-### `/procedure list`
+### `/proc list`
 
 ```
 deploy               ship an image and verify it  [2 check(s), 5 step(s)]
                      last run 2026-11-22T14:30:05Z — ok (5 step(s), 812 ms)
 backup               BROKEN: ...
-restore              INVALID (1) — /procedure check restore
+restore              INVALID (1) — /proc check restore
 ```
 
 Three states, and the difference matters:
 - **nothing** — readable and runnable
 - **`BROKEN`** — it doesn't even parse
-- **`INVALID`** — it parses but would refuse to run; `/procedure check` says why
+- **`INVALID`** — it parses but would refuse to run; `/proc check` says why
 
 The second line is the run history: **when it last ran, and what happened**.
 
-### `/procedure check <id>`
+### `/proc check <id>`
 
 ```sh
-/procedure check deploy
+/proc check deploy
 # deploy is runnable: ship an image and verify it (3 input(s), 2 check(s), 5 step(s))
 ```
 
@@ -136,10 +140,10 @@ deploy will NOT run — 2 problem(s):
 **This runs nothing.** It's the only way to find out a procedure is sound without
 touching the systems it mutates. Always check before run; it costs nothing.
 
-### `/procedure run <id> [k=v …]`
+### `/proc run <id> [k=v …]`
 
 ```sh
-/procedure run deploy tag=20261123
+/proc run deploy tag=20261123
 ```
 
 Prints each form as it goes:
@@ -163,7 +167,7 @@ OK — 3 step(s) in 42300 ms
 Per step, not once for all of them. If you want to approve everything up front:
 
 ```sh
-/procedure run deploy yes=1     # only when you mean ALL of them
+/proc run deploy yes=1     # only when you mean ALL of them
 ```
 
 **When a step fails, it stops** and tells you where to resume from:
@@ -172,7 +176,7 @@ Per step, not once for all of them. If you want to approve everything up front:
       ship → FAILED: exit 1
 
 Stopped at step ship. Fix it, then resume with :from 3
-FAILED at step ship — fix it, then: /procedure run deploy from=3
+FAILED at step ship — fix it, then: /proc run deploy from=3
 ```
 
 Nothing after the failure runs. A step that mutates and fails has left the system in
@@ -198,8 +202,8 @@ Start from the smallest thing that works:
 Then:
 
 ```sh
-/procedure check hello
-/procedure run hello
+/proc check hello
+/proc run hello
 ```
 
 ### Inputs
@@ -217,7 +221,7 @@ Anything that changes between runs is an input:
 ```
 
 - `${name}` is substituted from the input.
-- `:required` **prompts** you when you don't pass it (`/procedure run` asks). A
+- `:required` **prompts** you when you don't pass it (`/proc run` asks). A
   non-interactive caller that passes nothing gets a refusal naming the missing input,
   rather than a blank substituted into the command.
 - `:default` is used when you don't pass it.
@@ -266,7 +270,7 @@ supplies `__step` — you do not declare it as an input.
 ### A verbatim check you can copy
 
 ```sh
-/procedure check <name>           # after every edit — it is free
+/proc check <name>           # after every edit — it is free
 ```
 
 ---
@@ -294,7 +298,7 @@ exists, written down once:
   a real `check` instead of a `claim`.
 - **`:because`** is the dated incident that earned the rule.
 
-`/procedure` doesn't use the digest — it uses the file. The digest is for **drafting**
+`/proc` doesn't use the digest — it uses the file. The digest is for **drafting**
 (section 6).
 
 Write one when the same system bites you twice. It's a human document: the agent
@@ -339,7 +343,7 @@ Not advice — the sequence, with what you should see.
 ### Turn a job you just did into a procedure
 
 ```sh
-/procedure list                      # confirm there isn't one already
+/proc list                      # confirm there isn't one already
 # No procedures in /home/you/grog-projects/mysite/procedures
 ```
 
@@ -358,21 +362,21 @@ check that would have caught the last failure**. Not everything — two forms.
 Then, in order:
 
 ```sh
-/procedure check deploy
+/proc check deploy
 ```
 
 You are looking for `deploy is runnable`. If it isn't, it tells you the line and the
 problem — fix that before going on. **This touched nothing.**
 
 ```sh
-/procedure run deploy
+/proc run deploy
 ```
 
 You are looking for `disk → ok`, then a prompt before `ship`. Answer `n` the first
 time just to prove the gate works — the run stops and nothing ships.
 
 ```sh
-/procedure run deploy        # this time, yes
+/proc run deploy        # this time, yes
 ```
 
 You are looking for `OK — 1 step(s) in …`.
@@ -422,7 +426,7 @@ week beat twenty that nobody trusts.
 |---|---|
 | a `check` with no `:expect` protects me | it can never fail — use `claim` instead |
 | `yes=1` is the normal way to run | it's for when you mean *all* of them; leave it off and approve per step |
-| `/procedure run` when there's no project | it picks one for you — grog is always in a project |
+| `/proc run` when there's no project | it picks one for you — grog is always in a project |
 | an empty `(sh "")` | refused: a form that runs nothing and reports success |
 | a `:when` typo is harmless | `check` rejects it, because it would mean *always run* |
 | two procedures with the same name | the file name and the `(command …)` id must agree |

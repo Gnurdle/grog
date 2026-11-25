@@ -182,13 +182,13 @@ That's 7 steps and 11 checks. Everything used a `${ref}` that is a declared inpu
 That's the whole point, so here it is in one command.
 
 ```sh
-/procedure run wavesim-deploy tag=20261123 prev=20261118 box-ip=144.202.65.138
+/proc run wavesim-deploy tag=20261123 prev=20261118 box-ip=144.202.65.138
 ```
 
 ### First, always:
 
 ```sh
-/procedure check wavesim-deploy
+/proc check wavesim-deploy
 # wavesim-deploy is runnable: build cms-wavesim from GitLab, ship it, swap, verify
 #   (6 input(s), 11 check(s), 7 step(s))
 ```
@@ -266,7 +266,7 @@ Stopped at step build. Fix it, then resume with :from 5
 ```
 
 ```sh
-/procedure run wavesim-deploy tag=20261123 prev=20261118 from=5
+/proc run wavesim-deploy tag=20261123 prev=20261118 from=5
 ```
 
 It resumes at `build` — and **skips the fetch**, because that already succeeded. The
@@ -285,7 +285,7 @@ skipped for all 7 steps at once; there is no `yes=1` unless you mean all of them
 ### The history, which is why you can trust it
 
 ```sh
-/procedure list
+/proc list
 ```
 
 ```
