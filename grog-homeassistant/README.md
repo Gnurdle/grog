@@ -53,7 +53,28 @@ for a credential.
 | `homeassistant_get_states` | full state objects for many entities |
 | `homeassistant_get_state` | full state + attributes for one id, or a list |
 | `homeassistant_list_services` | service domains and their service names |
+| `homeassistant_list_registry` | entity **registry** entries (display name, original_name, area, icon, hidden/disabled) |
+| `homeassistant_get_registry` | registry metadata for one id, or a list |
+| `homeassistant_update_entity` | **WRITE**: registry update — rename, icon, area, aliases, hide/disable |
 | `homeassistant_call_service` | **WRITE**: invoke a service — needs `:allow-write true` |
+
+### Two layers, and why the split matters
+
+`/api/states` (the `*_entities` / `*_state(s)` tools) is the **state machine**:
+what an entity currently *is*. The **registry** (`*_registry` tools) is the
+metadata layer: what it is *called*, its `original_name`, `area_id`, `icon`, and
+whether it is `hidden_by` / `disabled_by`. Renaming an entity is a registry write.
+
+The registry has **no REST endpoint at all** — it is websocket-only — which is why
+this server also carries a small websocket transport. It uses the JDK's built-in
+`java.net.http.WebSocket` (Java 11+), so there is **no extra dependency**.
+
+Renaming via `homeassistant_update_entity` with `name` sets the **display** name
+and leaves `entity_id` untouched, so existing automations keep working. Home
+Assistant renders the state's `friendly_name` as `<device name> <entity name>`.
+The separate `new_entity_id` field re-slugs the id and WILL break references; it
+is never sent implicitly. Both this and `call_service` are gated by `:allow-write`,
+and the update command additionally requires an **owner/admin** token in HA.
 
 The model sees them as `grog-mcp__<tool>`, because the single `grog-mcp` process
 serves every server's tools.

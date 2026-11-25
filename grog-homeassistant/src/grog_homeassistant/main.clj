@@ -80,7 +80,10 @@
            [io.modelcontextprotocol.spec
             McpSchema$ServerCapabilities McpSchema$Tool McpSchema$CallToolResult
             McpSchema$TextContent]
-           [java.net URLEncoder]
+           [java.net URI URLEncoder]
+           [java.net.http HttpClient WebSocket WebSocket$Listener]
+           [java.nio CharBuffer]
+           [java.time Duration]
            [reactor.core.publisher Mono]
            [com.fasterxml.jackson.databind ObjectMapper]))
 
@@ -399,6 +402,140 @@
   (-> (URLEncoder/encode (str s) "UTF-8")
       (str/replace "+" "%20")))
 
+;; --- websocket transport ----------------------------------------------------
+;; Some things Home Assistant exposes ONLY over its websocket API — the entity and
+;; device REGISTRIES above all. They have no REST equivalent, so a REST-only
+;; server cannot rename an entity, move it to an area, or even list the registry.
+;; This is that transport: connect, authenticate, send ONE command, await the
+;; result frame, close.
+;;
+;; The JDK ships a client (java.net.http.WebSocket, Java 11+), so this adds NO
+;; dependency. The HA protocol is a short handshake:
+;;
+;;   <- {"type":"auth_required"}
+;;   -> {"type":"auth","access_token":"…"}
+;;   <- {"type":"auth_ok"}
+;;   -> {"id":1,"type":"config/entity_registry/update", … }
+;;   <- {"id":1,"type":"result","success":true,"result":{…}}
+;;
+;; A refusal arrives as success=false with Home Assistant's own error message,
+;; which is raised as-is ("Entity not found", "Unauthorized") rather than being
+;; flattened into a timeout. The token is never echoed into any result.
+
+(def ^:private ws-timeout-ms 15000)
+
+(defn- ws-url
+  "The websocket URL for `inst`: http(s) -> ws(s), same host and port, path
+  /api/websocket. HAOS serves it on the same port as the REST API."
+  ^String [inst]
+  (let [u (str (:url (instance-auth! inst)))
+        u (str/replace u #"(?i)^http" "ws")]
+    (str (str/replace u #"/+$" "") "/api/websocket")))
+
+(defn- put!
+  "Offer a decoded frame to the queue, ignoring interruption."
+  [^java.util.concurrent.LinkedBlockingQueue q v]
+  (try (.offer q v) (catch Throwable _ nil)))
+
+(defn- ws-listener
+  "A WebSocket.Listener that decodes each text frame into a map and puts it on
+  the queue `q`. Partial frames are accumulated because the JDK may deliver one
+  message across several onText calls."
+  [^java.util.concurrent.LinkedBlockingQueue q]
+  (let [sb (StringBuilder.)]
+    (reify WebSocket$Listener
+      (onOpen [_ ws] (.request ws 1) nil)
+      (onText [_ ws data last]
+        (.append sb ^CharSequence data)
+        (when last
+          (let [txt (str sb)]
+            (.setLength sb 0)
+            (put! q (try (json/read-str txt :key-fn keyword)
+                         (catch Exception _
+                           {:type "unparseable" :raw (subs txt 0 (min 300 (count txt)))})))))
+        (.request ws 1)
+        nil)
+      (onError [_ _ws err] (put! q {:type "ws-error" :error (str err)}) nil)
+      (onClose [_ _ws code _reason] (put! q {:type "ws-closed" :code code}) nil))))
+
+(defn- take-frame!
+  "Poll `q` for up to `ms`; nil when nothing arrives."
+  [^java.util.concurrent.LinkedBlockingQueue q ms]
+  (.poll q (long ms) java.util.concurrent.TimeUnit/MILLISECONDS))
+
+(defn- ws-await
+  "Block until a frame arrives, up to `wait-ms`, raising on transport errors."
+  [^java.util.concurrent.LinkedBlockingQueue q wait-ms url]
+  (loop [deadline (+ (System/currentTimeMillis) (long wait-ms))]
+    (let [remaining (- deadline (System/currentTimeMillis))]
+      (when (pos? remaining)
+        (let [f (take-frame! q (min remaining 2000))]
+          (cond
+            (nil? f) (recur deadline)
+            (= "ws-error" (:type f))
+            (throw (ex-info (str "Websocket error talking to " url ": " (:error f))
+                            {:url url}))
+            (= "ws-closed" (:type f))
+            (throw (ex-info (str "Websocket closed before a reply (code " (:code f) ")")
+                            {:url url}))
+            :else f))))))
+
+(defn- ws-call
+  "Authenticate to `inst` and run ONE websocket command, returning its `result`.
+
+  `command` is the frame minus its id. A refusal frame, a rejected token and a
+  timeout each throw, naming Home Assistant's own message where there is one."
+  [inst command]
+  (let [token (str (:token (instance-auth! inst)))
+        url (ws-url inst)
+        q (java.util.concurrent.LinkedBlockingQueue.)
+        client (-> (HttpClient/newBuilder)
+                   (.connectTimeout (Duration/ofMillis (long ws-timeout-ms)))
+                   (.build))
+        to (Duration/ofMillis (long ws-timeout-ms))
+        builder (.connectTimeout (.newWebSocketBuilder client) to)
+        ws (try
+             (.join (.buildAsync builder (URI/create url) (ws-listener q)))
+             (catch Throwable t
+               (throw (ex-info (str "Cannot open the Home Assistant websocket at " url
+                                    " — " (or (.getMessage t) (str (class t))))
+                               {:url url}))))]
+    (try
+      (let [hello (or (ws-await q ws-timeout-ms url)
+                      (throw (ex-info (str "No auth_required from " url) {:url url})))]
+        (when-not (= "auth_required" (:type hello))
+          (throw (ex-info (str "Unexpected first frame from " url ": " (:type hello))
+                          {:url url})))
+        (.join (.sendText ^WebSocket ws (json/write-str {:type "auth"
+                                                        :access_token token}) true))
+        (let [authed (or (ws-await q ws-timeout-ms url)
+                         (throw (ex-info "No websocket auth response" {:url url})))]
+          (when-not (= "auth_ok" (:type authed))
+            (throw (ex-info (str "Home Assistant rejected the token over the websocket "
+                                 "(" (:type authed) ") — an entity-registry write also "
+                                 "needs an OWNER/ADMIN token.")
+                            {:url url :type (:type authed)})))
+          (.join (.sendText ^WebSocket ws (json/write-str (assoc command :id 1)) true))
+          (let [f (or (ws-await q ws-timeout-ms url)
+                      (throw (ex-info (str "No websocket reply to '" (:type command)
+                                           "' within " ws-timeout-ms " ms")
+                                      {:url url :command (:type command)})))]
+            (cond
+              (true? (:success f)) (:result f)
+              (false? (:success f))
+              (let [e (:error f)]
+                (throw (ex-info (str "Home Assistant refused '" (:type command) "': "
+                                     (:message e) " (code " (:code e) ")")
+                                {:url url :command (:type command) :error e})))
+              :else
+              (throw (ex-info (str "Unexpected reply to '" (:type command) "': "
+                                   (:type f))
+                              {:url url :frame f}))))))
+      (finally
+        (try (.join (.sendClose ^WebSocket ws WebSocket/NORMAL_CLOSURE "done"))
+             (catch Throwable _))
+        (try (.abort ^WebSocket ws) (catch Throwable _))))))
+
 ;; --- helpers ---------------------------------------------------------------
 
 (defn- ok [data] (json/write-str data))
@@ -583,6 +720,109 @@
       (throw (ex-info (str "Unknown Home Assistant instance '" name "'. Available: "
                            (str/join ", " (map :name instances))) {})))))
 
+;; --- entity registry (websocket only) ---------------------------------------
+;; The entity REGISTRY is not exposed over REST at all: /api/states is the STATE
+;; machine (what an entity currently is), while the registry is the metadata that
+;; says what it is CALLED, which area it lives in, and whether it is hidden or
+;; disabled. Renaming an entity or moving it to an area is a registry write, so
+;; it can only be done here, over the websocket.
+
+(defn- assert-writable!
+  "The SAME gate call_service honours, named per action so the refusal says what
+  was refused rather than only which switch is off."
+  [inst what]
+  (when-not (:allow-write inst)
+    (throw (ex-info (str "Instance '" (:name inst) "' is configured read-only "
+                         "(:allow-write false), so " what " is refused. Set "
+                         ":allow-write true on that instance to permit it.")
+                    {:instance (:name inst) :allow-write false}))))
+
+(defn- registry-summary [e]
+  {:entity_id (:entity_id e)
+   :name (:name e)
+   :original_name (:original_name e)
+   :platform (:platform e)
+   :device_id (:device_id e)
+   :area_id (:area_id e)
+   :icon (:icon e)
+   :disabled_by (:disabled_by e)
+   :hidden_by (:hidden_by e)
+   :entity_category (:entity_category e)})
+
+(defn- registry-match?
+  "`q` absent/blank, or appearing in the entity id, its name or its original
+  name (case-insensitive). `domain` restricts to one domain."
+  [e a]
+  (let [needle (some-> (:q a) str str/trim str/lower-case not-empty)
+        dom (some-> (:domain a) str str/trim not-empty)
+        eid (some-> (:entity_id e) str str/lower-case)
+        nm (some-> (:name e) str str/lower-case)
+        onm (some-> (:original_name e) str str/lower-case)
+        eid-dom (when eid (first (str/split eid #"\." 2)))]
+    (and (or (nil? dom) (= dom eid-dom))
+         (or (nil? needle)
+             (and eid (str/includes? eid needle))
+             (and nm (str/includes? nm needle))
+             (and onm (str/includes? onm needle)))))) 
+
+(defn t-list-registry [a]
+  (let [inst (active-instance a)
+        ids (as-list (:entity_id a))
+        entries (if (seq ids)
+                  (as-list (ws-call inst {:type "config/entity_registry/get_entries"
+                                          :entity_ids (vec ids)}))
+                  (as-list (ws-call inst {:type "config/entity_registry/list"})))
+        rows (->> entries
+                  (filter #(registry-match? % a))
+                  (take (limit-of a 200))
+                  (mapv registry-summary))]
+    (ok {:instance (:name inst) :count (count rows) :entities rows})))
+
+(defn t-get-registry [a]
+  (let [inst (active-instance a)
+        ids (as-list (:entity_id a))]
+    (when-not (seq ids)
+      (throw (ex-info "entity_id is required — one id or a list of them" {})))
+    (ok {:instance (:name inst)
+         :entries (mapv (fn [id]
+                          (registry-summary
+                            (ws-call inst {:type "config/entity_registry/get"
+                                           :entity_id (str id)})))
+                        ids)})))
+
+(defn t-update-entity [a]
+  (let [inst (active-instance a)
+        entity-id (some-> (:entity_id a) str str/trim not-empty)
+        _ (when-not entity-id
+            (throw (ex-info "entity_id is required, e.g. light.wled_2" {})))
+        _ (assert-writable! inst "updating an entity in the registry")
+        ;; A registry write. `name` is the DISPLAY name and leaves entity_id
+        ;; untouched — that is what a rename should be. `new_entity_id` DOES
+        ;; re-slug the entity_id and breaks every automation pointing at the old
+        ;; one, so it only ever happens when a caller asks for it by name.
+        changes (cond-> {}
+                  (contains? a :name) (assoc :name (:name a))
+                  (contains? a :icon) (assoc :icon (:icon a))
+                  (contains? a :area_id) (assoc :area_id (:area_id a))
+                  (contains? a :aliases) (assoc :aliases (as-list (:aliases a)))
+                  (contains? a :hidden_by) (assoc :hidden_by (:hidden_by a))
+                  (contains? a :disabled_by) (assoc :disabled_by (:disabled_by a))
+                  (contains? a :new_entity_id) (assoc :new_entity_id (:new_entity_id a)))
+        _ (when (empty? changes)
+            (throw (ex-info (str "Nothing to change. Pass at least one of: name, "
+                                 "icon, area_id, aliases, hidden_by, disabled_by, "
+                                 "new_entity_id.")
+                            {:entity_id entity-id})))
+        res (ws-call inst (assoc changes
+                                :type "config/entity_registry/update"
+                                :entity_id entity-id))]
+    (ok {:instance (:name inst)
+         :updated true
+         :entity_id entity-id
+         :changed (vec (map name (keys changes)))
+         :before (select-keys (:old_entity_entry res) [:entity_id :name :area_id :icon])
+         :after (registry-summary (:entity_entry res))})))
+
 (defn- wrap-args
   "Return `spec` with its :fn wrapped so incoming arguments are keywordized.
 
@@ -680,6 +920,64 @@
                                            multi? (assoc :instance inst-prop))
                                :required (if multi? ["instance"] [])})
       :fn t-list-services}
+
+     {:name "homeassistant_update_entity"
+      :description (str "WRITE: update an entity's REGISTRY entry — this is how you RENAME an "
+                        "entity. `name` sets the display name and leaves the entity_id alone "
+                        "(light.wled_2 stays light.wled_2), which is what a rename should be. "
+                        "Also sets `icon`, `area_id`, `aliases`, `hidden_by`, `disabled_by`. "
+                        "`new_entity_id` RE-SLUGS the entity_id and breaks automations — pass "
+                        "it only when you truly mean to change the id. Registry writes exist "
+                        "ONLY over the websocket API. Refused unless the instance has "
+                        ":allow-write true, and the token must belong to an admin/owner.")
+      :schema (json/write-str {:type :object
+                               :properties (cond-> {:entity_id {:type :string
+                                                               :description "The entity to update, e.g. light.wled_2 (unchanged by this call unless new_entity_id is given)."}
+                                                    :name {:type :string
+                                                           :description "New DISPLAY name, e.g. Stair Lights. Leaves entity_id untouched."}
+                                                    :icon {:type :string
+                                                           :description "MDI icon, e.g. mdi:stairs."}
+                                                    :area_id {:type :string
+                                                              :description "Area id to move the entity into."}
+                                                    :aliases {:anyOf [{:type :string}
+                                                                      {:type :array :items {:type :string}}]
+                                                              :description "Spoken/assistant aliases."}
+                                                    :hidden_by {:type :string
+                                                                :description "Usually \"user\" to hide, or null to unhide."}
+                                                    :disabled_by {:type :string
+                                                                  :description "Usually \"user\" to disable, or null to enable."}
+                                                    :new_entity_id {:type :string
+                                                                    :description "DANGER: changes the entity_id itself (re-slugs). Breaks references."}}
+                                           multi? (assoc :instance inst-prop))
+                               :required (req ["entity_id"])})
+      :fn t-update-entity}
+
+     {:name "homeassistant_list_registry"
+      :description "List entity-REGISTRY entries: the metadata layer (display name, original_name, area, icon, hidden/disabled) that /api/states does NOT carry. Filter by `domain` or free-text `q`; pass `entity_id` for specific entries. Use this to find an entity's current display name before renaming it."
+      :schema (json/write-str {:type :object
+                               :properties (cond-> {:domain {:type :string
+                                                             :description "Restrict to one domain, e.g. light."}
+                                                    :q {:type :string
+                                                        :description "Free text matched against entity_id, name and original_name."}
+                                                    :entity_id {:anyOf [{:type :string}
+                                                                        {:type :array :items {:type :string}}]
+                                                                :description "Exact entry/entries instead of the whole list."}
+                                                    :limit {:type :integer
+                                                            :description "Max rows (default 200, cap 500)."}}
+                                           multi? (assoc :instance inst-prop))
+                               :required (if multi? ["instance"] [])})
+      :fn t-list-registry}
+
+     {:name "homeassistant_get_registry"
+      :description "Full registry metadata for one entity id, or a list of them — display name, original_name, platform, device_id, area_id, icon, entity_category, hidden/disabled. Errors with Home Assistant's own message when an id is unknown."
+      :schema (json/write-str {:type :object
+                               :properties (cond-> {:entity_id {:anyOf [{:type :string}
+                                                                       {:type :array
+                                                                        :items {:type :string}}]
+                                                                :description "One entity id, or a list of them."}}
+                                           multi? (assoc :instance inst-prop))
+                               :required (req ["entity_id"])})
+      :fn t-get-registry}
 
      {:name "homeassistant_call_service"
       :description "WRITE: call a Home Assistant service — light.turn_on, switch.toggle, climate.set_temperature, script.turn_on, and so on. Refused unless the configured instance has :allow-write true. Returns the entities whose state changed."
