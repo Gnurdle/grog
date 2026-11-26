@@ -89,8 +89,22 @@
   "Should `s` (a session registry map from `grog.client.loop`) be parked NOW?
 
   Every clause here is a refusal to act on incomplete information: a turn in
-  flight, a human being waited on, a client watching, or too little quiet."
-  [{:keys [record-status last-active watchers] :as s} now idle-ms* grace-ms*]
+  flight, a prompt queued but not yet started, a human being waited on, a client
+  watching, or too little quiet.
+
+  A QUEUED PROMPT COUNTS AS WORK IN FLIGHT, and this is the case that made
+  BACKGROUNDING A TAB A LIE. `:running?` only becomes true once the worker has
+  taken the prompt off the queue and started the turn (see
+  `chat/chat-worker!`) — so between a send and the turn actually starting the
+  session reports `:parked` and an idle timestamp, and a reaper tick inside that
+  window unloads a session the user has just asked to work. Detaching a tab is
+  exactly that window: the client unwatches and sends in the same breath. The
+  DEPTH of the queue is the answer, and it needs no status flag to agree.
+
+  `:queued` is that depth, summarised by the caller rather than handed over as a
+  queue: nothing here reads a session's live state, which keeps this a pure
+  decision a test can state outright."
+  [{:keys [record-status last-active watchers queued] :as s} now idle-ms* grace-ms*]
   (let [status (when record-status (record-status))
         ;; WATCHERS, not subscribers: see `grog.client.loop`'s `!watchers`.
         watched? (pos? (long (or watchers 0)))
@@ -99,6 +113,7 @@
     (cond
       (nil? quiet-for) false                       ; unknown → do nothing
       (= :running status) false                    ; work in flight
+      (pos? (long (or queued 0))) false            ; a prompt queued, not yet started
       (= :needs-input status) false                ; a human is being waited on
       (< quiet-for threshold) false                ; not quiet long enough
       :else true)))

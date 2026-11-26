@@ -18,6 +18,10 @@ contextBridge.exposeInMainWorld("grogAPI", {
   // window focus — required by the question-visibility rule (§3.4.1)
   onFocus: (f) => ipcRenderer.on("grog:focus", (_e, focused) => f(focused)),
   focused: () => ipcRenderer.invoke("grog:focused"),
+  // the OS window title — the ACTIVE conversation, so the taskbar and alt-tab
+  // say which grog window is which. `index.html`'s static <title> is only the
+  // first paint, before any JS runs.
+  setTitle: (text) => ipcRenderer.invoke("grog:set-title", text),
   // where we expect the grog-server unix socket (for "unreachable at …" UX)
   socketPath: () => ipcRenderer.invoke("grog:socket-path"),
   // open a shipped documentation file (docs-relative) in the OS handler; an

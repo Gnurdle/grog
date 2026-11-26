@@ -1442,10 +1442,23 @@
   [id]
   (contains? @!sessions id))
 
+(defn- queue-depth
+  "How many prompts are QUEUED on `s` and not yet taken by the worker.
+
+  The one place this reads a live queue, so that `grog.auto-park/parkable?` can
+  stay a pure decision over plain numbers. A queue that throws is reported as 0 —
+  a reaper that dies on `(size q)` stops reaping every other session — but the
+  depth itself is a `.size` and not a `.peek`: a prompt counts from the moment
+  it is queued, whether or not a turn has started."
+  [s]
+  (try
+    (long (or (.size ^java.util.concurrent.LinkedBlockingQueue (:queue s)) 0))
+    (catch Throwable _ 0)))
+
 (defn live-sessions
   "Every live session in this spine, as the maps the auto-park reaper reads
-  (`:id :record-status :last-active :watchers`). A snapshot copy, so a reaper
-  tick cannot hold a lock while a turn runs.
+  (`:id :record-status :last-active :watchers :queued`). A snapshot copy, so a
+  reaper tick cannot hold a lock while a turn runs.
 
   Deliberately NOT `client/sessions`: that one merges in the parked records from
   disk, which the reaper has no business walking on every tick."
@@ -1456,6 +1469,12 @@
            :record-status (:record-status s)
            :last-active (some-> (:last-active s) deref)
            :watchers (long (or (some-> (:watchers s) deref) 0))
+           ;; WORK IN FLIGHT INCLUDES WORK NOT YET STARTED. `:running?` is only
+           ;; true once the turn has begun, so a prompt still sitting on the
+           ;; queue reads as `:parked` and idle — and the reaper would unload a
+           ;; session the user just asked to work. See
+           ;; `grog.auto-park/parkable?`.
+           :queued (queue-depth s)
            :running? (some-> (:running? s) deref boolean)})
         @!sessions))
 
@@ -1467,7 +1486,12 @@
   delegates to `(park (need) id)`, `need` installs/returns the ACTIVE adapter,
   and a reaper running inside a spine that installed a different one would take
   a different path (and, when it is the same, the extra indirection is pure
-  risk). Hit the session map directly — this fn is IN the adapter."
+  risk). Hit the session map directly — this fn is IN the adapter.
+
+  A QUEUED PROMPT IS ALSO A REFUSAL, for the same reason it is one in
+  `grog.auto-park/parkable?`: the reaper decides on a snapshot and then has to
+  act, and a prompt can be queued in between. Parking a session with work
+  waiting on it silently drops that work."
   [id]
   (let [s (get @!sessions id)]
     (cond
@@ -1479,6 +1503,10 @@
          :error (if (= :running st)
                   "a turn is running in this session — stop it, or wait"
                   "this session is waiting on an answer — answer it, or stop the turn")})
+
+      (pos? (queue-depth s))
+      {:ok false :id id :state "queued"
+       :error "a prompt is queued in this session — it is about to run"}
 
       :else
       (do ((:detach! s) :auto-park)

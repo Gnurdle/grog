@@ -935,6 +935,22 @@ ipcMain.handle("grog:call", (_e, method, params) => call(method, params));
 ipcMain.handle("grog:focused", () => !!(win && win.isFocused()));
 ipcMain.handle("grog:socket-path", () => SOCKET_PATH);
 
+// THE WINDOW TITLE is the ACTIVE CONVERSATION, so the OS taskbar, the window
+// switcher and the alt-tab list say which of several grog windows you are
+// looking at. `index.html`'s static <title> is only the FIRST PAINT — it names
+// the app before any JS runs, which is exactly the moment nothing is open yet.
+//
+// The renderer OWNS the text: it is the only party that knows which tab is
+// active, and a name is not session state (it is derived from the `[url model]`
+// the tab runs). This is a transport, not a decision — so it takes whatever it
+// is given and decides nothing. A window being torn down is not a window to
+// retitle: `win` is null by then on the quit path, and `setTitle` on a destroyed
+// window throws.
+ipcMain.handle("grog:set-title", (_e, text) => {
+  if (win && !win.isDestroyed()) win.setTitle(String(text || "grog"));
+  return true;
+});
+
 // EXIT — "close the last tab" arrives here as "close the window". This is the
 // SAME path as the titlebar ✕: `win.close()` fires `window-all-closed`, which
 // calls `shutdown()`, which detaches from the spine and kills only a spine this

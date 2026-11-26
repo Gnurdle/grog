@@ -44,6 +44,13 @@ role colours while the shell keeps the slate/Tailwind skin.
 
 ### 3.1 Shell
 - **Tabs = sessions**, one per project; **shared status bar** reflecting the *active* tab.
+- **The window title is the focused tab**: `grog - <name>`, so the taskbar, the window
+  switcher and alt-tab say which conversation a window holds. `index.html`'s static
+  `<title>grog</title>` is only the first paint, before any JS runs. The renderer owns
+  the text (`:title-sync`, dispatched from every event that can change the active tab),
+  because it is the only party that knows which tab is active; the main process is a
+  transport (`grog:set-title`). A tab with no name — a restored tab whose name is only
+  on the spine's `:session-list` row — falls back to plain `grog`, never `grog - `.
 - Keys: `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle, `Ctrl+1…9` jump, `Ctrl+T` new tab,
   `Ctrl+W` close, `Ctrl+Shift+T` the tab list, `Ctrl+E` export active transcript.
 - **Closing the LAST tab exits the app.** It used to be refused ("can't close the last

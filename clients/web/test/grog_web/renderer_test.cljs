@@ -34,6 +34,16 @@
 
 (defonce ^:private sent (atom []))
 
+;; Every `setTitle` the renderer asked the main process for, in order. The window
+;; title is the one thing here that is neither an RPC to the spine nor a render,
+;; so it needs its own recorder. (`defonce` takes no docstring here.)
+(defonce ^:private titles (atom []))
+
+;; The count of `setTitle` calls before a no-op `:title-sync`, so the idempotency
+;; check can state "nothing was added" WITHOUT reading the title before it is
+;; awaited — an assertion inside a `let` would run before the dispatch landed.
+(defonce ^:private before-idempotent (atom 0))
+
 (defn- stub!
   "The renderer only ever reaches the main process through `window.grogAPI`, so a
   stub that records calls is enough to observe what was sent.
@@ -63,7 +73,12 @@
                            ;; counts asks proves the renderer actually asked, which
                            ;; is the only part of "the app exits" a renderer test
                            ;; can observe.
-                           :quit (fn [] (when quit-stub (quit-stub)) (js/Promise.resolve true))}
+                           :quit (fn [] (when quit-stub (quit-stub)) (js/Promise.resolve true))
+                           ;; the OS window title: a top-level member, like
+                           ;; `quit`, not an RPC to the spine
+                           :setTitle (fn [text]
+                                       (swap! titles conj (str text))
+                                       (js/Promise.resolve true))}
               :localStorage #js {:getItem (fn [_] nil) :setItem (fn [_ _] nil)}})))
 
 ;; --- seeding ----------------------------------------------------------------
@@ -1863,6 +1878,84 @@
                            true (boolean (re-find #"\+5" txt)))
                    (check! "…and a way to reach the full list"
                            true (boolean (re-find #"All 12 conversations" html)))))))
+
+      ;; THE WINDOW TITLE IS THE FOCUSED TAB. It shipped as a static
+      ;; `<title>grog</title>` in index.html that NOTHING ever replaced, so every
+      ;; grog window was called "grog" — the taskbar, the window switcher and
+      ;; alt-tab could not tell two windows apart, nor say which conversation one
+      ;; of them had.
+      ;;
+      ;; It sits LAST on purpose. A title is not a RENDER, so it cannot be
+      ;; asserted on markup; it is a message to the main process, which is what
+      ;; this records. And because the main process has no state, every check here
+      ;; would otherwise leave the seeded tabs behind for whatever runs next — so
+      ;; there is nothing after it to disturb.
+      ;;
+      ;; THE PATH EVENT IS ASYNCHRONOUS: `:select-tab` dispatches `:title-sync`,
+      ;; and re-frame's `:dispatch` does not run before `dispatch-sync` returns —
+      ;; so a `send!`-style tick is not enough and each step is awaited with one
+      ;; macrotask, the same way `send!` waits for `:send`'s `:dispatch`.
+      (.then (fn [_]
+               (stub!)
+               (println "\nthe window title names the focused tab:")
+               (reset! titles [])
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order ["t#1" "t#2"] :active "t#1"
+                                   :sessions {"t#1" {:id "t#1" :project "ouroboros" :input "" :attachments []}
+                                              "t#2" {:id "t#2" :project "website" :input "" :attachments []}}}])
+               (rf/dispatch-sync [:title-sync])
+               (tick)))
+      (.then (fn [_]
+               (check! "the title is `grog - <the tab's name>`"
+                       "grog - ouroboros" (last @titles))
+               ;; SWITCHING TABS MUST RETITLE. This is the whole point: one
+               ;; window per conversation, and the OS chrome says which.
+               (rf/dispatch-sync [:select-tab "t#2"])
+               (tick)))
+      (.then (fn [_]
+               (check! "switching tabs retitles the window"
+                       "grog - website" (last @titles))
+               ;; AND IT IS IDEMPOTENT. `:title-sync` is dispatched from every
+               ;; path that can change the active tab, so most of them change
+               ;; nothing; a call per keystroke's status line would be a syscall
+               ;; for a title that is already correct.
+               (reset! before-idempotent (count @titles))
+               (rf/dispatch-sync [:title-sync])
+               (settle)))
+      (.then (fn [_]
+               (check! "a title that has not changed is not re-sent"
+                       @before-idempotent (count @titles))
+               ;; CLOSING THE ACTIVE TAB MAKES ANOTHER ONE ACTIVE, so the title
+               ;; must follow — naming the tab you just closed is the same bug
+               ;; the strip would have if it kept painting it.
+               (rf/dispatch-sync [:close-active "t#2"])
+               (tick)))
+      (.then (fn [_]
+               (check! "closing the active tab retitles to the one that is left"
+                       "grog - ouroboros" (last @titles))
+               ;; A TAB WITH NO NAME IS PLAIN `grog`, never `grog - `. A restored
+               ;; (`:asleep?`) tab has no `:project` in the db — its name is on
+               ;; the spine's `:session-list` row — so the fallback has to work,
+               ;; and a trailing dash is a title that reads as a bug.
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order ["t#3"] :active "t#3"
+                                   :sessions {"t#3" {:id "t#3" :input "" :attachments []}}
+                                   :session-list []}])
+               (rf/dispatch-sync [:title-sync])
+               (tick)))
+      (.then (fn [_]
+               (check! "a tab with no name is plain `grog`, not `grog - `"
+                       "grog" (last @titles))
+               ;; …and the SPINE's row for that tab is where the name comes from
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order ["t#4"] :active "t#4"
+                                   :sessions {"t#4" {:id "t#4" :input "" :attachments []}}
+                                   :session-list [{:id "t#4" :project "hothouse"}]}])
+               (rf/dispatch-sync [:title-sync])
+               (tick)))
+      (.then (fn [_]
+               (check! "a restored tab takes its name from the spine's list"
+                       "grog - hothouse" (last @titles))))
 
       (.then (fn [_]
                (println)

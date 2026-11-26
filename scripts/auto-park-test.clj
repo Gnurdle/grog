@@ -39,6 +39,9 @@
    ;; count. See the regression case at the end of section 1.
    :watchers watchers})
 
+(defn- queued-sess [id status quiet-ms watchers queued]
+  (assoc (sess id status quiet-ms watchers) :queued queued))
+
 ;; A reaper harness: the sessions the fake spine reports, and what got parked.
 (defn- run-tick [sessions & {:keys [idle-ms grace]}]
   (let [parked (atom [])]
@@ -77,6 +80,29 @@
 (check! "…and a session the SPINE alone has subscribed to (the old bug: 1)
          is NOT parked at idle, because 1 watcher IS a client"
         [] (run-tick [(sess "one" :parked (inc idle) 1)]))
+
+;; A QUEUED PROMPT IS WORK IN FLIGHT. `:running?` only becomes true once the
+;; worker has taken the prompt off the queue and started the turn, so between a
+;; send and that moment the session reports `:parked` AND an idle timestamp —
+;; the window in which the reaper unloaded a session the user had just asked to
+;; work, which is what made "background this tab" a lie. Detaching a tab lands
+;; in exactly that window: the client unwatches and sends in the same breath.
+(println "\n=== 1b. a queued prompt is work in flight ===")
+(check! "a session with a QUEUED prompt is never parked, however idle"
+        [] (run-tick [(queued-sess "q" :parked (* 10 idle) 0 1)]))
+(check! "…and neither is one with several queued"
+        [] (run-tick [(queued-sess "q2" :parked (* 10 idle) 0 3)]))
+(check! "…even WATCHED and past its grace, a queued prompt spares it"
+        [] (run-tick [(queued-sess "q3" :parked (* 10 idle) 1 1)]))
+(check! "an EMPTY queue is exactly as parkable as no queue at all (0 != absent)"
+        ["q4"] (run-tick [(queued-sess "q4" :parked (inc idle) 0 0)]))
+;; ONE pair, so the difference is the QUEUE and nothing else: same id, same
+;; status, same idle timestamp, same watchers.
+(check! "the same session, twice: empty queue parks, one queued prompt spares it"
+        [["qx"] []] [(run-tick [(queued-sess "qx" :parked (inc idle) 0 0)])
+                      (run-tick [(queued-sess "qx" :parked (inc idle) 0 1)])])
+(check! "a queued prompt defeats the ONLY case that would otherwise park it"
+        [] (run-tick [(queued-sess "q6" :parked (inc idle) 0 1)]))
 
 (println "\n=== 2. what it DOES park ===")
 (check! "an idle, unwatched, parked session is parked"

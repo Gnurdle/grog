@@ -230,6 +230,16 @@ jobs:
       - name: The session map carries the handlers stop/model/park dereference
         run: env GROG_MCP_ENABLED=0 clojure -M scripts/session-park-test.clj
 
+      # …AND IT NEVER REAPS WORK. The reaper runs UNATTENDED, an hour after you
+      # stopped looking, and the one thing it must not do is unload a session
+      # that has work to do — a turn in flight, a prompt queued but not yet
+      # started, a human being waited on, a tab you are looking at. That last
+      # window is the one that made "background this tab" a lie: `:running?` is
+      # only true once the worker has taken the prompt off the queue, so for a
+      # moment a busy session reports itself idle and parkable.
+      - name: Auto-park never reaps work in flight
+        run: clojure -M scripts/auto-park-test.clj
+
       # DIST RETENTION. `bb dist` now prunes ./dist down to the newest two
       # versions — and it runs UNATTENDED, on every release, against the directory
       # holding that release's installers. So the prune is tested rather than

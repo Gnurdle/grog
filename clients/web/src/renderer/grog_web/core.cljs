@@ -662,7 +662,8 @@
       (if (contains? (:sessions db) id)
         ;; already-open project: the server returns the existing session id.
         ;; Focus it; do NOT clobber its transcript.
-        {:db (assoc db :active id :opened? true)}
+        {:db (assoc db :active id :opened? true)
+         :dispatch [:title-sync]}
         (let [db (-> db
             (assoc-in [:sessions id]
                       {:id id :project (:project snap)
@@ -714,9 +715,15 @@
           ;; bad one: the count says that directly, and a brand-new session has
           ;; none. We are also already inside the "this tab does not exist yet"
           ;; branch, so there is nothing on screen to protect.
-          (cond-> {:db db}
-            (pos? (long (or (:messages-count snap) 0)))
-            (assoc :dispatch [:history-load id])))))))
+          ;; BOTH KEYS GO IN ONE MAP, and `merge` rather than a `cond->` with a
+          ;; map literal beside it. `cond->` returns its SECOND form when the
+          ;; test fails, so the literal REPLACED `{:db db}` instead of adding to
+          ;; it — a tab with no history then opened with no db change at all,
+          ;; which is what broke the resume/replay tests. `merge` is additive by
+          ;; construction, so the title cannot depend on the message count.
+          (merge {:db db :dispatch [:title-sync]}
+                 (when (pos? (long (or (:messages-count snap) 0)))
+                   {:dispatch-n [[:history-load id]]})))))))
 
 (rf/reg-event-db :dismiss-bootstrap
   "Leave the getting-started landing for the transcript. Sticky for the session,
@@ -768,7 +775,11 @@
              ;; PICKING A TAB FROM THE TAB LIST IS A NAVIGATION, so the list gets
              ;; out of the way. Only when the list is what is open — a tab switch
              ;; from the strip must not close some unrelated dialog.
-             (= :tabs (:dialog db)) (assoc :dialog nil))})))
+             (= :tabs (:dialog db)) (assoc :dialog nil))
+       ;; THE WINDOW TITLE FOLLOWS THE TAB. `:dispatch` and not `:fx`, because it
+       ;; must run AFTER the `:active` change above: a title from the db this
+       ;; event RECEIVED would name the tab you just left.
+       :dispatch [:title-sync]})))
 (rf/reg-event-db :focus     (fn [db [_ f]] (assoc db :focused? f)))
 (rf/reg-event-db :input     (fn [db [_ s]] (assoc-in db [:sessions (:active db) :input] s)))
 
@@ -1756,6 +1767,70 @@
       (when-let [q (.-quit js/window.grogAPI)] (.call q js/window.grogAPI))
       (catch :default _ nil))))
 
+;; --- the window title, as an effect -----------------------------------------
+;;
+;; The OS title is "grog - <the focused tab's name>", so the taskbar, alt-tab and
+;; window switcher say which conversation you are looking at. Until now the static
+;; `<title>grog</title>` in index.html was the only title anywhere, and it was
+;; never replaced — so every window was "grog", and two windows were
+;; indistinguishable.
+;;
+;; THE RENDERER DECIDES THE TEXT, in ONE place (`:title`), because it is the only
+;; party that knows which tab is active. This effect only carries it.
+;;
+;; ABSENT IS FINE, for the same reason `:quit-client` tolerates it: an older
+;; preload or a bare test harness has no `setTitle`, and a title that throws
+;; inside an event handler would take the whole event's `:db` change with it.
+(rf/reg-fx :title
+  (fn [text]
+    (try
+      (when-let [f (.-setTitle js/window.grogAPI)] (.call f js/window.grogAPI (str text)))
+      (catch :default _ nil))))
+
+(defn- title-of
+  "The window title for `db`: `grog - <the focused tab's name>`.
+
+  Read from the DB and nothing else, deliberately. A subscription would have to
+  come from a mounted component (`rf/subscribe` OUTSIDE a reactive context is
+  what the console fills with warnings about), and a title is not a rendering
+  concern — so this reads the same maps the tab strip reads, in one place, and
+  the events below are the one list of things that can change it.
+
+  THE NAME IS NOT `:project`. The tab label and the title are the same idea (see
+  `tab-view`), so a conversation gets a real name the moment `/rename` exists,
+  and the title follows it for free. Today both fall back to the project.
+
+  A TAB WITH NO NAME FALLS BACK TO PLAIN `grog`, never to `grog - `. A restored
+  (`:asleep?`) tab has no `:project` in the db — the name is on the spine's
+  `:session-list` row instead — so this prefers that, and only then gives up.
+  A trailing dash is a title that looks like a bug, which is worse than the
+  generic name it already had."
+  [db]
+  (let [id (:active db)
+        sess (get-in db [:sessions id])
+        nm (or (some-> (:name sess) str str/trim not-empty)
+               (some-> (:project sess) str str/trim not-empty)
+               (some->> (:session-list db)
+                        (some #(when (= id (:id %)) %))
+                        :project str str/trim not-empty))]
+    (if nm (str "grog - " nm) "grog")))
+
+(rf/reg-event-fx :title-sync
+  "Push the window title if it CHANGED. `:db` carries nothing, so this can be an
+  `:fx` from any event without touching that event's state.
+
+  Idempotent on purpose: it is dispatched from every path that can change the
+  active tab, which means many of them are no-ops. Comparing against what was
+  last sent keeps the redundant ones off the IPC channel — `setTitle` on every
+  keystroke's status line would be a syscall per keystroke for a title that is
+  already correct."
+  (fn [{:keys [db]} _]
+    (let [want (title-of db)]
+      (if (= want (:title-sent db))
+        {}
+        {:db (assoc db :title-sent want)
+         :fx [[:title want]]}))))
+
 (rf/reg-event-fx :close-active
   "Close a tab. `id` defaults to the active one (Ctrl+W, and each tab's ✕).
 
@@ -1803,7 +1878,15 @@
              ;; THE LAST TAB IS THE WAY OUT. `:fx` so the db change above lands
              ;; first (the strip briefly paints empty, which is honest) and the
              ;; window then closes on the ordinary teardown.
-             :fx (when (empty? new-order) [[:quit-client]])}))))))
+             ;;
+             ;; …AND THE TITLE IS RE-SYNCED FIRST, because closing the ACTIVE tab
+             ;; makes another one active: a title still naming the tab you just
+             ;; closed is the same bug the tab strip would have if it kept
+             ;; painting the closed tab. A title left alone on the way out does
+             ;; not matter — the window is going.
+             :fx (if (empty? new-order)
+                   [[:quit-client]]
+                   [[:dispatch [:title-sync]]])}))))))
 
 (rf/reg-event-fx :key-escape
   (fn [{:keys [db]} _]
