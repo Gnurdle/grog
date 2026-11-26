@@ -240,6 +240,20 @@ jobs:
       - name: Auto-park never reaps work in flight
         run: clojure -M scripts/auto-park-test.clj
 
+      # BACKGROUNDING A TAB, which is the feature those two fixes serve: a
+      # detach must WRITE the record (it used to be written only at turn end, so
+      # closing a tab mid-turn lost the turn just paid for), and a session with a
+      # prompt queued but not yet started must never be parked.
+      - name: A backgrounded tab keeps its conversation and its work
+        run: clojure -M scripts/background-tab-test.clj
+
+      # THE VERSION BUMP in the release job, without a build. It must bump ONLY
+      # after a successful build (a number consumed by a failed build is skipped
+      # silently forever) and only the PATCH per commit (the minor is a release
+      # wave). Both failures are silent, which is why they are pinned.
+      - name: The CI release bumps the version, and only after a build
+        run: bb scripts/ci-release-test.clj
+
       # DIST RETENTION. `bb dist` now prunes ./dist down to the newest two
       # versions — and it runs UNATTENDED, on every release, against the directory
       # holding that release's installers. So the prune is tested rather than
@@ -410,7 +424,21 @@ jobs:
         # Installers ship NO speech model: voice input needs whisper.cpp's
         # engine (from the user's package manager) plus a ggml model the user
         # supplies — see models/README.md for where the client looks.
-        run: xvfb-run -a bb dist --target all
+        #
+        # A TAG OWNS THE NUMBER: v0.5.0 must build 0.5.0, not "one more than
+        # VERSION". A branch build mints the next PATCH and commits it back, ONLY
+        # if the build succeeded — a number consumed by a failed build is skipped
+        # silently forever. Set GROG_GIT_PUSH_TOKEN + permissions: contents:write
+        # to write back; without them the bump commit FAILS on purpose rather
+        # than shipping one version twice, so use --no-bump if you version in the
+        # tag only.
+        run: |
+          if [ -n "${GITHUB_REF_NAME:-}" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            echo "tag ${GITHUB_REF_NAME} — building it, not bumping"
+            xvfb-run -a bb dist --target all
+          else
+            xvfb-run -a bb scripts/ci_release.clj --target all --force
+          fi
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

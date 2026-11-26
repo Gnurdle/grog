@@ -27,7 +27,25 @@
 #     to github.com. It cannot prompt for credentials, so supply a deploy key or
 #     a stored credential if that repo is ever private. This is the one network
 #     dependency in the build that is not a package registry.
-#   * To write back to the repo (this pipeline does not), CI_JOB_TOKEN works.
+#   * THE DIST JOB COMMITS THE VERSION BUMP back to the branch. That needs a
+#     token with WRITE access — `CI_JOB_TOKEN` cannot push to a protected
+#     branch, and cannot push at all on GitLab < 17 without the "CI/CD job token
+#     allowlist". So it uses the same credential you already need for releases:
+#
+#       a project access token (role Developer+, scope api) in a masked,
+#       protected CI/CD variable named GROG_GIT_PUSH_TOKEN, and a
+#       before_script on the dist job placing it in the remote URL:
+#
+#         before_script:
+#           - git config user.name  "${GITLAB_USER_NAME:-grog ci}"
+#           - git config user.email "${GITLAB_USER_EMAIL:-ci@${CI_SERVER_HOST}}"
+#           - git remote set-url origin
+#               "https://oauth2:${GROG_GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+#
+#     WITHOUT IT the bump commit fails and the job FAILS (deliberately: a job
+#     that silently skips the version would ship the same number twice, which is
+#     the bug the bump exists to stop). Pass `--no-bump` if you would rather
+#     version in the tag only.
 #
 # ---------------------------------------------------------------------------
 # Keeping this in lockstep with GitHub:
@@ -157,13 +175,22 @@ test:
     - clojure -M scripts/context-overflow-test.clj    # overflow distills, never kills
     - clojure -M scripts/session-store-test.clj       # a session record round-trips
     - clojure -M scripts/session-park-test.clj        # park keeps, resume restores, destroy removes
+    # BACKGROUNDING A TAB: a detach writes the record (it used to be written only
+    # at turn end, so closing a tab mid-turn lost the turn), and a queued prompt
+    # is never parked (the reaper saw `:parked` + idle between a send and the
+    # start, and unloaded the session just asked to work).
+    - clojure -M scripts/background-tab-test.clj
     - clojure -M scripts/session-rpc-smoke.clj        # and the same, over the REAL wire
     # the spine STANDS ALONE: a daemon publishes an endpoint, outlives its
     # clients, and refuses unauthenticated TCP. Hermetic (own config home +
     # runtime dir + ephemeral port), so it cannot disturb or read a real spine.
     - clojure -M scripts/spine-standalone-test.clj
-    # auto-park: the POLICY (four refusals + two clocks), offline and instant
+    # auto-park: the POLICY (refusals + two clocks), offline and instant
     - clojure -M scripts/auto-park-test.clj
+    # THE VERSION BUMP in the dist job, without a build: it must bump ONLY after
+    # a successful build, and only the patch digit per commit. Both silent
+    # failures. Needs babashka (`bb`), not the JVM — it shells out to `bb dist`.
+    - bb scripts/ci-release-test.clj
     # the endpoint DIRECTORY: many spines, and derived (not trusted) liveness
     - clojure -M scripts/registry-test.clj
     # the spine's new wiring: it registers itself, and the reaper really runs
@@ -220,13 +247,55 @@ dist:
     - *clj-cache
     - *web-cache
   timeout: 45m
+  # THE BUMP COMMIT NEEDS AN IDENTITY AND A PUSH CREDENTIAL. GitLab's runner has
+  # neither by default, and `ci_release.clj` commits as its last step (a failure
+  # to commit is a FAILURE, not a silent skip — see the header). Set
+  # GROG_GIT_PUSH_TOKEN as a masked, protected CI/CD variable; see the runner
+  # prerequisites at the top of this file for what it must be allowed to do.
+  # NB: the alias is INLINE (`- *setup-toolchain` would make this an ARRAY OF
+  # ARRAYS — GitLab then runs a single nonsensical command, which is exactly the
+  # footgun the `default:` block below warns about; verified with a YAML load).
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends ca-certificates curl git openssh-client unzip zip xz-utils
+    - dpkg --add-architecture i386 && apt-get update
+    - apt-get install -y wine wine32 wine64 xvfb xauth
+    - apt-get install -y libfuse2t64 || apt-get install -y libfuse2
+    - apt-get install -y openjdk-21-jdk-headless
+    - curl -fsSL -o /tmp/linux-install.sh https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+    - chmod +x /tmp/linux-install.sh && /tmp/linux-install.sh
+    - curl -fsSL -o /tmp/bb-install https://raw.githubusercontent.com/babashka/babashka/master/install
+    - chmod +x /tmp/bb-install && /tmp/bb-install --dir /usr/local/bin
+    - curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
+    - bash /tmp/nodesource_setup.sh && apt-get install -y nodejs
+    - git config --system --add safe.directory '*'
+    - java -version && node --version && clojure --version && bb --version
+    - git config user.name  "${GITLAB_USER_NAME:-grog ci}"
+    - git config user.email "${GITLAB_USER_EMAIL:-ci@${CI_SERVER_HOST}}"
+    - |
+      if [ -n "${GROG_GIT_PUSH_TOKEN:-}" ]; then
+        git remote set-url origin "https://oauth2:${GROG_GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      fi
   script:
     # npm ci here DOES download the Electron binary (needed to package).
     - cd clients/web && npm ci && cd ../..
     # xvfb-run gives Wine a display for the NSIS uninstaller pass. WINEDLLOVERRIDES
     # is set by build_dist.clj itself for the cross-build (it stops Wine's
     # interactive "install Wine Mono?" dialog from hanging a headless build).
-    - xvfb-run -a bb dist --target all
+    # BUILD, THEN BUMP. `ci_release` runs `bb dist` and, only if it SUCCEEDED,
+    # mints the next patch version and commits it back. A version bumped before a
+    # failed build is a number consumed by nothing, so the ordering is the whole
+    # contract (pinned by scripts/ci-release-test.clj).
+    #
+    # `--no-bump` on a TAG: the tag already names the version, and a release
+    # must carry the number it was tagged with, not one more than VERSION said.
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        echo "tag ${CI_COMMIT_TAG} — building it, not bumping"
+        xvfb-run -a bb dist --target all
+      else
+        xvfb-run -a bb scripts/ci_release.clj --target all --force
+      fi
   artifacts:
     name: "grog-$CI_COMMIT_SHORT_SHA"
     when: on_success

@@ -680,6 +680,21 @@
                        :model-choice (:choice snap)
                        :trust (boolean (:trust snap))
                        :running? (boolean (:running? snap))
+                       ;; WHAT IT IS WAITING ON. The spine's `:approval` and
+                       ;; `:question` events are a LIVE stream with no replay, so
+                       ;; a tab detached when the turn asked kept nothing:
+                       ;; re-attaching showed a turn that looked merely busy,
+                       ;; with the dialog gone and the wait on its way to
+                       ;; rejecting on a timer. `session` now reports these out
+                       ;; of the live atoms, so the tab can offer them again —
+                       ;; which is most of what "background a tab" has to mean.
+                       ;;
+                       ;; `:answer` is absent on purpose: it is a callback into
+                       ;; the SPINE's process, so answering stays a separate RPC
+                       ;; (`:answer-approval` / `:answer-question`), exactly as
+                       ;; the live event's `:answer` is for the live stream.
+                       :pending-approval (:pending-approval snap)
+                       :pending-question (:pending-question snap)
                        ;; THE CONVERSATION'S RUNNING TOTAL COMES WITH THE SNAPSHOT.
                        ;; It was DROPPED here, so every opened or resumed tab showed
                        ;; `0 tok` until its next turn finished — the tab forgot what
@@ -2392,6 +2407,14 @@
 (rf/reg-sub :pending-questions
   (fn [db _] (->> (:sessions db) (keep (fn [[id s]] (when (:pending-question s) id))) set)))
 
+;; A TAB THAT IS BLOCKED ON A TOOL APPROVAL. A second set rather than one
+;; "blocked" set, because the two are different dialogs and `tab-dot-class`
+;; colours them differently — an amber pulse for a question, the approval's own
+;; colour for a tool. Both exist because the spine now reports the LIVE atoms on
+;; `session`, so a tab that was detached when the turn asked still knows.
+(rf/reg-sub :pending-approvals
+  (fn [db _] (->> (:sessions db) (keep (fn [[id s]] (when (:pending-approval s) id))) set)))
+
 ;; --- views -----------------------------------------------------------------
 
 (defn- role-label [kind]
@@ -2825,6 +2848,9 @@
   finished turn waiting on you."
   [pending sessions id]
   (cond
+    ;; `pending` is BOTH sets — questions and approvals — because either one
+    ;; means "this tab is blocked on you". Which dialog it is is the dot's
+    ;; colour (`tab-dot-class`), not a different state.
     (contains? pending id)              :question
     (get-in sessions [id :waiting?])    :waiting
     (get-in sessions [id :running?])    :streaming
@@ -2908,7 +2934,11 @@
 
 (defn- tab-strip []
   (let [order @(rf/subscribe [:order]) active @(rf/subscribe [:active])
-        pending @(rf/subscribe [:pending-questions]) sessions @(rf/subscribe [:sessions])
+        ;; BLOCKED ON YOU — a question or a tool approval, one set. The strip
+        ;; needs "does this tab want me", and which dialog is the dot's colour.
+        pending (into @(rf/subscribe [:pending-questions])
+                      @(rf/subscribe [:pending-approvals]))
+        sessions @(rf/subscribe [:sessions])
         ;; HOW MANY ARE HIDDEN. We cannot know the pixel width of the strip from
         ;; here, so this is not a measurement — it is the honest, cheap signal:
         ;; past a comfortable number the strip is already scrolling or squeezing,
@@ -3241,7 +3271,8 @@
   See `grog-web.renderer-test`.
   "
   []
-  (let [pending @(rf/subscribe [:pending-questions])
+  (let [pending (into @(rf/subscribe [:pending-questions])
+                     @(rf/subscribe [:pending-approvals]))
         connected? @(rf/subscribe [:connected?])
         active @(rf/subscribe [:active])
         sess (get-in @(rf/subscribe [:sessions]) [active])
@@ -3696,7 +3727,11 @@
 ;; dot or a tooltip can never drift between the two surfaces.
 (defn- tabs-dialog []
   (let [order @(rf/subscribe [:order]) active @(rf/subscribe [:active])
-        pending @(rf/subscribe [:pending-questions]) sessions @(rf/subscribe [:sessions])
+        ;; both sets, like the strip: a tab blocked on a tool approval is as
+        ;; blocked as one blocked on a question, and the list must say so.
+        pending (into @(rf/subscribe [:pending-questions])
+                      @(rf/subscribe [:pending-approvals]))
+        sessions @(rf/subscribe [:sessions])
         ctx {:active active :pending pending :sessions sessions}]
     [overlay
      [:div {:class "card rounded-xl shadow-2xl p-4 space-y-3 w-[560px] max-w-[94vw] max-h-[85vh] flex flex-col"}

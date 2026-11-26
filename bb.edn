@@ -16,6 +16,14 @@
   dist:fast {:doc "Same as `dist` but reuse the already-built jars (--skip-jars)."
              :task (shell "bb scripts/build_dist.clj" "--skip-jars")}
 
+  ;; THE CI ENTRY POINT: build, and then (only if the build worked) mint the next
+  ;; patch version and commit it. `bb dist` never changes VERSION, so on CI every
+  ;; build of the branch reused one number and overwrote the previous artifacts.
+  ;; See scripts/ci_release.clj for the reasoning; `--dry-run` says what it would
+  ;; do without building.
+  dist:ci   {:doc "Build the release AND version it: runs `bb dist` (args forwarded), then bumps the PATCH in ./VERSION and commits it — only if the build succeeded. A tag (CI_COMMIT_TAG=vX.Y.Z) supplies the version instead, so nothing is bumped. Flags: --dry-run, --no-bump, --minor (a release wave), --force (commit into a dirty non-CI tree)."
+             :task (apply shell "bb" "scripts/ci_release.clj" *command-line-args*)}
+
   ;; `bb dist` now builds BOTH installers by default, so `release` is just a
   ;; readable alias for it — one implementation, two names people reach for.
   ;; On Linux the Windows step needs Wine: electron-builder runs the

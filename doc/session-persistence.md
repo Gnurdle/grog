@@ -119,6 +119,44 @@ Two properties worth naming:
   undoable (resume), and `destroy` is the only irreversible call — so it is the
   only one the GUI asks about.
 
+### 4.1 Backgrounding: close the tab, keep the turn
+
+Closing a tab is a DETACH. Two things had to become true for that to mean
+"background it and come back later" rather than "and after an hour it is gone":
+
+- **A detach writes the record**, always, before anything else. It used to be
+  written only at TURN END, so closing a tab mid-turn left whatever an earlier
+  turn wrote — the turn you had just paid for was not in the file. `persist!`
+  records `:running` when a turn is in flight, and `observed-state` derives
+  `:interrupted` for a record whose writer is gone, so a mid-turn record
+  resumes rather than becoming a tombstone.
+- **A session with work in flight is never parked, and stays stoppable.** The
+  reaper's `parkable?` and the park seam both refuse a session whose queue has
+  a prompt in it — `:running?` only becomes true once the worker has TAKEN the
+  prompt off the queue, so between a send and the start a busy session reports
+  itself `:parked` and idle, and a tick in that window unloaded the session the
+  user had just asked to work. Detaching a tab lands in exactly that window:
+  the client unwatches and sends in the same breath.
+
+  So `close` on a session with work in flight keeps it IN the registry. That is
+  what makes it findable (the sessions list) and stoppable (`stop`) — dropping
+  it would leave a turn running that nothing can reach or call off, which is
+  worse than killing it. When the turn ends the session is idle and unwatched,
+  so the ordinary clock reaps it to its record and `resume` brings it back.
+
+A detach also does NOT kill the MCP child while a turn is running: it used to
+stop it unconditionally, which destroyed the tool server the turn was talking
+to. A stop, a destroy and a shutdown still end everything at once — that is the
+other word, and a child kept alive for a turn nobody wants is a leak.
+
+**An approval or a question asked while you were away is not lost, but it is
+not visible either.** Both are blocking waits with a 10-minute timeout, and
+both now write `:needs-input` to the record AT THE ASK, so re-attaching a tab
+sees that a tool call or a question is waiting and can answer it (the renderer
+re-reads `:pending-approval` / `:pending-question` from the snapshot). What is
+NOT built: a tray badge or any out-of-window notice, so a background turn that
+asks something waits on a clock you cannot see.
+
 ## 5. The GUI: seeing the states
 
 **Sessions** dialog — toolbar `sessions · N`, or `Ctrl+Shift+S`. It lists every
@@ -247,6 +285,7 @@ The desktop app then just attaches. `systemctl --user status grog-server`, or
 | the record round-trips: conversation, model, trust, usage, loaded tools | `scripts/session-store-test.clj` |
 | a `running` claim from a dead pid reads **interrupted**; ids are project-safe; the size guard keeps structure and drops payload | same |
 | detach keeps, destroy removes, `open` reuses, resume reloads the message list | `scripts/session-park-test.clj` (drives the real adapter) |
+| a detach WRITES the record (so a mid-turn close is resumable), and a queued prompt is never parked — by the policy or by the seam | `scripts/background-tab-test.clj` (drives the real adapter) |
 | the dialog loads from the spine, all four states, park refusal shown, destroy asks, replay-on-join does not rewind | `clients/web/test/grog_web/renderer_test.cljs` (`npm run test:renderer`) |
 | a standalone daemon publishes an endpoint, outlives the client that created a session, refuses unauthenticated TCP, and un-publishes on stop | `scripts/spine-standalone-test.clj` |
 | the real Electron client ATTACHES to a standing spine instead of spawning a twin, and a closed window kills nothing | `scripts/electron-smoke-attach.js` |

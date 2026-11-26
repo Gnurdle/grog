@@ -46,8 +46,45 @@
 ;; `/model rm` handler up here also has to tell the live tabs a name is gone.
 (declare refresh-model-labels!)
 
+(defn- pending-approval
+  "The approval session map `s` is BLOCKED on, or nil — the shape a re-attaching
+  tab needs to offer the dialog.
+
+  Read from the live `!approvals` atom, which is keyed by id and holds the
+  promise (and, so the answer can whitelist the right tool, the tool's name).
+  The ARGUMENTS and the SUMMARY are not kept in that map, so they are absent
+  here: the tab can still say which tool is waiting, and answering it is what
+  unblocks the turn. Details the user would have seen live are in the
+  transcript's approval event, not in this summary."
+  [s]
+  (when-let [[aid {:keys [name]}] (first (sort-by key @(:approvals s)))]
+    {:id aid :name (str name)}))
+
+(defn- pending-question
+  "The question session map `s` is BLOCKED on, or nil.
+
+  A question keeps no side table (unlike `!approvals`): `!questions` maps id ->
+  promise, and the PROMPT, the OPTIONS and `allowFreeform?` are carried by the
+  published `:question` event only. So a re-attached tab learns that a question
+  is pending and which id answers it, and answering it is what unblocks the
+  turn; the wording is in the transcript the tab replays."
+  [s]
+  (when-let [qid (first (sort (keys @(:questions s))))]
+    {:questionId qid}))
+
 (defn- dbg! [& xs]
   (.println System/err (str "[grog-debug] " (apply str (interpose " " (map str xs))))))
+
+(defn- queue-depth-of
+  "How many prompts are QUEUED on `queue` and not yet taken by the worker.
+
+  Defined here, beside `dbg!` and long before `live-sessions`, because
+  `detach-fn!` needs it: the two ask the same question of the same kind of
+  queue, so they must not be two implementations of it."
+  [^java.util.concurrent.LinkedBlockingQueue queue]
+  (try
+    (long (or (.size queue) 0))
+    (catch Throwable _ 0)))
 
 (defn- sdbg!
   "`dbg!` for a line that belongs to ONE session, so it carries the session tag
@@ -495,13 +532,60 @@
         ;; DETACH — "I am done looking at this tab", not "throw this away".
         ;; Side effects only; the CALLER decides whether this process drops it
         ;; from its registry (`close` does, a mid-turn park does not).
+        ;;
+        ;; A DETACH DOES NOT KILL A RUNNING TURN. It used to stop the MCP child
+        ;; unconditionally, so closing the tab of a session mid-turn destroyed the
+        ;; tool server the turn was talking to: the turn then failed on its next
+        ;; tool call, and the record — written at TURN END — had nothing from the
+        ;; turn at all. That made "background a tab and come back to it" a story
+        ;; about a feature that is nearly there, and the nearly is the whole
+        ;; problem: from the outside, a killed turn and an aborted one look the
+        ;; same, so the tab's state would claim a turn is in flight that has in
+        ;; fact been dead for a minute.
+        ;;
+        ;; So a DETACHED session with a turn in flight KEEPS ITS WORKER and its
+        ;; MCP child, and gives back the project lock — the lock is a claim about
+        ;; who may write, and a parked-but-running session is still writing. The
+        ;; turn ends on its own, writes its record, and the session then goes
+        ;; quiet. A destroy, a shutdown, or an explicit stop still ends it at
+        ;; once: those are all "stop", and this is "look away".
         detach-fn!
         (fn [reason]
-          (when-let [c @!mcp] (try (mcp/stop! c) (catch Throwable _ nil)))
-          (reset! !mcp nil)
-          (reset! connected false)
-          (session/release! project)
+          ;; …UNLESS THE TURN HAS BEEN CALLED OFF. "Look away" keeps the work
+          ;; running; a STOP, a DESTROY, or a SHUTDOWN is the other word
+          ;; entirely, and keeping a child alive for a turn nobody wants would
+          ;; leak an MCP process past the app. `!cancel` is set by both stop
+          ;; paths, and `!shutting-down` by the server's teardown, which closes
+          ;; every session on the way out.
+          (let [busy? (and (not @!cancel) (not @!shutting-down)
+                           (boolean (or @running? (pos? (queue-depth-of queue)))))]
+            (if busy?
+              (sdbg! state "detached:" (name (or reason :client))
+                      "with a turn in flight — keeping the worker and the MCP child")
+              (do
+                (when-let [c @!mcp] (try (mcp/stop! c) (catch Throwable _ nil)))
+                (reset! !mcp nil)
+                (reset! connected false)
+                (session/release! project))))
+          ;; THE RECORD, ALWAYS, AND BEFORE ANYTHING ELSE. A detach is the last
+          ;; moment this process is guaranteed to be alive (a client-close may be
+          ;; followed by the window going away), so the conversation is written
+          ;; here whether or not a turn is in flight. `persist!` records `:running`
+          ;; as the status when it is set, and `session-store/observed-state`
+          ;; derives `:interrupted` for a record whose writer is gone — so a
+          ;; mid-turn record is resumable rather than a tombstone, and a turn that
+          ;; finishes after the detach writes the completed one over it.
           (persist!)
+          ;; THE LAST CHILD IS STOPPED FOR EVERY REASON THAT ENDS A SESSION.
+          ;; The busy branch above skipped the stop for "look away"; a destroy,
+          ;; a park, a shutdown and a client-close all end it, and a parked
+          ;; session must not hold an MCP process at all (that is what a park
+          ;; is for). Closing the tab is `:client-close`, which is a detach, not
+          ;; a park — the session stays live in the spine and keeps working.
+          (when-not (= :client-close reason)
+            (when-let [c @!mcp] (try (mcp/stop! c) (catch Throwable _ nil)))
+            (reset! !mcp nil)
+            (reset! connected false))
           (sdbg! state "detached:" (name (or reason :client)) "status=" (name (record-status)))
           nil)
 
@@ -533,6 +617,15 @@
                                     :name (str name)
                                     :args arguments
                                     :summary (str summary)})
+              ;; TELL A TAB THAT COMES BACK. `:approval` above is a LIVE event,
+              ;; and the spine's stream has no replay: a tab detached when the
+              ;; turn asked kept nothing, so re-attaching showed a turn
+              ;; "running" with no dialog while the wait below was on its way to
+              ;; rejecting ten minutes later on a timer's say-so. The record is
+              ;; written HERE, at the ask, so `session` can say what it is
+              ;; waiting on and the tab can offer it — see
+              ;; `:session-attach`'s re-run of `:pending-approval`.
+              (persist!)
               (let [d (deref p answer-timeout-ms ::timeout)]
                 (swap! !approvals dissoc aid)
                 (case d
@@ -554,7 +647,12 @@
                   (do (try (ecacfg/approve-tool! (str name)) (catch Throwable _ nil))
                       :approve)
 
-                  (or d :reject))))))
+                  ;; THE ASK IS OVER, so the record must stop claiming it is
+                  ;; waiting on one: a resumed tab that showed the dialog for an
+                  ;; approval that was answered an hour ago is a dead control.
+                  (let [v (or d :reject)]
+                    (persist!)
+                    v))))))
 
         ask-user!
         (fn [{:keys [prompt options allow-freeform?]}]
@@ -562,13 +660,23 @@
                 p (promise)]
             (swap! !questions assoc qid p)
             (touch!)
+            ;; `:answer` is a local callback: it cannot ride in a record, so a
+            ;; resumed tab gets the real one from the SPINE (`:question`), and
+            ;; this one only serves the live stream.
             (chat/publish! state {:type :question
                                   :prompt (str prompt)
                                   :options (when (seq options) (vec options))
                                   :allowFreeform? (not (false? allow-freeform?))
                                   :answer (fn [res] (deliver p res))})
+            ;; SEE `approve!`: the live `:question` has no replay, so a tab
+            ;; detached while the model was waiting kept nothing. This records
+            ;; `:needs-input` AT THE ASK, so re-attaching can offer it.
+            (persist!)
             (let [r (deref p answer-timeout-ms ::timeout)]
               (swap! !questions dissoc qid)
+              ;; the ask is over, so the record must stop claiming it is waiting
+              ;; on one — same reasoning as the approval's `persist!`
+              (persist!)
               (if (= r ::timeout)
                 "[no answer — the user did not respond]"
                 (if (:cancelled r)
@@ -1199,6 +1307,10 @@
          ;; the layer below the broken one. See section 9 of that file.
          :stop! stop-fn!
          :persist! persist! :record-status record-status :running? running?
+         ;; IS THERE WORK IN FLIGHT — a turn running, or a prompt queued and not
+         ;; yet taken? One predicate, so `close` and `detach!` cannot disagree
+         ;; about whether the turn survives.
+         :busy? (fn [] (boolean (or @running? (pos? (queue-depth-of queue)))))
          ;; the auto-park inputs — see `grog.auto-park/parkable?`
          :last-active !last-active :watchers !watchers :touch! touch!
          :set-model! set-model-fn :set-trust! set-trust-fn}]
@@ -1237,7 +1349,16 @@
   (close [_ id]
     (when-let [s (get @!sessions id)]
       ((:detach! s) :client-close)
-      (swap! !sessions dissoc id)
+      ;; CLOSING THE TAB OF A SESSION WITH WORK IN FLIGHT KEEPS IT IN THE SPINE.
+      ;; That is the whole of "background it and come back later": the tab goes,
+      ;; the turn keeps running, and the session is still findable (the sessions
+      ;; list) and still stoppable (`stop`) — whereas dropping it from the
+      ;; registry here would leave a turn running that nothing can reach or call
+      ;; off, which is worse than killing it. When the turn ends the session is
+      ;; simply idle and unwatched, so auto-park reaps it to its record on the
+      ;; normal clock, and `resume` brings it back.
+      (when-not ((:busy? s))
+        (swap! !sessions dissoc id))
       (when-not @!shutting-down
         (try (projects/write-last-used! (:project s)) (catch Throwable _ nil))))
     nil)
@@ -1291,7 +1412,22 @@
 
   (session [_ id]
     (if-let [s (get @!sessions id)]
-      (assoc (snapshot+ (chat/snapshot (:state s))) :id id :state (name ((:record-status s))))
+      (assoc (snapshot+ (chat/snapshot (:state s))) :id id :state (name ((:record-status s)))
+             ;; WHAT THIS SESSION IS WAITING ON, if anything. The spine's
+             ;; `:approval` / `:question` events are a LIVE stream with no
+             ;; replay, so a tab detached when the turn asked kept nothing and
+             ;; re-attached to a turn that looked merely busy — the dialog was
+             ;; gone, and the wait was on its way to rejecting on a timer.
+             ;; `:pending-approval` and `:pending-question` are read straight
+             ;; out of the live atoms, so they are true whenever the turn really
+             ;; is blocked, and they are the same data the tab needs to offer.
+             ;;
+             ;; `:answer` is deliberately NOT sent: it is a local callback into
+             ;; this process, and a client answers by a separate RPC (which is
+             ;; what `chat/publish!` does for the live stream too — see the
+             ;; `:answer` key there).
+             :pending-approval (pending-approval s)
+             :pending-question (pending-question s))
       (when-let [rec (session-store/find-record id)]
         (let [sum (session-store/summarize rec false)]
           ;; A PARKED record carries the model it parked with, so a rename must be
@@ -1443,17 +1579,15 @@
   (contains? @!sessions id))
 
 (defn- queue-depth
-  "How many prompts are QUEUED on `s` and not yet taken by the worker.
+  "How many prompts are QUEUED on session map `s` — see `queue-depth-of`, which
+  is the one implementation. A session map holds its queue under `:queue`.
 
-  The one place this reads a live queue, so that `grog.auto-park/parkable?` can
-  stay a pure decision over plain numbers. A queue that throws is reported as 0 —
-  a reaper that dies on `(size q)` stops reaping every other session — but the
-  depth itself is a `.size` and not a `.peek`: a prompt counts from the moment
-  it is queued, whether or not a turn has started."
+  Kept as a separate name so `grog.auto-park/parkable?` can stay a pure decision
+  over plain numbers: the caller summarises the depth, and the policy never reads
+  a live queue. It is a `.size` and not a `.peek` — a prompt counts from the
+  moment it is queued, whether or not a turn has started."
   [s]
-  (try
-    (long (or (.size ^java.util.concurrent.LinkedBlockingQueue (:queue s)) 0))
-    (catch Throwable _ 0)))
+  (queue-depth-of (:queue s)))
 
 (defn live-sessions
   "Every live session in this spine, as the maps the auto-park reaper reads
