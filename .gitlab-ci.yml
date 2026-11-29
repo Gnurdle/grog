@@ -170,9 +170,47 @@ test:
     - clojure -M scripts/stall-test.clj
     - clojure -M scripts/edit-file-verify-test.clj
     - clojure -M scripts/shell-hang-test.clj          # a timeout must END the call
+    # A 429 IS RETRIED, AND SAID AS A RATE LIMIT. Measured 2026-11-27: a turn
+    # with 239 paid calls died on a one-second token bucket, because
+    # `transient-read-failure?` refused every HTTP error by design. This pins the
+    # four things easy to get subtly wrong: `Retry-After` read case-insensitively
+    # and in SECONDS; bounded retries that give up rather than sleeping a minute
+    # mid-turn; a 400/401 STILL not retried; and `:on-retry` saying
+    # `:rate-limited? true` so the transcript does not call it a stall.
+    - clojure -M scripts/rate-limit-retry-test.clj
     - clojure -M scripts/session-tag-test.clj         # the log pane's per-tab filter
     - clojure -M scripts/context-window-test.clj      # budget fits the ENDPOINT
     - clojure -M scripts/context-overflow-test.clj    # overflow distills, never kills
+    # AN ATTACHED IMAGE MUST REACH THE MODEL: it was dropped by the adapter
+    # (`send-fn` bound `contexts` and never read it), so the request was VALID
+    # and under-specified — no error to search for. Also pins that a text-only
+    # turn stays a plain string, that a malformed image is skipped rather than
+    # sent as a broken block, and that a TOOL's image comes back paintably.
+    #
+    # AND THAT IT IS SHOWN ONCE. Every tool step appended a new picture and
+    # nothing dropped an older one, so a turn that looked at three screenshots
+    # sent all three on every later step — "the model acts like it is getting
+    # the same image multiple times". A second picture REPLACES the first (the
+    # one that went is demoted to a note, not deleted), a picture never sits
+    # between a step's two tool results, the USER's own attached image is never
+    # demoted, and an MCP tool's image block arrives as PIXELS rather than as a
+    # count of blocks.
+    - clojure -M scripts/user-image-test.clj
+    # A CUT MUST NOT LAND INSIDE A CHARACTER. Both clippers used `(count s)` as
+    # the budget and `(subs s 0 n)` as the cut — UTF-16 CODE UNITS — so an emoji
+    # or an astral-plane Han character on the edge was split in half. A lone
+    # surrogate has no UTF-8 encoding, so every writer downstream silently turned
+    # it into `?`: text damaged by one layer, with no error to search for. The cut
+    # is now made on a code point boundary (the CHARGE stays in code units, so a
+    # result costs what it did before).
+    - clojure -M scripts/utf8-clip-test.clj
+    # A BUDGET 4x TOO SMALL FOR CJK. The token tripwire assumed ~4 chars/token,
+    # which is right for English — a Han character is ~1.5. Measured: 60 000 Han
+    # estimated at 15 000 tokens, so the proactive trim never fired, the provider
+    # refused, and the overflow RECOVERY distilled the conversation instead. The
+    # recoverable half hid it: the symptom is "grok gives worse answers in
+    # Chinese", not "the budget is wrong".
+    - clojure -M scripts/cjk-estimate-test.clj
     - clojure -M scripts/session-store-test.clj       # a session record round-trips
     - clojure -M scripts/session-park-test.clj        # park keeps, resume restores, destroy removes
     # BACKGROUNDING A TAB: a detach writes the record (it used to be written only
@@ -180,6 +218,28 @@ test:
     # is never parked (the reaper saw `:parked` + idle between a send and the
     # start, and unloaded the session just asked to work).
     - clojure -M scripts/background-tab-test.clj
+    # DETACH AND RECONNECT, END TO END: a real spine, a fake slow model, and a
+    # client whose SOCKET JUST DISAPPEARS mid-turn (no clean `close` — that is
+    # what a killed window looks like). Then a LATER client must find the
+    # finished answer on disk, run another turn on it, survive being unloaded to
+    # its file, and receive the REST of the stream when it attaches mid-turn.
+    # background-tab-test covers the record and the park policy; this covers the
+    # thing the question is actually about, which is the whole loop closing.
+    - clojure -M scripts/detach-reconnect-test.clj
+    # DELETING A PROJECT from the picker: the RPC refuses without `:confirm?
+    # true`, refuses the active and getting-started projects, and otherwise
+    # removes the directory (notes + session records) and kills the live
+    # sessions. It used to exist only as `/project rm` on the command line, so
+    # the one surface where a project is chosen was the one where it could not
+    # be removed. Hermetic: its own config home AND its own projects home.
+    - clojure -M scripts/project-delete-test.clj
+    # THE TOKEN METER: a turn is folded into the session total EXACTLY ONCE, and a
+    # turn that FAILED still counts what it was billed ("the counter sometimes
+    # sits at 0 until we have a reply"). Both failures are silent — a double
+    # count compounds every turn, a dropped one under-reports — so the arithmetic
+    # is pinned directly, plus a cost-only report that must not be discarded and
+    # a sub-cent cost that must not render as $0.00.
+    - clojure -M scripts/usage-accounting-test.clj
     - clojure -M scripts/session-rpc-smoke.clj        # and the same, over the REAL wire
     # the spine STANDS ALONE: a daemon publishes an endpoint, outlives its
     # clients, and refuses unauthenticated TCP. Hermetic (own config home +

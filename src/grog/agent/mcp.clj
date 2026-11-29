@@ -150,20 +150,50 @@
                       :parameters (or inputSchema {:type "object" :properties {}})}})
         tools))
 
+(defn image-block?
+  "An MCP `image` content block: `{:type \"image\" :data <base64> :mimeType …}`."
+  [c]
+  (= "image" (str (:type c))))
+
+(defn block->image
+  "One MCP image block as what `run-turn!` presents: `{:media_type :base64}`.
+
+  nil when the block carries no bytes: a picture with no payload is a content
+  block no provider will accept, and attaching it would take the whole turn down
+  with a 400 — the text included."
+  [c]
+  (when (image-block? c)
+    (let [b64 (or (:data c) (get c "data"))
+          mt (or (:mimeType c) (:mime_type c) (get c "mimeType") "image/png")]
+      (when (and b64 (seq (str b64)))
+        {:media_type (str mt) :base64 (str b64)}))))
+
 (defn call-tool!
-  "Call one tool by its SERVER-side name. Returns {:text :error? :images :raw}."
-  [conn name arguments & [timeout-ms]]
-  (let [res (request! conn "tools/call" {:name name :arguments (or arguments {})} timeout-ms)
+  "Call one tool by its SERVER-side name. Returns
+  {:text :error? :images :image-blocks :raw}.
+
+  IT IS THE PIXELS THAT MATTER, NOT THE COUNT. What a tool returns as an MCP
+  image block is meant to be LOOKED AT by the model, and handing the loop a
+  number made that impossible — it could only report that an image had existed,
+  which is why an image-returning MCP tool (the imaging server's own
+  `show_image`, `read_png_image`, `write_workspace_png`, …) produced a line
+  saying a picture came back and no picture. `:images` stays as the COUNT so a
+  caller that only wants to say \"an image came back\" still can.
+
+  A block WITH NO BYTES is dropped, not passed on: a content block with no
+  payload is a provider 400, and it would take the whole turn with it."
+  [conn tool-name arguments & [timeout-ms]]
+  (let [res (request! conn "tools/call" {:name (str tool-name)
+                                        :arguments (or arguments {})} timeout-ms)
         content (:content res)
         text (->> content
                   (keep (fn [c] (when (= "text" (:type c)) (:text c))))
                   (str/join "\n"))
-        images (count (filter #(= "image" (:type %)) content))]
+        image-blocks (vec (keep block->image content))]
     {:text text
      :error? (boolean (:isError res))
-     ;; MCP can return image blocks; this loop does NOT feed them to the model yet
-     ;; (that needs the multimodal message path) — counted so the gap is visible.
-     :images images
+     :images (count image-blocks)
+     :image-blocks image-blocks
      :raw res}))
 
 (defn active-project

@@ -1635,7 +1635,10 @@
             (println "No projects yet (nothing under" (.getPath (projects/projects-home))
                      "). /project new <name> to start one.")))
 
-        ;; /project rm <name> -> delete (refuses the active project)
+        ;; /project rm <name> -> delete. The SAME operation the GUI's project
+        ;; picker calls (`delete-project` over the wire), so the refusals are the
+        ;; same ones — the active project and the getting-started project — and
+        ;; both say why rather than just failing.
         (re-matches #"(?i)^rm\s+\S.*$" tail)
         (let [[_ nm] (re-matches #"(?i)^rm\s+(\S+).*$" tail)
               res (projects/delete-project! nm)]
@@ -1791,12 +1794,22 @@
                                                  :model (try (config/llm-model) (catch Throwable _ nil))}))
   (let [choices (config/model-choices)
         recents (rest choices)
-        named (config/named-models)]
+        named (config/named-models)
+        ;; THE "(current)" MARK IS ABOUT WHAT IS RUNNING, and under a session
+        ;; override entry 1 of `model-choices` is the FILE's model, not the one
+        ;; this session runs — so it is compared against the effective model
+        ;; rather than trusted from the list.
+        eff (config/effective-llm-cfg)
+        cur-url (some-> (:url eff) str str/trim)
+        cur-model (some-> (:model eff) str str/trim)
+        current? (fn [{:keys [url model]}]
+                   (and (= (some-> url str str/trim) cur-url)
+                        (= (some-> model str str/trim) cur-model)))]
     (if (seq recents)
       (do
         (println "Recents (newest first) — /model <n> to switch:")
-        (doseq [{:keys [n label current?]} choices]
-          (println (format "  %d. %s%s" n label (if current? "  (current)" "")))))
+        (doseq [{:keys [n label] :as r} choices]
+          (println (format "  %d. %s%s" n label (if (current? r) "  (current)" "")))))
       (do
         (println "No recents yet — pick one in the Models dialog, or `/model <name>`.")
         (println "  (a pick is remembered here, newest first)")))
@@ -1807,10 +1820,16 @@
         (println "Named models — /model <name> to switch:")
         (doseq [{:keys [name url model]} named
                 :let [prov (try (models/provider-for-endpoint url) (catch Throwable _ nil))]]
+          ;; `format` renders a nil argument as the string "null", so every row
+          ;; used to end in "…null": the `when` returns nil when the model id IS
+          ;; present, and `%s` printed it. Only the rows that NEED the warning
+          ;; say it.
           (println (format "  %-16s %s%s"
                            name
                            (config/model-label {:url url :provider prov :model model})
-                           (when (nil? model) "   <- NO MODEL ID (complete it in the Models dialog)"))))
+                           (if (nil? model)
+                             "   <- NO MODEL ID (complete it in the Models dialog)"
+                             ""))))
         (println (str "  add one in the Models dialog (or under :llm :choices in grog.edn); "
                       "start from a baked-in endpoint with `/model new <endpoint>`")))
       (println "No named models yet — the Models dialog names them; `/model <name>` picks one."))))
@@ -2039,6 +2058,13 @@
 
 
 (defn run-chat! []
+  ;; THE CONSOLE'S OWN MODEL PICK. `grog.config/*llm-override*` is
+  ;; thread-scoped ON PURPOSE — one session's pick must not move another
+  ;; session's model — so the console binds it for the REPL loop. Without
+  ;; the binding, `/model <n>` here answers "Cannot switch model without a
+  ;; session binding": a switch that cannot work in the one front end that
+  ;; has a REPL.
+  (binding [config/*llm-override* nil]
   (println "grog chat —" (chat-history-hint (config/chat-history-turns)))
     (println (soul/startup-status-line))
     (println (skills/startup-status-line))
@@ -2145,7 +2171,7 @@
           nil))
       (finally
         (chron/stop!)
-        (mcp/stop-all!))))
+        (mcp/stop-all!)))))
 
 (defn- parse-chat-args [args]
   (doseq [a args]

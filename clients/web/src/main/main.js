@@ -34,6 +34,12 @@ const { execFile, spawn, spawnSync } = require("child_process");
 const log = require("./log");
 const configSeed = require("./config-seed");
 const desktopInstall = require("./desktop-install");
+// The CJK / symbol fallback face. Chromium resolves `monospace` through
+// fontconfig, and on a machine with no Han font every Chinese character draws as
+// an empty box — the data is perfect UTF-8, but nobody can read the transcript.
+// See cjk-fallback.js for why the bundled face is a last-resort fallback and not
+// the primary, and for GROG_FONT_FILE / GROG_FONT_DIR.
+const fontFallback = require("./cjk-fallback");
 const LOG = log.install();
 LOG.tee();
 console.log(`[grog-client] log file: ${LOG.path}`);
@@ -804,6 +810,24 @@ function createWindow() {
   // DevTools window whose Console tab shows whatever threw.
   if (process.env.GROG_OPEN_DEVTOOLS === "1") {
     win.webContents.openDevTools({ mode: "detach" });
+  }
+  // INSTALL THE FONT FALLBACK BEFORE THE FIRST PAINT. `insertCSS` outlives every
+  // navigation (unlike `executeJavaScript`, whose styles can be lost when the page
+  // reloads), and it applies to a `file://` page, which is what `loadFile` serves.
+  // A failure here is a console warning and nothing more: an unreadable font must
+  // never take the window down.
+  try {
+    const css = fontFallback.installFontFallback();
+    if (css) {
+      win.webContents.insertCSS(css, { cssOrigin: "user" })
+        .then(() => console.log(
+          "[grog-client] font fallback installed (" +
+          (fontFallback.overrideFaces().length ? "with GROG_FONT_* override" : "bundled M PLUS 1p") +
+          ")"))
+        .catch((e) => console.warn("[grog-client] font fallback CSS not applied:", e && e.message));
+    }
+  } catch (e) {
+    console.warn("[grog-client] font fallback not installed:", e && e.message);
   }
   // Packaged installs ALWAYS load the bundled page. Nothing in a shipped app may
   // depend on an env var being set: launching grog.exe directly (or from a Start

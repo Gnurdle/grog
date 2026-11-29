@@ -208,6 +208,84 @@
              (contains? (ex-data e) :status))
     e))
 
+(def ^:private default-rate-limit-retries
+  "How many times a 429 is re-sent, using the provider's own `Retry-After`.
+  Two means three total tries. A token bucket refills in seconds, so two waits
+  ride out a burst — and the retries stop the moment the wait would be longer
+  than `rate-limit-max-wait-ms`, because waiting a minute mid-turn is a hang
+  the user cannot see or stop."
+  2)
+
+(def ^:private rate-limit-max-wait-ms
+  "The longest `Retry-After` grog will sit out. A 429 naming 1-2 seconds is a
+  token bucket and is worth waiting for; one naming 60s or a `Retry-After` that
+  is not a number at all is the provider telling us to stop, and a turn that
+  sleeps for a minute with no output is indistinguishable from a hang."
+  30000)
+
+(defn- header-value
+  "The value of `name` in `headers`, matched CASE-INSENSITIVELY.
+
+  NOT a plain lower-case map lookup. clj-http hands back the provider's own
+  spelling, canonicalised rather than lower-cased — measured against a real
+  streamed 429, the map was `{\"Retry-After\" \"7\", \"Content-Length\" \"2\"}`,
+  so a lower-case lookup finds nothing and the wait is silently lost."
+  [headers name]
+  (when (map? headers)
+    (let [want (clojure.string/lower-case (str name))]
+      (some (fn [[k v]] (when (= want (clojure.string/lower-case (str k))) (str v)))
+            headers))))
+
+(defn retry-after-ms
+  "The provider's `Retry-After` for `e` in MILLISECONDS, or nil when it says
+  nothing usable.
+
+  PUBLIC because the LOOP needs it too, and for a different decision: this
+  namespace retries a 429 for a few SECONDS (a step must not look hung), while a
+  TURN that has spent 30 minutes and 239 paid calls can afford to wait for the
+  provider's 22 seconds. One parser, so the two cannot read the header
+  differently — and reading a header is not a policy.
+
+  TWO FORMS, and both are legal HTTP: delta-seconds (a bare number, which is
+  what every provider seen so far sends) and an HTTP-date. A number is read as
+  seconds; anything else is parsed as a date and measured from now. An
+  unparseable or negative value yields nil rather than a guess, because
+  inventing a wait is worse than reporting the failure."
+  [^Throwable e]
+  (let [d (ex-data e)
+        v (or (header-value (:headers d) "retry-after")
+              ;; some providers put it in the body instead of the header, and the
+              ;; body is already clipped and kept on the exception
+              (some-> (re-find #"(?i)retry after (\d+) ?(?:s|sec|seconds)?" (str (:body d)))
+                      second))]
+    (when (and v (not (clojure.string/blank? (str v))))
+      (let [s (clojure.string/trim (str v))]
+        (if-let [n (re-matches #"\d+(?:\.\d+)?" s)]
+          (long (* 1000 (Double/parseDouble n)))
+          ;; an HTTP-date, e.g. `Wed, 21 Oct 2026 07:28:00 GMT`
+          (when-let [t (try (java.time.ZonedDateTime/parse
+                             s (java.time.format.DateTimeFormatter/RFC_1123_DATE_TIME))
+                            (catch Throwable _ nil))]
+            (max 0 (- (long (.toEpochMilli t)) (System/currentTimeMillis)))))))))
+
+(defn rate-limited?
+  "Is `e` a 429 — the ONE HTTP failure that is explicitly TRANSIENT?
+
+  PUBLIC for the same reason as `retry-after-ms`: the loop's turn-level recovery
+  asks this question too, and two spellings of “is it a 429” would drift.
+
+  The docstring of `transient-read-failure?` says an HTTP error is never
+  re-sent, and that is right for a 400 and a 401: the same request produces
+  the same refusal. A 429 is different in kind — the provider says WHEN to come
+  back (`Retry after 1 seconds`, measured), so re-sending it after that wait is
+  the recovery the error itself describes.
+
+  The status is checked, and NOT the message: a provider whose body mentions a
+  rate limit inside a 500 is a failure, not a bucket."
+  [^Throwable e]
+  (when-let [d (ex-data (http-error e))]
+    (= 429 (long (or (:status d) 0)))))
+
 (defn- transient-read-failure?
   "Is `e` the kind of failure a RE-SEND of the same request can plausibly fix?
 
@@ -289,7 +367,12 @@
   (default 2) is how many times an attempt that received NOTHING is re-sent.
   `:on-retry` is called with `{:attempt :retries :error :wait-ms}` so the caller
   can say out loud that a stall happened instead of the user seeing a 5-minute
-  pause with no explanation.
+  pause with no explanation — and `:rate-limited? true` when the wait was a 429's
+  own `Retry-After`, which is a different thing to say.
+
+  `:rate-limit-retries` (default 2) bounds how many times a 429 is re-sent using
+  the provider's `Retry-After`. A 429 is the ONE HTTP error that is explicitly
+  transient; every other non-2xx is thrown at once.
 
   `:cancel` (an atom of boolean, or `grok.cancel`'s `{:flag :stream}` map) makes
   the step STOPPABLE: when it goes true the in-flight read is closed, whatever
@@ -299,10 +382,11 @@
   check and a watchdog thread."
   [{:keys [url key model messages tools temperature max-tokens
            on-delta on-reasoning post stream-usage?
-           socket-timeout-ms stream-retries on-retry cancel]
+           socket-timeout-ms stream-retries on-retry cancel rate-limit-retries]
     :or {stream-usage? true
          socket-timeout-ms default-socket-timeout-ms
-         stream-retries default-stream-retries}}]
+         stream-retries default-stream-retries
+         rate-limit-retries default-rate-limit-retries}}]
   ;; A NIL/blank url used to become the string "" here, so the endpoint was
   ;; "/chat/completions" and the provider call died with `no protocol:
   ;; /chat/completions` — a crash that names neither the missing config nor the
@@ -437,7 +521,14 @@
                     (throw (ex-info (str "LLM call failed: HTTP " status " from " endpoint
                                          (when (seq detail) (str " — " detail)))
                                     (cond-> {:status status :endpoint endpoint :model model
-                                             :body (subs text 0 (min 2000 (count text)))}
+                                             :body (subs text 0 (min 2000 (count text)))
+                                             ;; THE PROVIDER'S HEADERS, so a 429's
+                                             ;; `Retry-After` survives to the
+                                             ;; retry loop. Without them the one
+                                             ;; HTTP error that says WHEN to
+                                             ;; come back is thrown away with
+                                             ;; the response it arrived on.
+                                             :headers (:headers resp)}
                                       overflow (assoc :overflow? true
                                                       :context-limit (:context-limit overflow)
                                                       :prompt-tokens (:prompt-tokens overflow))))))
@@ -578,6 +669,35 @@
           (cancelled-result {:text (str partial-text)
                              :frames (long (or frames 0))
                              :elapsed-ms (long (or elapsed-ms 0))})
+          ;; A 429 IS THE ONE HTTP ERROR THAT IS EXPLICITLY TRANSIENT. Every
+          ;; other status is thrown: a 400 or a 401 re-sent is the same refusal,
+          ;; only later. A rate limit is different in KIND — the provider says
+          ;; WHEN to come back ("Retry after 1 seconds", measured 2026-11-27), so
+          ;; the error already describes the recovery. It used to be thrown with
+          ;; the rest, which is why a turn that had spent 32 minutes and 239 paid
+          ;; calls died on a one-second token bucket.
+          ;;
+          ;; THE WAIT IS THE PROVIDER'S, and the retries are bounded. It gives up
+          ;; rather than waiting when the provider names a wait longer than
+          ;; `rate-limit-max-wait-ms` — a turn that sleeps for a minute with no
+          ;; output is indistinguishable from a hang. And `Retry-After` absent or
+          ;; unparseable means no wait is invented: the failure is reported.
+          ;;
+          ;; IT IS THROWN AS ITSELF, not through `stall-error`: nothing stalled,
+          ;; and "LLM stream stalled" over a rate limit would name the wrong
+          ;; culprit — the same class of error the stall message exists to avoid.
+          (and (rate-limited? error)
+               (< n (inc (long (or rate-limit-retries default-rate-limit-retries))))
+               (let [w (retry-after-ms error)]
+                 (and (some? w) (<= (long w) (long rate-limit-max-wait-ms)))))
+          (let [wait-ms (long (retry-after-ms error))]
+            (when on-retry
+              (on-retry {:attempt n
+                         :retries (long (or rate-limit-retries default-rate-limit-retries))
+                         :error error :wait-ms wait-ms :rate-limited? true}))
+            (Thread/sleep wait-ms)
+            (recur (inc n)))
+
           (and (< n (inc retries))
                (zero? (long (or frames 0)))
                (transient-read-failure? error))
@@ -587,13 +707,24 @@
             (Thread/sleep (long wait-ms))
             (recur (inc n)))
           :else
-          (throw (stall-error endpoint model error
-                              {:attempts n :retries retries
-                               :frames (long (or frames 0))
-                               :partial-text (str partial-text)
-                               :started? (boolean started?)
-                               :elapsed-ms (long (or elapsed-ms 0))
-                               :socket-timeout-ms (long socket-timeout-ms)})))))
+          ;; A RATE LIMIT THAT RUNS OUT OF RETRIES, OR NAMES A LONG WAIT, is
+          ;; thrown as itself with the wait it asked for — so the user is told
+          ;; "rate limited, come back in 22s" rather than "the stream stalled".
+          (throw (if (rate-limited? error)
+                   (ex-info (str (.getMessage ^Throwable error)
+                                 (when-let [w (retry-after-ms error)]
+                                   (str " — still rate limited after " n
+                                        " attempt(s); the provider asked for "
+                                        (long (/ (long w) 1000)) "s. Wait, or"
+                                        " switch model with /model.")))
+                            (ex-data error))
+                   (stall-error endpoint model error
+                                {:attempts n :retries retries
+                                 :frames (long (or frames 0))
+                                 :partial-text (str partial-text)
+                                 :started? (boolean started?)
+                                 :elapsed-ms (long (or elapsed-ms 0))
+                                 :socket-timeout-ms (long socket-timeout-ms)}))))))
         (finally
           ;; ORDER MATTERS: stop the watchdog first (so it cannot close a body of
           ;; ours after we have moved on), then clear the slot. A stop that arrived

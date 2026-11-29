@@ -106,6 +106,21 @@ const timeout = (ms, what) => new Promise((_, rej) => setTimeout(() => rej(new E
       const r = await send("create-project", { name: project });
       return r && r.__error ? "ERR " + JSON.stringify(r.__error) : "ok";
     }, 20000);
+    // DELETING A PROJECT is the one destructive project RPC, so the smoke run
+    // has to prove BOTH halves: without `:confirm? true` it refuses (and says
+    // why), and with it a throwaway project really goes. A refusal that reads
+    // as "ok" would let a broken delete ship.
+    await step("delete-project (no confirm)", async () => {
+      const throwaway = `${project}-delete-me`;
+      await send("create-project", { name: throwaway });
+      const r = await send("delete-project", { name: throwaway });
+      if (r && r.__error) return "ERR " + JSON.stringify(r.__error);
+      const refused = r && r.deleted === false && /confirm/.test(String(r.error || ""));
+      if (!refused) return "FAIL: expected a refusal naming the missing confirmation, got " + JSON.stringify(r);
+      const ok = await send("delete-project", { name: throwaway, confirm: true });
+      if (ok && ok.__error) return "ERR " + JSON.stringify(ok.__error);
+      return ok && ok.deleted === true ? "ok (refused without confirm, deleted with it)" : "FAIL: " + JSON.stringify(ok);
+    }, 30000);
 
     let id = null;
     await step("open", async () => {

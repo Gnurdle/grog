@@ -66,16 +66,26 @@
         tail (if (neg? i) s (subs s (inc i)))]
     (str/replace tail #"[^A-Za-z0-9\-_.]" "_")))
 
-(defn- dir
-  "The session-record directory for `project`, creating it."
+(defn- dir-path
+  "The session-record directory for `project`, WITHOUT creating anything.
+
+  A READ MUST NOT MAKE A DIRECTORY. This used to go through
+  `projects/state-dir` — a lazily-CREATING accessor (that is its job: a project's
+  working dirs appear on first use) — from read paths as well, so a single
+  `prompt` at a deleted session's id RE-CREATED `<projects-home>/<proj>/state/`
+  and brought the deleted project back as an empty directory (measured).
+
+  Reading a directory that is not there is simply an empty list; creating one is
+  a claim that the project still exists. The WRITE path is `write-atomic!`, which
+  does its own `mkdirs`, so nothing is lost by never creating here."
   ^File [project]
-  (io/file (projects/state-dir project) "sessions"))
+  (io/file (projects/projects-home) (str project) "state" "sessions"))
 
 (defn- file-for
   "The record file for `id` in `project` — the UUID part of the id, so the file
   name is ALWAYS filesystem-safe regardless of the project's name."
   ^File [project id]
-  (io/file (dir project) (str (uuid-of id) ".edn")))
+  (io/file (dir-path project) (str (uuid-of id) ".edn")))
 
 (defn new-id
   "A session id: `<project>#<uuid>`. STABLE and unique, unlike the old
@@ -163,6 +173,37 @@
     [messages false]))
 
 ;; --- write / read ------------------------------------------------------------
+(def ^:private !no-writes
+  "Projects whose directory has been removed and whose last records must not be
+  written back. See `save!`."
+  (atom #{}))
+
+(defn forget-writes!
+  "Refuse every further write for `project`, and drop its write lock.
+
+  WHY THIS EXISTS. Deleting a project removes its directory, and the directory is
+  where the records live — but a session that is still winding down writes its
+  record ONE MORE TIME on the way out (a destroy persists before it deletes, and
+  a turn that was in flight persists when it ends). That write travels through
+  `write-atomic!`, whose `mkdirs` RE-CREATES `state/sessions/` — so the deleted
+  project came back as an empty directory, and the next `list-project-names`
+  showed it again. Measured: `delete-project` over the wire, then
+  `<projects-home>/<name>` existed again with only `state/sessions/` inside.
+
+  Called by the spine BEFORE it removes the directory, so nothing can write into
+  a project that is going away. The set is advisory only: a write racing this is
+  harmless (the directory is about to be gone), and a `mkdirs` here would create
+  the project directory too, hence the guard in `save!`."
+  [project]
+  (when (some-> project str str/trim not-empty)
+    (swap! !no-writes conj (str/trim (str project))))
+  nil)
+
+(defn writes-refused?
+  "True when `project` has been deleted in this process."
+  [project]
+  (contains? @!no-writes (str/trim (str project))))
+
 
 (defn- write-atomic!
   "Write `text` to `f` via a temp file and a rename, so a reader never sees a
@@ -236,12 +277,17 @@
      :loaded-tools (vec (or loaded-tools []))}))
 
 (defn save!
-  "Persist `rec`. Returns the record (with its file path under `:file`)."
+  "Persist `rec`. Returns the record (with its file path under `:file`).
+
+  A record for a project that was DELETED in this process is dropped instead of
+  written: `write-atomic!` creates the directory, so writing one back would
+  resurrect the project the user just removed (see `forget-writes!`)."
   [rec]
-  (let [f (file-for (:project rec) (:id rec))]
-    (write-atomic! f (with-out-str (binding [*print-length* nil *print-level* nil]
-                                     (prn rec))))
-    (assoc rec :file (.getPath f))))
+  (when-not (writes-refused? (:project rec))
+    (let [f (file-for (:project rec) (:id rec))]
+      (write-atomic! f (with-out-str (binding [*print-length* nil *print-level* nil]
+                                       (prn rec))))
+      (assoc rec :file (.getPath f)))))
 
 (defn read-file
   "Parse one record file, or nil when it is missing/garbage/a future schema."
@@ -257,7 +303,7 @@
 (defn list-records
   "Every record on disk for `project`, newest first."
   [project]
-  (let [^File d (dir project)]
+  (let [^File d (dir-path project)]
     (if-not (.isDirectory d)
       []
       (->> (.listFiles d)
@@ -324,7 +370,15 @@
   (`!sessions`), which beats any file."
   ([rec] (observed-state rec false))
   ([rec live?]
-   (let [s (keyword (str (:status rec)))]
+   ;; `:status` IS STORED AS A STRING (`record` does `(name …)`), and this reads
+   ;; it back with `(keyword (str …))`. `str` on a KEYWORD is the colon-prefixed
+   ;; form though — `(str :needs-input)` is ":needs-input" — so `(keyword …)` of
+   ;; that glues the colon on again and yields `::needs-input`, which matches no
+   ;; branch below and reads as `:parked`. Every caller today passes a record
+   ;; built by `record` (a string), so nothing is broken; a caller that hands in
+   ;; a keyword would silently lose `:needs-input` — the one state that means
+   ;; "somebody must answer this". `name` handles both.
+   (let [s (some-> (:status rec) name keyword)]
      (cond
        (and live? (= :running s)) :running
        live?                      :parked

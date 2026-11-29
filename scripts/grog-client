@@ -13,6 +13,19 @@
 #   --console also stream to stdout (use this from a terminal)
 set -uo pipefail
 
+# --- do NOT let an inherited ELECTRON_RUN_AS_NODE turn grog into Node ---------
+# Electron reads ELECTRON_RUN_AS_NODE BEFORE any JavaScript in this app runs. If
+# it is set, the `grog` / `grog-web` binary boots as a plain Node process instead
+# of an app: no window, no renderer, NO LOG FILE (main.js never executes), and the
+# process just sits there — which reads as "the app won't start / hangs".
+#
+# That variable is exported by Electron-based editors and terminals (VS Code
+# tasks and its integrated terminal, Hyper, Slack-launched shells, …), so
+# launching grog from one silently produces that hang. It CANNOT be fixed from
+# inside main.js — the binary has already decided before main.js runs — so it must
+# be cleared here, before the exec. That is exactly the launcher's job.
+unset ELECTRON_RUN_AS_NODE ELECTRON_NO_ATTACH_CONSOLE
+
 console=0
 [ "${1:-}" = "--console" ] && console=1
 

@@ -157,6 +157,14 @@ re-reads `:pending-approval` / `:pending-question` from the snapshot). What is
 NOT built: a tray badge or any out-of-window notice, so a background turn that
 asks something waits on a clock you cannot see.
 
+**This is the one part of "reconnect later" that is still short of the ask**,
+and it should be read as the boundary rather than a footnote. Everything else —
+the turn surviving your absence, the answer being on disk, a later client
+running another turn on it, the session surviving being unloaded, a client
+attaching MID-TURN and getting the rest of the stream — is measured end to end
+by `scripts/detach-reconnect-test.clj` against a real spine. A detached turn
+that stops to ask a human has ten minutes and no way to tell you it is waiting.
+
 ## 5. The GUI: seeing the states
 
 **Sessions** dialog — toolbar `sessions · N`, or `Ctrl+Shift+S`. It lists every
@@ -257,6 +265,34 @@ scripts/grog-server --install-unit   # systemd --user unit, enabled now and at l
 The desktop app then just attaches. `systemctl --user status grog-server`, or
 `journalctl --user -u grog-server -f`, and the app is a window onto it.
 
+### 6.3.1 Seeing a detached turn without looking for it
+
+The **project picker** (`+`, or `Ctrl+T`) reports what each project is *doing*,
+not just that it exists. A projection of the spine's session list, one row per
+project, most urgent first:
+
+| chip | meaning | colour |
+|---|---|---|
+| `⚠ waiting on you` | a turn stopped to ask — an approval or a question, on a 10-minute clock | amber |
+| `● background` | **live, and nobody is watching** — a turn still running for a tab that was closed | emerald |
+| `● running` | live, and a tab (in any window) is watching it | sky |
+| `live` / `parked` | present, nothing in flight | sky / slate |
+
+`● background` is the one the **client cannot compute for itself**: it only sees
+its own tabs, so a turn running for a tab closed in another window — or never
+open in this one — looks like an idle project from here. So the spine reports
+`:live?` and `:watchers` on every session row, and `live?` + `watchers 0` is
+exactly detached. A parked session also reports `watchers 0`, which is why
+`:live?` has to come with it — otherwise "still working" and "put away" would
+look identical.
+
+The list is ordered **most recently used first**, by the newest `:updated-at`
+across each project's sessions — the spine stamps that on every turn and every
+detach, so it moves when you *work* in a project rather than when you glance at
+it. A project with no sessions at all has no timestamp and sorts **last**: an
+empty directory you made once is not "recent", and floating it to the top would
+push down the project you were in five minutes ago.
+
 ### 6.4 Still open
 
 1. ~~Idle auto-park~~ — **DONE** (`grog.auto-park`, `:sessions` in grog.edn). See
@@ -286,7 +322,10 @@ The desktop app then just attaches. `systemctl --user status grog-server`, or
 | a `running` claim from a dead pid reads **interrupted**; ids are project-safe; the size guard keeps structure and drops payload | same |
 | detach keeps, destroy removes, `open` reuses, resume reloads the message list | `scripts/session-park-test.clj` (drives the real adapter) |
 | a detach WRITES the record (so a mid-turn close is resumable), and a queued prompt is never parked — by the policy or by the seam | `scripts/background-tab-test.clj` (drives the real adapter) |
+| **the whole loop closes**: a real spine + a slow fake model, a client whose SOCKET DISAPPEARS mid-turn, the turn finishing with nobody attached, a LATER client finding the answer on disk, running another turn on it, surviving being unloaded to its file, and receiving the REST of the stream when it attaches MID-TURN | `scripts/detach-reconnect-test.clj` |
 | the dialog loads from the spine, all four states, park refusal shown, destroy asks, replay-on-join does not rewind | `clients/web/test/grog_web/renderer_test.cljs` (`npm run test:renderer`) |
+| **the picker says a project has work running with nobody watching**, and orders by most-recently-used | same (`the project picker shows background work`) |
+| `:watchers` is the spine's own answer: watched = 1, unwatched-but-live = 0 (**background**), parked = 0 *and not live* | `scripts/detach-reconnect-test.clj` §9 |
 | a standalone daemon publishes an endpoint, outlives the client that created a session, refuses unauthenticated TCP, and un-publishes on stop | `scripts/spine-standalone-test.clj` |
 | the real Electron client ATTACHES to a standing spine instead of spawning a twin, and a closed window kills nothing | `scripts/electron-smoke-attach.js` |
 

@@ -111,7 +111,14 @@
         p (promise)]
     (swap! !pending assoc id p)
     (locking w
-      (.write w (str (json/generate-string {:jsonrpc "2.0" :id id :method method :params params}) "\n"))
+      ;; EVERY frame declares the wire version, exactly as the GUI's transport
+      ;; does: the spine refuses an unversioned client (it cannot tell an old UI
+      ;; from a new one), and this script was the last client still sending
+      ;; frames without it — so CI's "the same, over the REAL wire" step failed
+      ;; on the spine's refusal rather than on anything about sessions.
+      (.write w (str (json/generate-string {:jsonrpc "2.0" :id id :method method
+                                            :params params
+                                            :wire wire/protocol-version}) "\n"))
       (.flush w))
     (let [m (deref p 60000 {:error {:message "timeout"}})]
       (if-let [e (:error m)]

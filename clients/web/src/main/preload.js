@@ -5,7 +5,8 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("grogAPI", {
   // client API (== grog.client + server control): open/close/sessions/session/
-  // connect/prompt/steer/stop/answer/set-model/set-trust/projects/create-project
+  // connect/prompt/steer/stop/answer/set-model/set-trust/projects/create-project/
+  // delete-project (which needs {:confirm? true})
   call: (method, params) => ipcRenderer.invoke("grog:call", method, params),
   // server notifications: {"method":"event","params":{...:sessionId}} and
   // {"method":"question", ...}

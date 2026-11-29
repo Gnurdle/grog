@@ -12,12 +12,20 @@
   --grog-user:#41c4ca; --grog-snark:#7d989e; --grog-bubble:#10262b; --grog-border:#22454c;
   /* body letters (the big readable text), tinted toward the splash teal */
   --grog-text:#cdeef2; --grog-text-think:#9dc6cc; --grog-text-tool:#7cabb1; --grog-text-user:#a0e6ec;
-  /* fixed font for code (transcript .md) — no mono font is bundled, so lean on
-     whatever the OS ships: SF Mono / Fira Code / DejaVu / Consolas. */
-  --grog-mono: ui-monospace,"SFMono-Regular","Fira Code","DejaVu Sans Mono","Liberation Mono","Consolas",monospace;
+  /* Fixed font for code (transcript .md). The OS's own mono face wins
+     (SF Mono / Fira Code / DejaVu / Consolas), and the BUNDLED face is LAST: it
+     only ever wins for a character every preferred face lacks. That is what stops
+     a Chinese transcript drawing as empty boxes on a machine whose `monospace`
+     has no Han coverage — see src/main/cjk-fallback.js, which declares the
+     @font-face and installs this same stack.
+     `grog-text` is the 311 KB subset built by scripts/build-text-font.clj from
+     the codepoints grog's own corpus uses; `grog-cjk-override` is a full face
+     when the user named one (GROG_FONT_FILE / GROG_FONT_DIR), and it wins. */
+  --grog-mono: ui-monospace,"SF Mono","SFMono-Regular",Menlo,Monaco,"Fira Code","DejaVu Sans Mono","Liberation Mono","Consolas",monospace,"grog-cjk-override","grog-text";
+  --grog-sans: ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif,"grog-cjk-override","grog-text";
 }
 body{ background:#020617; color:#eaf7f8;
-      font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+      font-family:var(--grog-sans); }
 .app{ background:var(--grog-bg); }
 .role-answer{color:var(--grog-answer)} .role-think{color:var(--grog-thinking)}
 .role-tool{color:var(--grog-tool)} .role-user{color:var(--grog-user)} .role-snark{color:var(--grog-snark)}

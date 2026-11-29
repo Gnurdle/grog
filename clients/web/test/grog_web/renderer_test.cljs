@@ -795,14 +795,23 @@
                                    (str/replace #"\s+" " ")))
                      html (rdom-server/render-to-string [core/status-bar])
                      txt (text-of html)]
-                 (check! "the token total is visible WHILE STREAMING"
-                         true (boolean (re-find #"4321 tok" txt)))
+                 ;; THE TOTAL CARRIES THE IN-FLIGHT ESTIMATE: 4321 measured from the
+                 ;; `usage` report driven above, plus 1221 estimated from the deltas
+                 ;; (4884 chars / 4) = 5542 → `5.5K`, and the `~` says part of it is
+                 ;; an estimate. ONE number for one quantity: the rate span no longer
+                 ;; repeats the token figure beside it.
+                 (check! "the token total is visible WHILE STREAMING, with the estimate folded in"
+                         true (boolean (re-find #"5\.5K tok~" txt)))
+                 (check! "…and no plain `0 tok` (the estimate is never invisible)"
+                         false (boolean (re-find #"(^|\s)0 tok" txt)))
                  (check! "the live rate appears beside it"
                          true (boolean (re-find #"⚡" txt)))
                  (check! "the rate is labelled t/s"
                          true (boolean (re-find #"t/s" txt)))
                  (check! "…and NOT labelled tok/s (the total keeps that unit)"
                          false (boolean (re-find #"tok/s" txt)))
+                 (check! "…and the rate span does NOT repeat the token count"
+                         false (boolean (re-find #"t/s · ~" txt)))
                  (println "     rendered:" txt))))
 
       ;; and the turn ending stops the counter, so no stale rate is left on screen
@@ -1735,12 +1744,36 @@
                                              :running? false :trust false
                                              :usage {:sessionTokens 4242}
                                              :usage-tick 1})]
+                   ;; HUMAN-SCALE, not raw digits: 4242 reads `4.2K`. Six-digit
+                   ;; integers on a status row are read digit by digit and stop the
+                   ;; eye — which is the whole reason `human-number` exists.
                    (check! "a session with NO usage report still shows a token total (0 tok)"
                            true (boolean (re-find #"0 tok" (text-of idle-fresh))))
-                   (check! "…and the total is present while IDLE"
-                           true (boolean (re-find #"4242 tok" (text-of idle-with))))
+                   (check! "…and the total is present while IDLE, human-scaled"
+                           true (boolean (re-find #"4\.2K tok" (text-of idle-with))))
                    (check! "NO rate while idle (nothing is generating)"
                            false (boolean (re-find #"t/s" (text-of idle-with))))))))
+
+      ;; THE NUMBER ITSELF, AT ITS BOUNDARIES. The status bar is a glance, and a
+      ;; seven-digit integer is read digit by digit — so the total is scaled. The
+      ;; cases below are the ones a reader would notice being wrong: a count that
+      ;; has not reached a thousand (still exact), the first decimal, the point
+      ;; where the decimal is dropped, and the jump to millions.
+      (.then (fn [_]
+               (println "\nthe token total is human-scaled:")
+               (doseq [[n want] [[0 "0"] [7 "7"] [947 "947"] [999 "999"]
+                                 [1000 "1.0K"] [4242 "4.2K"] [12345 "12.3K"]
+                                 [99999 "100K"] [432100 "432K"] [999999 "1.0M"]
+                                 [12250134 "12.3M"]]]
+                 (check! (str n " → " want) want (core/human-number n)))
+               ;; ROUNDED, not truncated: 4150 must read `4.2K`, or the number
+               ;; sits still and then jumps two.
+               (check! "4150 ROUNDS to 4.2K (it would truncate to 4.1K)"
+                       "4.2K" (core/human-number 4150))
+               ;; a status bar must never render `NaN tok`
+               (check! "a non-numeric value renders 0, never NaN"
+                       "0" (core/human-number nil))
+               (check! "…and so does a NaN" "0" (core/human-number js/NaN))))
 
       ;; ---------------------------------------------------------------------
       ;; THE TOTAL BELONGS TO THE WHOLE CONVERSATION, NOT TO THIS TAB'S LIFETIME.
@@ -1780,8 +1813,13 @@
       (.then (fn [_]
                (let [html (rdom-server/render-to-string [core/status-bar])
                      txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 ;; `432K`, not `432100`: the total is a glance, and 100K-and-up
+                 ;; drops the decimal because `432.1K` is more digits for no
+                 ;; information.
                  (check! "a REOPENED tab shows the conversation's running total"
-                         true (boolean (re-find #"432100 tok" txt)))
+                         true (boolean (re-find #"432K tok" txt)))
+                 (check! "…with no `~` (nothing is generating, so nothing is estimated)"
+                         false (boolean (re-find #"432K tok~" txt)))
                  (check! "…and its cost"
                          true (boolean (re-find #"\$1\.23" txt)))
                  (println "     rendered:" txt))))
@@ -1833,6 +1871,229 @@
                          ["s#1"] @(rf/subscribe [:order]))
                  (check! "…and does not quit"
                          0 @quits))))
+
+      ;; THE PROJECT PICKER CAN DELETE A PROJECT. `/project rm <name>` existed on
+      ;; the command line; the picker — the surface a GUI user actually has —
+      ;; could list, switch and create but not remove, so the projects home only
+      ;; ever grew and the one place a project is chosen was the one place it
+      ;; could not be got rid of.
+      ;; ---------------------------------------------------------------------
+      ;; BACKGROUND WORK IN THE PROJECT PICKER, AND MOST-RECENTLY-USED ORDER.
+      ;;
+      ;; Asked for: "in the project selector, there should be an indication that
+      ;; there is a 'background' / 'detached' spine running for a project — and
+      ;; in fact, reorder that so it is most recently used order. color code
+      ;; them or something".
+      ;;
+      ;; The claim under test is one the CLIENT cannot make on its own: it can
+      ;; only see ITS OWN tabs, so a turn still running for a tab that was
+      ;; closed looks like an idle project from here. The spine knows
+      ;; (`:live?` plus `:watchers`), so the picker has to READ it rather than
+      ;; infer it — and the ordering has to come from the spine's timestamps,
+      ;; not from the order the names happen to sort in.
+      ;; ---------------------------------------------------------------------
+      (.then (fn [_]
+               (println "\nthe project picker shows background work:")
+               (reset! sent [])
+               (stub! {"projects" [{:name "alpha"} {:name "beta"} {:name "gamma"}]
+                       ;; `sessions` is what the picker now also asks for, and
+                       ;; it is the ONLY source for ":detached" — a live session
+                       ;; with no watcher. `alpha` has one; `beta` is idle; and
+                       ;; `gamma` holds a turn that stopped to ask.
+                       "sessions" [{:id "a#1" :project "alpha" :live? true
+                                    :watchers 0 :state "running"
+                                    :updated-at 300}
+                                   {:id "b#1" :project "beta" :live? false
+                                    :watchers 0 :state "parked"
+                                    :updated-at 100}
+                                   {:id "g#1" :project "gamma" :live? true
+                                    :watchers 2 :state "needs-input"
+                                    :updated-at 200}]})
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:sessions {} :order [] :active nil
+                                   :projects [{:name "alpha"} {:name "beta"} {:name "gamma"}]}])
+               (rf/dispatch-sync [:dialog-open :projects ""])
+               (settle)))
+      (.then (fn [_]
+               (check! "opening the picker asks the spine for its sessions too"
+                       true (boolean (some #(= "sessions" (first %)) @sent)))
+               (let [html (rdom-server/render-to-string [core/project-manager])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "a project with a detached turn says so, in words"
+                         true (boolean (re-find #"background" txt)))
+                 (check! "a project whose turn is waiting on a human says so too"
+                         true (boolean (re-find #"waiting on you" txt)))
+                 (check! "an idle project claims neither"
+                         false (boolean (re-find #"beta (background|waiting)" txt)))
+                 ;; COLOUR, not just words: each state has its own, and they are
+                 ;; the tab strip's own language so the two do not need learning
+                 ;; twice.
+                 (check! "detached work is tinted green (the tab strip's colour)"
+                         true (boolean (re-find #"bg-emerald-500/10" html)))
+                 (check! "a blocked turn is tinted amber, and outranks detached"
+                         true (boolean (re-find #"bg-amber-500/10" html)))
+                 (println "     rendered:" txt))))
+
+      ;; MOST RECENTLY USED FIRST — and a project with no sessions goes LAST,
+      ;; because a directory you created and never used is not "recent".
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/project-manager])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the order is MOST RECENTLY USED first, not alphabetical"
+                         true (boolean (re-find #"alpha.*gamma.*beta" txt)))
+                 (check! "…and it is not the old alphabetical order"
+                         false (boolean (re-find #"alpha.*beta.*gamma" txt)))
+                 (println "     order:" (subs txt 0 (min 90 (count txt)))))))
+
+      ;; A PROJECT WITH NO SESSIONS AT ALL has no timestamp, so it must sort
+      ;; behind everything that has one — otherwise an empty directory you made
+      ;; once outranks the project you were in five minutes ago.
+      (.then (fn [_]
+               (reset! sent [])
+               (stub! {"projects" [{:name "alpha"} {:name "empty"}]
+                       "sessions" [{:id "a#1" :project "alpha" :live? true
+                                    :watchers 0 :state "running" :updated-at 300}]})
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:sessions {} :order [] :active nil
+                                   :projects [{:name "alpha"} {:name "empty"}]}])
+               (rf/dispatch-sync [:dialog-open :projects ""])
+               (settle)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/project-manager])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "a never-used project sorts BEHIND one with a session"
+                         true (boolean (re-find #"alpha.*empty" txt))))))
+
+      (.then (fn [_]
+               (println "\nthe project picker can DELETE a project:")
+               (reset! sent [])
+               ;; THE STUB IS INSTALLED FIRST, and it must answer `projects`
+               ;; too: opening the dialog re-reads the list from the spine, and
+               ;; that reply replaces whatever was seeded — with `nil`.
+               (stub! {"projects" [{:name "here"} {:name "old"}]
+                       "delete-project" {:deleted true :name "old"}})
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:sessions {"s#1" {:id "s#1" :project "here"
+                                                     :input "" :attachments []}}
+                                   :order ["s#1"] :active "s#1"
+                                   :projects [{:name "here"} {:name "old"}]}])
+               (rf/dispatch-sync [:dialog-open :projects ""])
+               (let [html (rdom-server/render-to-string [core/project-manager])]
+                 (check! "every row carries a ✕ (one per project)"
+                         2 (count (re-seq #">✕</button>" html)))
+                 (check! "…labelled with what it will delete"
+                         true (boolean (re-find #"Delete “old”" html)))
+                 (check! "…which is not the row's pick target (no mis-click delete)"
+                         true (boolean (re-find #"<div class=\"w-full px-3 py-2 flex items-center gap-2 \">\s*<button"
+                                                html)))
+                 ;; THE SPINE'S OWN RULE, DRAWN: a project with a tab open is
+                 ;; refused there (`project-in-use?`), so the ✕ is disabled and
+                 ;; the row says why instead of offering a click that will fail.
+                 (check! "…and a project with a tab open says why it cannot be deleted"
+                         true (and (boolean (re-find #"has a tab open" html))
+                                   (boolean (re-find #"disabled" html))))
+                 ;; the seed sets `:active "s#1"`, and `:renderer-test/seed`
+                 ;; MERGES over its own defaults — so the active tab has to be
+                 ;; named in the seed too, or the "current" marker has nothing to
+                 ;; point at (this check caught exactly that).
+                 (check! "…and it is marked as the tab you are in"
+                         true (boolean (re-find #">current<" html))))))
+
+      ;; NOTHING IS DELETED WITHOUT A SECOND CLICK: a project's removal takes its
+      ;; notes and every saved conversation with it.
+      (.then (fn [_]
+               (rf/dispatch-sync [:project-delete "old" false])
+               (tick)))
+      (.then (fn [_]
+               (check! "the ✕ asks first — nothing is sent to the spine"
+                       [] (filterv #(= "delete-project" (first %)) @sent))
+               (check! "…and the row now asks `delete?`, with a yes"
+                       true (let [html (rdom-server/render-to-string [core/project-manager])
+                                  txt (-> html (str/replace #"<[^>]*>" " ")
+                                          (str/replace #"\s+" " "))]
+                              (and (boolean (re-find #"delete\?" txt))
+                                   (boolean (re-find #"yes" txt)))))
+               (check! "…and nothing is removed before the spine agrees"
+                       true (boolean (some #(= "old" (:name %))
+                                           @(rf/subscribe [:projects]))))))
+
+      ;; THE YES DELETES THAT PROJECT, with the confirmation the spine demands.
+      (.then (fn [_]
+               (reset! sent [])
+               ;; `:project-destroyed` re-reads the list from the spine (the
+               ;; removed row is only assumed gone until the spine says so), so
+               ;; the stub has to answer `projects` with the surviving one.
+               (stub! {"delete-project" {:deleted true :name "old"}
+                       "projects" [{:name "here"}]})
+               (rf/dispatch-sync [:project-delete "old" true])
+               (settle)))
+      (.then (fn [_]
+               (check! "yes deletes THAT project, and says it was confirmed"
+                       [["delete-project" {:name "old" :confirm? true}]]
+                       (filterv #(= "delete-project" (first %)) @sent))
+               (check! "…the row is gone"
+                       ["here"] (mapv :name @(rf/subscribe [:projects])))
+               (check! "…and the dialog says what happened"
+                       true (boolean (re-find #"deleted project “old”"
+                                              (str @(rf/subscribe [:projects-msg])))))))
+
+      ;; A TAB HOLDING A SESSION IN THE DELETED PROJECT GOES WITH IT: the spine
+      ;; kills those sessions with the directory, records included, so a tab left
+      ;; behind is a conversation open on a project that no longer exists.
+      (.then (fn [_]
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:sessions {"x#1" {:id "x#1" :project "doomed"
+                                                     :input "" :attachments []}
+                                              "y#1" {:id "y#1" :project "kept"
+                                                     :input "" :attachments []}}
+                                   :order ["x#1" "y#1"] :active "y#1"
+                                   :projects [{:name "doomed"} {:name "kept"}]}])
+               (rf/dispatch-sync [:project-destroyed "doomed"])
+               (tick)))
+      (.then (fn [_]
+               (check! "the deleted project's tab is closed"
+                       ["y#1"] @(rf/subscribe [:order]))
+               (check! "…and the tab that is left is untouched"
+                       "y#1" @(rf/subscribe [:active]))))
+
+      ;; DELETING THE PROJECT OF THE LAST TAB must not leave an empty window
+      ;; pointing at a project that no longer exists: with nothing left to fall
+      ;; back to, the app asks the spine what to open next.
+      (.then (fn [_]
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:sessions {"only#1" {:id "only#1" :project "only"
+                                                        :input "" :attachments []}}
+                                   :order ["only#1"] :active "only#1"
+                                   :home-project "only" :opened? true
+                                   :projects [{:name "only"}]}])
+               (rf/dispatch-sync [:project-destroyed "only"])
+               (tick)))
+      (.then (fn [_]
+               (check! "the last tab of a deleted project closes too"
+                       [] @(rf/subscribe [:order]))
+               (check! "…and the window is re-pointed at a project, not left on the dead one"
+                       nil @(rf/subscribe [:active]))
+               (check! "…and it asks the spine which project to open"
+                       true (false? (:opened? (sub))))))
+
+      ;; A REFUSAL IS SAID OUT LOUD — the active project and the getting-started
+      ;; project are refused by the spine, and a refusal a user cannot read is
+      ;; indistinguishable from a delete that did nothing.
+      (.then (fn [_]
+               (stub! {"delete-project"
+                       {:deleted false :name "here"
+                        :error "cannot delete the active project — switch projects first"}})
+               (rf/dispatch-sync [:renderer-test/seed {:projects [{:name "here"}]}])
+               (reset! sent [])
+               (rf/dispatch-sync [:project-delete "here" true])
+               (settle)))
+      (.then (fn [_]
+               (check! "a refusal is shown, with the spine's reason"
+                       true (boolean (re-find #"switch projects first"
+                                              (str @(rf/subscribe [:projects-msg])))))
+               (check! "…and nothing is removed locally on a refusal"
+                       true (boolean (some #(= "here" (:name %))
+                                           @(rf/subscribe [:projects]))))))
 
       (.then (fn [_]
                (println "\nthe tab list reaches every tab:")

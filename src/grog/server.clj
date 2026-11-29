@@ -115,6 +115,15 @@
     answer-question {:question-id .. :result ..}        -> nil
     projects        {}                                  -> [{:name .. :description ..} ..]
     create-project  {:name .. :description ..}          -> nil
+    delete-project  {:name .. :confirm? ..}              -> {:deleted true :name ..}
+                                                           or {:deleted false :error ..}
+                                        REMOVES a project's directory from disk.
+                                        The ONE destructive project operation, so
+                                        it is the one that needs `:confirm true`
+                                        from the caller (the GUI's confirm
+                                        button); without it nothing is deleted.
+                                        `/project rm <name>` is the same
+                                        operation from the command line.
 
   `open` is IDEMPOTENT PER PROJECT: if a session for that project already
   exists it is returned as-is, so every client shares the one session the server
@@ -320,6 +329,40 @@
                     (true? (:live? %)))
            %)
         (client/sessions)))
+
+(defn- live-session-ids-for
+  "The ids of the LIVE sessions belonging to `project`, or [].
+
+  Used by `delete-project`, which removes the project's directory — its session
+  RECORDS with it. A live session left in the spine's registry after that is a
+  conversation whose record no longer exists: it answers one more turn and then
+  fails on the next resume or relaunch, which reads as a lost conversation
+  rather than a deleted project. Killing them with the directory keeps memory
+  and disk saying the same thing."
+  [project]
+  (->> (client/sessions)
+       (filter #(and (= (str project) (str (:project %)))
+                     (true? (:live? %))))
+       (mapv :id)))
+
+(defn- project-in-use?
+  "True when someone is LOOKING at a live session in `project` — a tab has it
+  open, because `watch` is how a client says which session it is showing.
+
+  This is the spine's version of the picker's disabled ✕. The picker knows which
+  project holds the tab you are typing in, but it is one of several clients and
+  its db can be behind; the spine has the authoritative signal, and the two must
+  agree, or a row that looks deletable fails after the click. The CLI has no
+  watchers at all — there the process-global active project is the answer.
+
+  A PARKED session is not in use: it has no tab, which is the whole point of
+  parking it, and a project you have put down must still be deletable."
+  [project]
+  (let [p (str project)]
+    (or (= p (str (projects/project-name)))
+        (boolean (some #(and (= p (str (:project %)))
+                             (pos? (long (or (:watchers %) 0))))
+                       (loop-client/live-sessions))))))
 
 (defn- wire-forwarder!
   "Subscribe `id`'s event stream to `broadcast!`, so its output reaches clients.
@@ -647,7 +690,18 @@
                              (wire-forwarder! broadcast! questions (:id r)))
                            (merge (client/session (:id r))
                                   {:id (:id r) :project (:project r)
-                                   :resumed? (:resumed? r)}
+                                   ;; `:resumed?` means "LOADED from disk"; a
+                                   ;; session that was already awake comes back
+                                   ;; `:reused?` instead, and WITHOUT this key a
+                                   ;; client could not tell the two apart — both
+                                   ;; shapes reported `:resumed? nil`, so
+                                   ;; "already awake" looked identical to
+                                   ;; "nothing happened". The renderer needs the
+                                   ;; difference: it fetches `history` only for a
+                                   ;; real load, and a live session already has
+                                   ;; its transcript.
+                                   :resumed? (:resumed? r)
+                                   :reused? (boolean (:reused? r))}
                                   (when (number? n) {:messages-count n})
                                   {:version (version/label)})))
               "park" (client/park! (:id params))
@@ -669,6 +723,53 @@
               "create-project" (do (projects/create-project! (:name params)
                                                              (:description params))
                                    nil)
+              ;; DELETE A PROJECT — the one DESTRUCTIVE project operation, so it
+              ;; is the one that asks. `:confirm?` must be true: a caller that
+              ;; forgets it deletes nothing and is told why, which is the only
+              ;; safe default for something that removes notes and every saved
+              ;; conversation in the project.
+              ;;
+              ;; It is REFUSED for the project the spine is currently in
+              ;; (`projects/delete-project!` own rule — grog is always in a
+              ;; project) and for the getting-started project, which is the app's
+              ;; documentation and the only way back to onboarding. The GUI
+              ;; explains both refusals rather than hiding the button, because a
+              ;; button that is missing is a question the user cannot ask.
+              ;;
+              ;; Sessions the deleted project owned are killed FIRST, and the
+              ;; whole directory is removed second. The order is load-bearing: a
+              ;; destroy PERSISTS on its way out, so destroying after the
+              ;; directory was removed re-scaffolds the project through
+              ;; `write-atomic!`'s `mkdirs` and the deleted project reappears,
+              ;; empty (measured). `forget-writes!` closes the window on a turn
+              ;; that is still winding down and persists a moment later.
+              "delete-project"
+              (let [nm (some-> (:name params) str str/trim)]
+                (if-not (true? (:confirm? params))
+                  {:deleted false :name nm
+                   :error (str "delete-project needs :confirm? true — deleting "
+                               (pr-str nm) " removes its notes and every saved "
+                               "conversation in it, and cannot be undone")}
+                  (if (projects/bootstrap-project? nm)
+                    {:deleted false :name nm
+                     :error (str "cannot delete " (pr-str nm) " — it is the "
+                                 "getting-started project: grog's own "
+                                 "documentation, and the way back to onboarding")}
+                    (if (project-in-use? nm)
+                      {:deleted false :name nm
+                       :error (str "cannot delete " (pr-str nm) " — a tab has it "
+                                   "open: switch or close that tab first, then "
+                                   "delete the project")}
+                      (let [ids (live-session-ids-for nm)
+                            _ (doseq [id ids]
+                                (try (client/destroy! id) (catch Throwable _ nil)))
+                            ;; and from here on, nothing may write this project's
+                            ;; records back into existence — a turn that was still
+                            ;; in flight persists when it ends, and that write
+                            ;; re-creates state/sessions/ under a deleted project.
+                            _ (try (session-store/forget-writes! nm) (catch Throwable _ nil))
+                            res (projects/delete-project! nm)]
+                        res)))))
               ;; Persist an assistant image into the SESSION'S PROJECT as a real
               ;; file (projects/save-image!), so it is a durable artifact rather
               ;; than a data: URL the client can only re-materialise into temp.

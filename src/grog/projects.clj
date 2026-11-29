@@ -346,14 +346,26 @@
 
 (defn delete-project!
   "Delete a project by name: remove its directory under the projects home.
-  Refuses to delete the **active** project (grog must always be in a project) or a
-  blank name. Clears the last-used marker if it pointed at the deleted project.
+  Refuses to delete the **getting-started** project (it is grog's own
+  documentation and the way back to onboarding), the **active** project (grog
+  must always be in a project) or a blank name. Clears the last-used marker if
+  it pointed at the deleted project.
   Returns {:deleted true :name n} on success, or {:deleted false :error ...}."
   [name]
   (let [n (str/trim (str name))]
     (cond
       (str/blank? n)
       {:deleted false :error "project name is empty"}
+
+      ;; THE ONE PROJECT THAT CANNOT GO. `ouroboros` is the getting-started
+      ;; project: it holds grog's own documentation, and it is where onboarding
+      ;; lands. Deleting it is not a tidy-up, it is removing the front door —
+      ;; and the next launch would seed a fresh copy anyway, which is a deletion
+      ;; that silently undoes itself.
+      (bootstrap-project? n)
+      {:deleted false :error (str "cannot delete " n " — it is the getting-started "
+                                  "project: grog's own documentation, and the way "
+                                  "back to onboarding")}
 
       (= n (project-name))
       {:deleted false :error "cannot delete the active project — switch projects first"}

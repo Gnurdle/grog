@@ -21,17 +21,85 @@
 ;; declared earlier (it is not a dialog — it is a hard stop) and uses it.
 (declare !follow? overlay)
 
+(defn human-number
+  "A count as the reader would say it: `0`, `947`, `4.1K`, `432K`, `12.2M`.
+
+  THE POINT IS THE ROW, NOT THE PRECISION. The token total is a glance, and six
+  and seven-digit integers (`432100`, `12250134`) are read digit by digit — they
+  cost the reader work and stop the eye. Thousands stay exact (`947`), because a
+  conversation under 1000 tokens is one a reader still counts in ones.
+
+  ONE DECIMAL, ROUNDED — not truncated — below 100K: `4150` must read `4.2K`, or
+  the number sits still for a while and then jumps two. From 100K up the decimal
+  is DROPPED, because `412.3K` is more digits than `412K` for no information, and
+  the difference between 412K and 413K has never changed anyone's decision.
+
+  THE SCALE IS CHOSEN AFTER ROUNDING, which is the only way the boundaries hold:
+  choosing it from the raw value renders 999999 as `1000K` (three digits plus a
+  unit, when `1.0M` is what anyone would say) and 99999 as `100.0K` (a decimal
+  that the 100K rule exists to remove).
+
+  A NEGATIVE or non-numeric value is `0`, never NaN: this feeds a status bar, and
+  `NaN tok` in a status bar looks like a crash.
+
+  PUBLIC so the offline renderer test calls the REAL formatter: a test that
+  re-derived these boundaries would keep passing after the formatter changed."
+  [n]
+  (let [n (double (or (when (number? n) n) 0))
+        a (Math/abs n)]
+    (if (or (js/isNaN a) (not (js/isFinite a)))
+      "0"
+      (let [sign (if (neg? n) "-" "")]
+        (cond
+          (< a 1000) (str sign (long a))
+          ;; ROUND FIRST, then decide the unit — see the docstring. `scale` is the
+          ;; rounded value in units, so the boundary tests read the number the
+          ;; reader will actually see.
+          :else
+          (let [k (/ a 1000)
+                k-r (Math/round k)]
+            (cond
+              ;; under 100K: one decimal, in thousands
+              (< (Math/round (* k 10)) 1000)
+              (str sign (.toFixed k 1) "K")
+
+              ;; 100K–1M: whole thousands
+              (< k-r 1000) (str sign k-r "K")
+
+              ;; 1M and above: one decimal, in millions
+              :else (str sign (.toFixed (/ a 1000000) 1) "M"))))))))
+
 (defn- usage-text
-  "Compact one-line summary of an ECA `usage` content.
+  "Compact one-line summary of a usage map: the session total, cost, and — while
+  a turn is in flight — the in-flight estimate folded into it.
+
+  `est` is the RENDERER'S OWN estimate for the turn being generated (chars/4, see
+  `live-rate`). It is ADDED to the measured total rather than shown beside it, and
+  that is a deliberate correction: the number on the left answers what this
+  conversation has cost so far, and while the model is talking the honest answer
+  is the measured total PLUS what this turn has produced. Two numbers on a
+  crowded row, differing only by a `~`, made the reader do the addition — and made
+  a fresh session read `0 tok` while 1200 tokens were visibly flowing out of the
+  model.
+
+  THE DEFINITIVE FIGURE REPLACES THE ESTIMATE, never adds to it: `est` is nil the
+  moment the turn ends (`:running?` false), so the spine's measured total is then
+  the whole number. Nothing here accumulates, so re-rendering cannot double-count.
 
   ALWAYS yields a token count (`0 tok` when `c` is nil). The status bar renders
   this unconditionally — see `status-bar` — so returning an empty string for a
   session that has not finished a step yet would blank the one number the reader
   is watching."
-  [c]
-  (str (or (:sessionTokens c) 0) " tok"
-       (when (:lastMessageCost c) (str " · msg $" (:lastMessageCost c)))
-       (when (:sessionCost c) (str " · $" (:sessionCost c)))))
+  [c est]
+  (let [measured (long (or (:sessionTokens c) 0))
+        est (long (or est 0))
+        total (+ measured est)]
+    (str (human-number total) " tok"
+         ;; the `~` says part of this total is an estimate. Without it the number
+         ;; silently changes size when the turn ends and the real figure lands.
+         (when (pos? est) "~")
+         (when (:lastMessageCost c) (str " · msg $" (:lastMessageCost c)))
+         (when (:sessionCost c) (str " · $" (:sessionCost c))))))
 
 ;; THE TWO SPELLINGS OF USAGE, AND WHY THIS EXISTS. There genuinely are two, and
 ;; they meet in this file:
@@ -296,7 +364,8 @@
 ;; `/help` LOCALLY from this, instead of round-tripping the spine's text dump.
 (def ^:private help-rows
   [["/help"    "this list — everything grog can be told to do"           "—"]
-   ["/project" "list · switch · create (/project new <name>) · delete"   "Ctrl+T new tab · Ctrl+W close (last one exits) · Ctrl+Shift+T all tabs · Ctrl+Tab cycle · Ctrl+1‑9 jump"]
+   ["/project" "list · switch · create (/project new <name>) · delete (/project rm <name>, or ✕ in the picker)"
+    "Ctrl+T new tab · Ctrl+W close (last one exits) · Ctrl+Shift+T all tabs · Ctrl+Tab cycle · Ctrl+1‑9 jump"]
    ;; the discoverable half of parked sessions: a user who never learns this
    ;; exists cannot tell the difference between "parked" and "lost".
    ["sessions" "everything running AND everything parked — pick one back up"
@@ -559,14 +628,35 @@
 
 (rf/reg-event-fx :startup-ok
   "The spine told us which project to open, and whether grog can talk at all.
-  Store it, then open that project — on a first run the spine has already seeded
-  the getting-started project, so this is the onboarding landing.
+  Store it, and decide what the window shows first.
 
-  UNLESS THERE ARE TABS TO RESTORE. A returning user with a saved tab set gets
-  their tabs back (cold — see `:restore-tabs`) instead of a single project, and
-  the spine's `:project` is only the fallback for when there is nothing saved.
-  Onboarding still wins over both: a fresh install has no tabs to restore, and a
-  user who just reset should see the landing, not a stale conversation."
+  A LAUNCH OPENS NOTHING. It shows the matrix splash, with no tab selected —
+  the tab strip is there and your tabs are in it, but none of them is on screen
+  until you poke one. `:open-ok` is what selects a tab, and it runs from a pick
+  (`:pick-project`), from `+`, from the sessions/tabs dialogs, or from a click
+  on a tab in the strip; none of those can happen before the window paints.
+
+  THAT IS WHY THE PROJECT IS NOT AUTO-OPENED ANY MORE. It used to be, and the
+  splash was the thing that suffered: a tab became active a few hundred
+  milliseconds after the first paint, `shell` took the `active` branch, and the
+  matrix rain was replaced by a transcript before it had drawn a frame. The
+  splash was visible only on the paths where `open` FAILED — which is why the
+  screen a user saw on a good launch was never the screen that was designed.
+
+  THE TAB SET STILL COMES BACK, as TABS NAMED BY THEIR PROJECT, off to the side
+  (`:restore-tabs`). What is gone is the automatic SELECTION: it is called with
+  `:active nil`, so each restored tab is built and its conversation loaded, and
+  none of them is opened. A restored tab shows its project's name from the
+  snapshot rather than from an open session, and it says so honestly
+  (`:asleep?`) until you poke it — at which point the ordinary select path
+  makes it live.
+
+  ONBOARDING STILL WINS, and it is the one case that DOES put something on
+  screen: a fresh install (or a reset) has no tabs to restore, and the
+  getting-started landing is the page that explains the app. It is not a
+  conversation, and it is not what \"no tabs selected\" is about — sending the
+  first message dismisses it to the transcript, which is the same \"poke it\"
+  rule one level down."
   (fn [{:keys [db]} [_ s]]
     (let [db (-> db
                  (assoc :home-project (:project s)
@@ -577,11 +667,29 @@
                         :bootstrap-mcps (vec (or (get-in s [:bootstrap :mcps]) []))
                         :docs-dir (get-in s [:bootstrap :docs-dir])))
           saved (when-not (:bootstrap-needed? db) (load-tabs))]
-      (if saved
-        {:db db, :dispatch [:restore-tabs saved]}
-        {:db db, :dispatch [:open (:project s)]}))))
+      (cond
+        saved
+        ;; RESTORE THE TABS, SELECT NONE. `:active` stays nil, so `shell` keeps
+        ;; the splash up until the user pokes a tab; `:opened?` still goes true
+        ;; (in `:restore-tabs`), which is what tells `shell` the spine is up.
+        {:db db, :dispatch [:restore-tabs (assoc saved :active nil)]}
 
-;; --- the conversation of a session this window was not holding -------------
+        ;; the landing is the whole point of a first run, and `shell` paints
+        ;; `bootstrap-panel` for it; nothing is opened either way.
+        ;;
+        ;; BUT THE SPINE IS UP, SO THE BOOT CARD MUST GO. There is a THIRD case
+        ;; here, and leaving it out is what hung the window: a configured install
+        ;; with NO saved tabs (every tab closed, or a restore that found no
+        ;; records). `:opened?` stayed false, `boot?` was false, `refused` was
+        ;; false — so `shell`'s `(or opened? boot? refused)` gate never tripped and
+        ;; the user stared at the boot card forever with a perfectly healthy
+        ;; spine behind it. `:opened?` means "the spine answered", which is why
+        ;; `:restore-tabs` sets it; this branch must set it too, or "no tabs" is
+        ;; indistinguishable from "still booting". `shell` then paints the splash.
+        :else
+        {:db (assoc db :opened? true)}))))
+
+;; --- the conversation of a session this window was not holding ------------
 ;;
 ;; A resumed or re-opened session arrives with its history on disk and nothing
 ;; on screen: the spine's events are a LIVE stream with no replay (there is no
@@ -595,7 +703,6 @@
 ;; which is what someone coming back to a session needs — and it is marked with
 ;; a snark line so nobody mistakes it for a live transcript that happens to be
 ;; quiet.
-
 (defn- history->segments
   "Stored messages → transcript segments. Roles other than user/assistant
   (`system`, `tool`) are dropped: the system prompt is the loop's business and a
@@ -661,9 +768,22 @@
                                       (:docs-dir db))))]
       (if (contains? (:sessions db) id)
         ;; already-open project: the server returns the existing session id.
-        ;; Focus it; do NOT clobber its transcript.
-        {:db (assoc db :active id :opened? true)
-         :dispatch [:title-sync]}
+        {:db (cond-> (assoc db :active id :opened? true)
+               (get-in db [:sessions id :asleep?])
+               (-> (assoc-in [:sessions id :asleep?] false)
+                   (assoc-in [:sessions id :status] (or (:status snap) "idle"))
+                   (assoc-in [:sessions id :running?] (boolean (:running? snap)))
+                   (assoc-in [:sessions id :trust] (boolean (:trust snap)))
+                   (assoc-in [:sessions id :pending-approval] (:pending-approval snap))
+                   (assoc-in [:sessions id :pending-question] (:pending-question snap))
+                   (assoc-in [:sessions id :usage] (normalize-usage (:usage snap)))))
+         ;; A restored tab is a VIEW of a record, so a poke must also CLEAR
+         ;; `:asleep?` (above) and PAINT its history — otherwise the tab looks
+         ;; open with an empty transcript and every send fails.
+         :dispatch-n (cond-> [[:title-sync]]
+                       (and (get-in db [:sessions id :asleep?])
+                            (pos? (long (or (:messages-count snap) 0))))
+                       (conj [:history-load id]))}
         (let [db (-> db
             (assoc-in [:sessions id]
                       {:id id :project (:project snap)
@@ -791,10 +911,18 @@
              ;; out of the way. Only when the list is what is open — a tab switch
              ;; from the strip must not close some unrelated dialog.
              (= :tabs (:dialog db)) (assoc :dialog nil))
-       ;; THE WINDOW TITLE FOLLOWS THE TAB. `:dispatch` and not `:fx`, because it
-       ;; must run AFTER the `:active` change above: a title from the db this
-       ;; event RECEIVED would name the tab you just left.
-       :dispatch [:title-sync]})))
+       ;; TWO dispatches, in order: the title follows the tab (it must run AFTER
+       ;; the `:active` change above, or it would name the tab you just left),
+       ;; and POKING AN ASLEEP TAB WAKES IT.
+       ;;
+       ;; A restored tab is a VIEW of a record. Selecting one used to set
+       ;; `:active` and leave `:asleep? true`, so the transcript stayed empty,
+       ;; nothing was watched, and every send failed — the worst of both. A
+       ;; restored tab is never loaded until something pokes it, which is what
+       ;; keeps the cold restore free. THIS IS THE POKE: `:reopen` resumes it,
+       ;; and `:open-ok` then clears `:asleep?` and paints the history.
+       :dispatch-n (cond-> [[:title-sync]]
+                     (and id (asleep? id)) (conj [:reopen id]))})))
 (rf/reg-event-db :focus     (fn [db [_ f]] (assoc db :focused? f)))
 (rf/reg-event-db :input     (fn [db [_ s]] (assoc-in db [:sessions (:active db) :input] s)))
 
@@ -1106,7 +1234,7 @@
   (fn [{:keys [db]} [_ kind initial]]
     (cond-> {:db (assoc db :dialog kind :dialog-input (or initial ""))}
       ;; the project picker needs the live list from the server
-      (= kind :projects) (assoc :dispatch [:fetch-projects])
+      (= kind :projects) (assoc :dispatch-n [[:fetch-projects] [:sessions-load]])
       ;; Settings is appearance + voice ONLY. Model selection is NOT in here —
       ;; it is a dialog of its own (see `:models`), because cramming a transport
       ;; combo, a port box, a catalogue list and a raw model id into the same
@@ -1157,6 +1285,86 @@
     {}))
 (rf/reg-event-db :dialog-input (fn [db [_ s]] (assoc db :dialog-input s)))
 (rf/reg-event-db :dialog-close (fn [db _] (assoc db :dialog nil)))
+
+;; --- deleting a project -----------------------------------------------------
+;;
+;; WHY THIS EXISTS. `/project rm <name>` could delete a project from the command
+;; line, and the project picker — the surface a GUI user actually has — could
+;; list, switch and create but not remove. So the one place a user chooses
+;; between projects was the one place they could not get rid of one, and the
+;; projects home only ever grew.
+;;
+;; DELETE IS THE ONLY DESTRUCTIVE ACTION HERE, so it is the only one that asks —
+;; the same rule the Sessions dialog follows. It also says WHICH project it is
+;; about to remove AND everything that goes with it (notes, saved conversations),
+;; because "delete" on a row of near-identical names is exactly the click that
+;; must not be a guess.
+;;
+;; The refusals (the active project, the getting-started project) are explained
+;; in the row instead of the button being hidden: a control that is missing is a
+;; question the user cannot ask, and the explanation is the answer they need.
+
+(rf/reg-event-db :project-ask-delete
+  (fn [db [_ nm]] (assoc db :project-confirm-delete (when nm (str nm)))))
+
+(rf/reg-event-db :projects-msg
+  (fn [db [_ m]] (assoc db :projects-msg (when (seq (str m)) (str m)))))
+
+(rf/reg-event-fx :project-delete
+  (fn [_ [_ nm confirmed?]]
+    (if-not confirmed?
+      {:db nil, :dispatch [:project-ask-delete nm]}
+      (do
+        (-> (.call js/window.grogAPI "delete-project"
+                   (clj->js {:name nm :confirm? true}))
+            (.then (fn [res]
+                     (let [res (js->clj res :keywordize-keys true)]
+                       (if (:deleted res)
+                         (rf/dispatch [:project-destroyed nm])
+                         (rf/dispatch [:projects-msg
+                                       (str "[grog] delete refused: " (:error res))])))))
+            (.catch (fn [e] (rf/dispatch [:projects-msg
+                                          (str "[grog] delete failed: " (.-message e))]))))
+        {:db nil}))))
+
+(rf/reg-event-fx :project-destroyed
+  "A project is gone: drop its row, and any TAB that was holding a session in it.
+
+  The spine kills those sessions with the directory (their records went with it),
+  so keeping the tabs would leave conversations open on a project that no longer
+  exists — the tab is a view of something that is gone, not a place to be told
+  about it."
+  (fn [{:keys [db]} [_ nm]]
+    (let [nm (str nm)
+          gone (vec (for [id (:order db)
+                          :let [p (get-in db [:sessions id :project])]
+                          :when (= nm (str p))]
+                      id))
+          order (vec (remove (set gone) (:order db)))
+          db' (-> db
+                  (update :projects (fn [xs]
+                                      (vec (remove #(= nm (str (if (map? %) (:name %) %)))
+                                                   (or xs [])))))
+                  (assoc :project-confirm-delete nil
+                         :projects-msg (str "deleted project “" nm "”"
+                                            (when (seq gone)
+                                              (str " + " (count gone)
+                                                   " closed conversation"
+                                                   (when (not= 1 (count gone)) "s")))))
+                  (assoc :order order)
+                  (update :sessions #(apply dissoc % gone)))]
+      {:db (cond-> db'
+             ;; THE ACTIVE TAB WENT WITH THE PROJECT. Fall back to what is left,
+             ;; and when nothing is left, ask the spine which project to open —
+             ;; an empty window on a project that no longer exists is the one
+             ;; state this fix must not create.
+             (contains? (set gone) (:active db))
+             (assoc :active (first order))
+             (and (contains? (set gone) (:active db))
+                  (empty? order)
+                  (:home-project db))
+             (assoc :home-project nil :opened? false))
+       :dispatch [:fetch-projects]})))
 
 ;; --- sessions: what the SPINE knows, not just what I have open --------------
 ;;
@@ -1740,6 +1948,8 @@
           ;; tab turns brown and `question-panel` offers the controls.
           (-> db
               (assoc-in [:sessions sid :pending-question] q)
+              ;; a NEW ask is never pre-armed for a refusal
+              (assoc :question-confirm-refuse nil)
               (update-in [:sessions sid :transcript] (fnil conj [])
                          {:kind :line
                           :text (str "❓ " (or (:prompt q) "the model is asking")
@@ -1914,10 +2124,26 @@
         {:db (-> db (assoc :choice-edit nil :choice-msg nil))}
 
         (:dialog db)            {:db (assoc db :dialog nil)}
-        (and (:focused? db) (:pending-approval sess))
-        {:dispatch [:answer-approval sid (:id (:pending-approval sess)) :reject]}
-        (and (:focused? db) (:pending-question sess))
-        {:dispatch [:answer-question sid {:cancelled true :answer nil}]}
+        ;; ESCAPE NEITHER ANSWERS A QUESTION NOR REJECTS A TOOL CALL.
+        ;;
+        ;; Escape used to REFUSE both, which made "no" the default of a
+        ;; keystroke people press to make things go away. That is fine for a
+        ;; panel you want gone; it is wrong for the one panel that MUST NOT go
+        ;; away on a reflex, because a refusal is a DECISION about the turn —
+        ;; the model is told the user cancelled or that the tool call was
+        ;; refused, and what it does next changes. So both now need their own
+        ;; deliberate press ("Refuse…" / "Reject…" and then a second press),
+        ;; and Escape is a no-op while either is pending.
+        ;;
+        ;; So Escape LOOPS HERE: it does not close the dialog, it does not
+        ;; drop the ask, and it does not leave the transcript. The only things
+        ;; that end an ask are the explicit buttons, or a timeout in the spine
+        ;; (`answer-timeout-ms`, and the approval's own). An Escape that
+        ;; silently cancelled a 40-minute turn would be a keystroke costing the
+        ;; user the answer, and nothing on screen would have said so.
+        (and (:focused? db)
+             (or (:pending-approval sess) (:pending-question sess)))
+        {:db db}
         :else {}))))
 
 ;; server notification router
@@ -2160,14 +2386,38 @@
     (-> (.call js/window.grogAPI "answer"
                (clj->js {:id sid :approval-id approval-id :decision (name decision)}))
         (.catch (fn [e] (rf/dispatch [:status-line sid (str "[grog] answer failed: " (.-message e))]))))
-    {:db (update-in db [:sessions sid] dissoc :pending-approval)}))
+    {:db (-> db (update-in [:sessions sid] dissoc :pending-approval)
+                (assoc :approval-confirm-reject nil))}))
+
+(rf/reg-event-db :approval-confirm-reject
+  "Arm (or disarm) the REJECT button for one approval, by its id.
+
+  Same reasoning as `:question-confirm-refuse`: a rejection CHANGES what the turn
+  does next, so it must not be one accidental press (or one Escape) away. `nil`
+  disarms it."
+  (fn [db [_ aid]]
+    (assoc db :approval-confirm-reject (when aid (str aid)))))
+
+(rf/reg-event-db :question-confirm-refuse
+  "Arm (or disarm) the REFUSE button for one question, by its id.
+
+  WHY THIS EXISTS. Refusing ENDS the turn - the model is told the user cancelled
+  - while not answering merely costs time, so the two are not symmetric and must
+  not be one accidental press apart. `nil` (the no button, or a new question
+  arriving) disarms it."
+  (fn [db [_ qid]]
+    (assoc db :question-confirm-refuse (when qid (str qid)))))
 
 (rf/reg-event-fx :answer-question
   (fn [{:keys [db]} [_ sid result]]
     (let [qid (get-in db [:sessions sid :pending-question :questionId])]
       (-> (.call js/window.grogAPI "answer-question" (clj->js {:question-id qid :result result}))
           (.catch (fn [e] (rf/dispatch [:status-line sid (str "[grog] answer-question failed: " (.-message e))]))))
-      {:db (-> db (update-in [:sessions sid] dissoc :pending-question) (assoc :q-input ""))})))
+      ;; THE ARMING IS CLEARED WITH THE ASK, or a second question could arrive
+      ;; pre-armed with the first one's confirmation - one press away from a
+      ;; refusal the user never intended.
+      {:db (-> db (update-in [:sessions sid] dissoc :pending-question)
+                  (assoc :q-input "" :question-confirm-refuse nil))})))
 
 (rf/reg-event-fx :write-clipboard
   (fn [{:keys [db]} [_ text ok-msg]]
@@ -2285,11 +2535,16 @@
                        (rf/dispatch [:restore-tab id (js->clj snap :keywordize-keys true)]))))
             ;; no record: drop it from the saved set so it is not retried forever
             (.catch (fn [_] (rf/dispatch [:forget-tab id])))))
-      ;; `:opened? true` IS PART OF THE COLD RESTORE, not an accident. That latch
-      ;; is what `:retry-open` checks, and `:retry-open` calls `:reopen`, which
-      ;; RESUMES — i.e. turns a tab live. Leaving it false would let the next
-      ;; `server-status` notification quietly reconnect every tab we just restored
-      ;; cold, which is exactly what must not happen.
+      ;; `:opened? true` IS PART OF THE COLD RESTORE, not an accident: it is the
+      ;; latch that tells `shell` the spine is up, so the splash replaces the
+      ;; boot card. (`:retry-open` checks it, but a cold restore must not look
+      ;; like "nothing is open" and get woken with `resume` — the tab set is
+      ;; restored as RECORDS, and stays asleep until a user pokes one.)
+      ;;
+      ;; `:restore-active` IS NIL ON THIS PATH BY CONSTRUCTION: `:startup-ok`
+      ;; passes the saved `:active` as nil, so no restored tab is SELECTED. It
+      ;; used to be passed through, which brought the last-looked-at tab back
+      ;; open — the one thing "no tabs selected" is about.
       {:db (assoc db :restoring (count ids) :restore-active active :opened? true)})))
 
 (rf/reg-event-fx :restore-tab
@@ -2380,6 +2635,10 @@
 (rf/reg-sub :ui-dialog (fn [db _] (:dialog db)))
 (rf/reg-sub :dialog-input (fn [db _] (:dialog-input db)))
 (rf/reg-sub :projects (fn [db _] (:projects db)))
+;; the project DELETE confirmation (the name being confirmed), and why a delete
+;; was refused — both read by the project picker
+(rf/reg-sub :project-confirm-delete (fn [db _] (:project-confirm-delete db)))
+(rf/reg-sub :projects-msg (fn [db _] (:projects-msg db)))
 ;; The SPINE's session list (live + parked), and the in-flight destroy confirm.
 (rf/reg-sub :session-list (fn [db _] (:session-list db)))
 (rf/reg-sub :sessions-msg (fn [db _] (:sessions-msg db)))
@@ -2745,7 +3004,12 @@
         (swap! !matrix assoc :resize on-resize))
       (draw (js/performance.now)))))
 
-(defn- splash [segs version]
+(defn- splash
+  "The matrix splash: rain, the logo, this build, and an optional one-line hint.
+
+  Two call sites: an EMPTY transcript (`[splash segs version]`), and the launch
+  state where no tab is selected at all (`[splash [] nil hint]`)."
+  [segs version hint]
   (r/create-class
    {:component-did-mount
     (fn [_]
@@ -2753,7 +3017,7 @@
         (start-matrix! c)))
     :component-will-unmount (fn [_] (stop-matrix!))
     :reagent-render
-    (fn [segs version]
+    (fn [segs version hint]
       (let [notes (filter #(contains? #{:snark :line} (:kind %)) segs)]
         [:div {:class "absolute inset-0 flex flex-col items-center justify-center gap-3 overflow-hidden p-6"}
          [:canvas {:ref (fn [el] (reset! !splash-canvas el))
@@ -2772,6 +3036,13 @@
           ;; unstamped source tree is running, in which case show nothing.
           (when version
             [:div {:class "text-xs font-mono tracking-wide seg-snark opacity-70"} version])
+          ;; THE HINT IS FOR THE NO-TAB SPLASH ONLY. An empty tab's splash has a
+          ;; composer right below it, so the affordance is visible; the launch
+          ;; splash is the whole window, and "nothing is selected" is a state a
+          ;; user has never met here — so it says what to do instead of leaving
+          ;; them looking at rain.
+          (when (seq (str hint))
+            [:div {:class "text-center text-[0.72rem] text-slate-500 max-w-md"} (str hint)])
           (when (seq notes)
             [:div {:class "flex flex-col items-center gap-1 max-w-3xl max-h-[22vh] overflow-y-auto min-h-0"}
              (for [[i s] (map-indexed vector notes)]
@@ -2802,7 +3073,7 @@
           (if (has-messages? segs)
             (for [[i seg] (map-indexed vector segs)]
               ^{:key i} [segment-view sid seg])
-            [splash segs (:version s)])]
+            [splash segs (:version s) nil])]
          ;; Only while the reader is scrolled away from the bottom: a one-click
          ;; way back, and a signal that new output has landed below.
          (when-not @!follow?
@@ -3216,17 +3487,24 @@
                    (str "📄 " (last (str/split (str (:path a)) #"[/\\]")) )])
                 [:button {:title "remove" :class "ml-1 text-slate-400 hover:text-rose-300"
                           :on-click #(rf/dispatch [:attach-remove i])} "✕"]])))
-     ;; warn when an image is attached to a model ECA will silently drop it on
+     ;; THE IMAGE IS SENT — so say that, and do not pretend to know more.
+     ;;
+     ;; This used to be a VISION CAPABILITY WARNING, reading `:vision?` — which
+     ;; nothing ever set once ECA was removed (`grog.models/vision-for` still has
+     ;; no caller), so the check always fell to its "unknown" branch and printed
+     ;; a grey "images only reach models with image input (vision)" next to an
+     ;; attached image, whatever the model was. A user with a vision model read
+     ;; that as grog refusing the image, which is the opposite of what happens:
+     ;; the image DOES go (see `grog.agent.loop/user-message`), and a model that
+     ;; cannot take it answers with its own 400 rather than silently ignoring it.
+     ;;
+     ;; So this is a STATEMENT OF FACT now, not a guess about the model: the
+     ;; image is in the prompt. If a capability source is ever wired back, this
+     ;; is where it belongs — but a warning that is always wrong is worse than
+     ;; none, because it trains the reader to ignore the line.
      (when (some #(= :image (:kind %)) atts)
-       (let [v (get-in @(rf/subscribe [:sessions]) [active :vision?])]
-         (cond
-           (false? v)
-           [:div {:class "text-[0.7rem] text-rose-300"}
-            "⚠ this model has no image input — the image will be ignored (pick a vision model)"]
-           (true? v) nil
-           :else
-           [:div {:class "text-[0.7rem] text-slate-500"}
-            "images only reach models with image input (vision)"])))
+       [:div {:class "text-[0.7rem] text-slate-500"}
+        "the image is sent with this prompt as an image block"])
      [:textarea {:id "grog-composer" :rows 3 :value txt
                  :placeholder (str (send-key-label enter-sends?) " sends · "
                                    (if enter-sends? "Ctrl+Enter" "Enter")
@@ -3359,13 +3637,31 @@
       ;; included — makes the row honest from the first prompt, and keeps the
       ;; row's content stable instead of a field appearing mid-conversation.
       ;;
+      ;; THE IN-FLIGHT ESTIMATE IS FOLDED IN, NOT SHOWN BESIDE IT. While the
+      ;; model is generating, this number is the measured total PLUS the tokens
+      ;; this turn has produced so far (`~` marks the part that is estimated); the
+      ;; spine's definitive figure replaces the estimate when the turn ends. That
+      ;; is what stops a fresh conversation reading `0 tok` while 1200 tokens are
+      ;; visibly streaming out of the model — the reported confusion.
+      ;;
+      ;; It is read from `live-rate` rather than from a `when running?` guard on
+      ;; purpose: `live-rate` returns nil as soon as the counter has gone quiet
+      ;; (`rate-stale-ms`), so a turn that has stopped producing tokens falls back
+      ;; to the measured number instead of freezing an estimate on screen.
+      ;;
       ;; `:key` on the tick remounts this span on every update, which replays the
       ;; CSS flash — the number blinks, then fades back to normal. No JS, no
       ;; timers, and it can't fragment the transcript.
-      [:span {:key (:usage-tick sess 0)
-              :class "usage-flash shrink-0"
-              :title "session tokens · cost"}
-       (usage-text (:usage sess))]
+      (let [est (second (or (live-rate active) [nil nil]))]
+        [:span {:key (:usage-tick sess 0)
+                :class "usage-flash shrink-0"
+                :title (if est
+                         (str "session tokens · cost — " (:sessionTokens (:usage sess) 0)
+                              " measured, plus ~" est " estimated for this turn at ~"
+                              chars-per-token " chars/token; the measured figure replaces "
+                              "it when the turn ends")
+                         "session tokens · cost")}
+         (usage-text (:usage sess) est)])
 
       ;; THE LIVE RATE — only while the model is actually generating, because a
       ;; rate left up afterwards is a stale number pretending to describe
@@ -3377,16 +3673,16 @@
       ;; RATE is abbreviated — the total to its left keeps its full `tok`, so the
       ;; two are not confusable.
       ;;
+      ;; NO TOKEN COUNT HERE ANY MORE. This span used to repeat the estimate
+      ;; (`⚡58.2 t/s · ~1200 tok`) that the total to its left now carries, and two
+      ;; numbers for one quantity is how the two disagree in the first place.
+      ;;
       ;; Deliberately NOT `usage-flash`: that animation means "a report arrived".
       ;; This number is redrawn 4x a second and a flash on each would be a strobe.
-      ;;
-      ;; It also carries a `~` on the token figure: the LEFT number is the measured
-      ;; session total, the RIGHT one is an estimate from streamed characters, and
-      ;; a reader should be able to tell them apart at a glance.
       (when (and sess (:running? sess))
         (let [r (live-rate active)]
           (when r
-            (let [[tps est] r]
+            (let [[tps _] r]
               [:span {:class "text-sky-300 shrink-0"
                       ;; tabular-nums INLINE, not as a Tailwind class: the number
                       ;; is rewritten 4x a second and proportional digits make it
@@ -3397,8 +3693,7 @@
                                   (quot rate-window-ms 1000) "s of GENERATION time "
                                   "(pauses and prefill excluded). The measured figure arrives "
                                   "in the transcript when the step ends.")}
-               (str "⚡" (if (>= tps 100) (js/Math.round tps) (.toFixed tps 1)) " t/s"
-                    " · ~" est " tok")]))))]]))
+               (str "⚡" (if (>= tps 100) (js/Math.round tps) (.toFixed tps 1)) " t/s")]))))]]))
 
 (defn- banner []
   (when-not @(rf/subscribe [:connected?])
@@ -3432,6 +3727,8 @@
         sess (get-in @(rf/subscribe [:sessions]) [active])]
     (when (and focused active (:pending-approval sess))
       (let [a (:pending-approval sess) sid active
+            confirming? (= (:approval-confirm-reject @(rf/subscribe [:db]))
+                           (str (:id a)))
             ans (fn [d] (rf/dispatch [:answer-approval sid (:id a) d]))]
         [overlay
          [:div {:class "card rounded-xl shadow-2xl p-4 space-y-3 w-[620px]"}
@@ -3441,18 +3738,41 @@
           [:pre {:class "text-xs text-slate-400 bg-black/30 rounded p-2 overflow-auto max-h-40"}
            (pr-str (:args a))]
           [:div {:class "flex gap-2 justify-end text-sm"}
-           [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
-                     :on-click #(ans :reject)} "Reject"]
-           [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
-                     :on-click #(ans :yolo)} "YOLO"]
-           [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
-                     :on-click #(ans :approve-tool)} "Approve tool"]
-           [:button {:autoFocus true
-                     :class "px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 font-medium"
-                     :on-click #(ans :approve)} "Approve"]]]]))))
+           ;; REJECTING IS A DELIBERATE ACT, NOT THE ABSENCE OF ONE.
+           ;;
+           ;; It used to be one click to the LEFT of Approve, and one Escape
+           ;; away - so the DEFAULT of that row was a rejection: a mis-click or a
+           ;; reflex dismissal told the model the user had refused the tool. A
+           ;; refusal does not merely cost time (the way declining a question
+           ;; does): it CHANGES what the turn does next, so it must not be the
+           ;; easy thing to hit by accident. Escape now does nothing (see
+           ;; `:key-escape`), and "Reject" asks you again first.
+           [:div {:class "flex items-center gap-2"}
+            (when confirming?
+              [:span {:class "flex items-center gap-1 text-[0.7rem]"}
+               [:span {:class "text-rose-300"} "reject the tool call:"]
+               [:button {:class "px-2 py-1 rounded bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                         :on-click #(ans :reject)
+                         :title "the model is told the tool call was refused"}
+                "yes, reject"]
+               [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                         :on-click #(rf/dispatch [:approval-confirm-reject nil])} "no"]])
+            (when-not confirming?
+              [:button {:class "px-3 py-1.5 rounded-md bg-slate-800/70 border border-rose-500/40 text-rose-300/90 hover:bg-rose-500/20"
+                        :title "Refuse the tool call - this changes what the turn does next. Escape does nothing; this asks again first."
+                        :on-click #(rf/dispatch [:approval-confirm-reject (:id a)])}
+               "Reject…"])
+            [:div {:class "flex gap-2 justify-end text-sm ml-auto"}
+             [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
+                       :on-click #(ans :yolo)} "YOLO"]
+             [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
+                       :on-click #(ans :approve-tool)} "Approve tool"]
+             [:button {:autoFocus true
+                       :class "px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 font-medium"
+                       :on-click #(ans :approve)} "Approve"]]]]]]))))
 
 (defn- question-panel
-  "The model's LLM question, shown INLINE above the composer — never as a modal.
+"The model's LLM question, shown INLINE above the composer — never as a modal.
 
   It deliberately does NOT steal focus: there is no `:autoFocus`, and the window
   is never raised (main.js excludes `question` from `needsAttention`). The tab
@@ -3469,6 +3789,12 @@
         qin @(rf/subscribe [:q-input])]
     (when (and focused active (:pending-question sess))
       (let [q (:pending-question sess) sid active
+            ;; WHICH ASK IS ONE PRESS AWAY FROM A REFUSAL. Keyed by the
+            ;; question's own id rather than a boolean, so a SECOND question
+            ;; (after one is answered) can never arrive pre-armed with the
+            ;; previous one's confirmation.
+            confirming? (= (:question-confirm-refuse @(rf/subscribe [:db]))
+                           (:questionId q))
             ans (fn [res] (rf/dispatch [:answer-question sid res]))]
         [:div {:class "mx-3 mb-2 rounded-lg border border-amber-700/60 bg-amber-900/20 p-3 space-y-2"}
          [:div {:class "text-amber-100 text-xs font-medium"} "❓ The model is asking"]
@@ -3486,28 +3812,131 @@
                     :on-key-down #(when (= "Enter" (.-key %))
                                     (ans {:cancelled false :answer qin}))
                     :class "w-full rounded-md bg-[#121212] border border-slate-700 px-3 py-2 text-sm text-slate-200 outline-none focus:border-amber-500"}])
-         [:div {:class "flex gap-2 justify-end text-sm"}
-          [:button {:class "px-3 py-1.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300"
-                    :on-click #(ans {:cancelled true :answer nil})} "Cancel"]
-          [:button {:class "px-3 py-1.5 rounded-md bg-amber-500 text-slate-950 font-medium"
-                    :on-click #(ans {:cancelled false :answer qin})} "Answer"]]]))))
+         ;; ------------------------------------------------------------------
+         ;; REFUSING IS A DELIBERATE ACT, NOT THE ABSENCE OF ONE.
+         ;;
+         ;; It used to be a "Cancel" button sitting to the LEFT of "Answer", one
+         ;; Escape away, and one timeout away — so the DEFAULT of that row was a
+         ;; refusal: a mis-click, a reflex dismissal, or simply walking away
+         ;; told a 40-minute turn that the user had cancelled. A refusal ends
+         ;; the turn (the model is told `[the user cancelled the question]`),
+         ;; while doing nothing costs ten minutes and nothing else, so the two are
+         ;; not symmetric and must not share a row.
+         ;;
+         ;; So "Refuse" is SEPARATED on the far left, dimmer, and it ASKS AGAIN
+         ;; before it takes effect: `confirming?` is a second, deliberate press.
+         ;; The Answer buttons stay where they were and keep the weight.
+         ;; ------------------------------------------------------------------
+         [:div {:class "flex items-center gap-2"}
+          (when confirming?
+            [:span {:class "flex items-center gap-1 text-[0.7rem]"}
+             [:span {:class "text-rose-300"}
+              "refuse — the model is told you cancelled:"]
+             [:button {:class "px-2 py-1 rounded bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                       :on-click #(ans {:cancelled true :answer nil})
+                       :title "this ends the turn: the model is told you cancelled, and it stops here"}
+              "yes, refuse"]
+             [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                       :on-click #(rf/dispatch [:question-confirm-refuse nil])} "no"]])
+          (when-not confirming?
+            [:button {:class "px-3 py-1.5 rounded-md bg-slate-800/70 border border-rose-500/40 text-rose-300/90 hover:bg-rose-500/20"
+                      :title (str "Refuse to answer — this ENDS the turn: the model is told you "
+                                  "cancelled. Escape does nothing; this asks you again first.")
+                      :on-click #(rf/dispatch [:question-confirm-refuse (:questionId q)])}
+             "Refuse…"])
+          [:div {:class "flex gap-2 justify-end text-sm ml-auto"}
+           [:button {:class "px-3 py-1.5 rounded-md bg-amber-500 text-slate-950 font-medium"
+                     :on-click #(ans {:cancelled false :answer qin})} "Answer"]]]]))))
 
-(defn- project-manager []
+(defn project-manager
+  "The project picker: list, switch, create — and DELETE (see the events above).
+
+  Public only so the offline renderer test can render it, the same way
+  `status-bar` and `tabs-dialog` are: a delete control nothing ever asserts on
+  is a delete control that can vanish in a refactor."
+  []
   (let [in @(rf/subscribe [:dialog-input])
         projects @(rf/subscribe [:projects])
         order @(rf/subscribe [:order])
         sessions @(rf/subscribe [:sessions])
+        session-list @(rf/subscribe [:session-list])
+        confirming @(rf/subscribe [:project-confirm-delete])
+        msg @(rf/subscribe [:projects-msg])
         q (str/lower-case (str/trim (str in)))
         names (map #(if (map? %) (:name %) (str %)) projects)
-        shown (if (seq q) (filter #(str/includes? (str/lower-case %) q) names) names)
         exact? (contains? (set names) (str/trim (str in)))
         open-names (set (map #(get-in sessions [% :project]) order))
+        ;; WHICH PROJECTS A TAB HAS OPEN. This is the spine's own rule for
+        ;; refusing a delete (`project-in-use?`): a live session somebody is
+        ;; looking at. The row disables the ✕ and says why, rather than offering
+        ;; a click the spine will refuse — the project you are typing in, and any
+        ;; other project with a tab, must be switched away from or closed first.
+        in-use (set (keep #(get-in sessions [% :project]) order))
+        ;; …and which ONE of them is the tab you are actually looking at
+        ;; (`:active` is a SUBSCRIPTION, not a key of this `let` — reading
+        ;; `(:active db)` here was nil and silently marked no row "current").
+        current-name (get-in sessions [@(rf/subscribe [:active]) :project])
         desc-of (fn [nm] (some (fn [p] (when (= nm (if (map? p) (:name p) (str p)))
                                         (:description p)))
-                               projects))]
+                               projects))
+        ;; ------------------------------------------------------------------
+        ;; WHAT EACH PROJECT IS DOING, FROM THE SPINE'S OWN LIST.
+        ;;
+        ;; The client can only see ITS OWN tabs, so it cannot answer the
+        ;; question this row exists to answer: "is something still running in
+        ;; there that nobody is looking at?" A tab closed mid-turn LEAVES THE
+        ;; TURN RUNNING (that is the whole design — see
+        ;; `doc/session-persistence.md`), so the project looks idle in this
+        ;; window while a bash command is still streaming in another. The spine
+        ;; reports every session with `:live?` and `:watchers`, and
+        ;; `:live? true, :watchers 0` is exactly "detached".
+        ;;
+        ;; ONE ROW PER PROJECT: a project can hold several sessions (a parked
+        ;; one from last week, a live one now) and the row must report the most
+        ;; urgent thing in it, not the first thing in the list.
+        state-of
+        (fn [nm]
+          (let [rows (filter #(= nm (str (:project %))) session-list)
+                live (filter :live? rows)
+                detached (filter #(and (:live? %) (zero? (long (or (:watchers %) 0)))) live)
+                asking (filter #(= "needs-input" (str (:state %))) rows)
+                running (filter #(= "running" (str (:state %))) live)
+                fresh (apply max 0 (map #(long (or (:updated-at %) 0)) rows))]
+            (cond
+              ;; MORE URGENT THAN "DETACHED": something is blocked on a human.
+              ;; A turn waiting on an approval or a question has a 10-minute
+              ;; clock, so it outranks work that is merely progressing.
+              (seq asking) {:kind :asking :count (count asking) :fresh fresh}
+              (seq detached) {:kind :detached :count (count detached) :fresh fresh}
+              (seq running) {:kind :running :count (count running) :fresh fresh}
+              (seq live) {:kind :live :count (count live) :fresh fresh}
+              (seq rows) {:kind :parked :count (count rows) :fresh fresh}
+              :else nil)))
+        ;; MOST RECENTLY USED FIRST. The ask: "reorder that so it is most
+        ;; recently used order". Recency is the newest `:updated-at` across a
+        ;; project's sessions — the spine stamps it on every turn and on every
+        ;; detach, so it moves when you actually work in a project and not
+        ;; merely when you look at it. A project with NO sessions at all has no
+        ;; timestamp: it sorts LAST rather than first, because a directory you
+        ;; created and never used is not "recent", and putting it at the top
+        ;; would push the project you were in five minutes ago down the list.
+        state-map (into {} (map (fn [nm] [nm (state-of nm)]) names))
+        rank-of (fn [nm] (or (:fresh (state-map nm)) -1))
+        ;; a filtered list is sorted the same way, so the order does not change
+        ;; as you type — only the rows shown do
+        all-sorted (sort-by (fn [nm] (- (rank-of nm))) names)
+        shown (if (seq q)
+                (sort-by (fn [nm] (- (rank-of nm)))
+                         (filter #(str/includes? (str/lower-case %) q) names))
+                all-sorted)]
     [overlay
      [:div {:class "card rounded-xl shadow-2xl p-4 space-y-3 w-[560px] max-h-[80vh] flex flex-col"}
-      [:div {:class "text-slate-200 text-sm font-medium"} "Open project"]
+      [:div {:class "flex items-baseline gap-2 flex-wrap"}
+       [:div {:class "text-slate-200 text-sm font-medium"} "Open project"]
+       (when (seq names)
+         [:div {:class "text-[0.64rem] seg-snark"}
+          (str (count names) " project" (when (not= 1 (count names)) "s")
+               " — pick one to switch, ✕ to delete")])]
       [:input {:value in :autoFocus true :placeholder "filter or type a new project name…"
                :on-change #(rf/dispatch [:dialog-input (.. % -target -value)])
                :on-key-down #(when (= "Enter" (.-key %))
@@ -3520,17 +3949,85 @@
       [:div {:class "flex-1 min-h-0 overflow-y-auto border border-slate-700 rounded-md divide-y divide-slate-800"}
        (if (seq shown)
          (for [nm shown]
-           (let [desc (desc-of nm) open? (contains? open-names nm)]
+           (let [desc (desc-of nm)
+                 open? (contains? open-names nm)
+                 here? (contains? in-use nm)
+                 current? (= nm current-name)
+                 confirming? (= nm confirming)
+                 kind (:kind (state-map nm))
+                 ;; THE ROW IS TINTED WHEN SOMETHING IS RUNNING IN IT AND YOU
+                 ;; ARE NOT LOOKING. A chip alone is easy to skim past on a row
+                 ;; whose name you already know; the tint is the same "wants
+                 ;; attention" language the tab strip uses, so the two need not
+                 ;; be learned separately.
+                 tint (case kind
+                        :asking   "bg-amber-500/10"
+                        :detached "bg-emerald-500/10"
+                        :running  "bg-sky-500/10"
+                        "")]
              ^{:key nm}
-             [:button {:class (str "w-full text-left px-3 py-2 flex items-center gap-2 "
-                                   (if open? "bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
-                                       "text-slate-200 hover:bg-slate-700/50"))
-                       :on-click #(rf/dispatch [:pick-project nm])}
-              [:span {:class "flex-1 truncate"} nm]
-              (when desc [:span {:class "text-[0.64rem] seg-snark truncate max-w-[45%]"} desc])
-              (when open? [:span {:class "text-[0.64rem] text-sky-300 shrink-0"} "open"])]))
+             [:div {:class (str "w-full px-3 py-2 flex items-center gap-2 "
+                                (cond open? "bg-sky-500/15"
+                                      (seq tint) tint
+                                      :else ""))}
+              ;; THE ROW BODY is the switch. It is a button of its own so the ✕
+              ;; beside it can be a different target — a delete control nested
+              ;; inside the pick target is a delete you hit by accident.
+              [:button {:class (str "flex-1 min-w-0 text-left flex items-center gap-2 "
+                                   (if open? "text-sky-200" "text-slate-200"))
+                        :title (if open? "Switch to this project's tab" "Open this project")
+                        :on-click #(rf/dispatch [:pick-project nm])}
+               [:span {:class "flex-1 truncate"} nm]
+               (when desc [:span {:class "text-[0.64rem] seg-snark truncate max-w-[45%]"} desc])
+               (case kind
+                 :asking
+                 [:span {:class "text-[0.64rem] text-amber-300 shrink-0"
+                         :title "a turn here stopped to ask something - open it to answer (it gives up after 10 minutes)"}
+                  "waiting on you"]
+                 :detached
+                 [:span {:class "text-[0.64rem] text-emerald-300 shrink-0"
+                         :title "still running with no tab attached - open it to pick the turn back up"}
+                  "background"]
+                 :running
+                 [:span {:class "text-[0.64rem] text-sky-300 shrink-0"} "running"]
+                 :live
+                 [:span {:class "text-[0.64rem] text-sky-300 shrink-0"} "live"]
+                 :parked
+                 [:span {:class "text-[0.64rem] text-slate-500 shrink-0"} "parked"]
+                 nil)
+               (when open? [:span {:class "text-[0.64rem] text-sky-300 shrink-0"} "open"])
+               (when current? [:span {:class "text-[0.64rem] text-slate-500 shrink-0"} "current"])]
+              ;; DELETE, or the reason it cannot be deleted. `here?` is the
+              ;; active project — the spine refuses it (grog is always in one),
+              ;; so the row says why instead of offering a click that fails.
+              (if confirming?
+                [:span {:class "flex items-center gap-1 shrink-0 text-[0.68rem]"}
+                 [:span {:class "text-rose-300"} "delete?"]
+                 [:button {:class "px-2 py-1 rounded bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                           :title (str "Delete “" nm "” and everything in it — cannot be undone")
+                           :on-click #(rf/dispatch [:project-delete nm true])} "yes"]
+                 [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"
+                           :on-click #(rf/dispatch [:project-ask-delete nil])} "no"]]
+                [:button {:class (str "px-2 py-1 rounded shrink-0 text-xs "
+                                      (if here?
+                                        "text-slate-600 cursor-default"
+                                        "text-slate-500 hover:bg-rose-500/20 hover:text-rose-200"))
+                          :title (if here?
+                                   (str "“" nm "” has a tab open — switch away from it "
+                                        "or close that tab first, then delete the project")
+                                   (str "Delete “" nm "” — its notes and every saved "
+                                        "conversation in it go too"))
+                          :disabled here?
+                          :on-click #(rf/dispatch [:project-delete nm false])} "✕"])]))
          [:div {:class "text-xs text-slate-500 p-3"}
           (if (seq q) "no matching project" "no projects found")])]
+      ;; THE ANSWER TO A ✕ — a refusal says why, and a delete says what went,
+      ;; so neither is a click with no reply. `[grog]` lines are the failures.
+      (when (seq (str msg))
+        [:div {:class (str "text-[0.7rem] px-1 "
+                           (if (str/starts-with? (str msg) "[grog]")
+                             "text-rose-300" "text-emerald-300"))}
+         (str msg)])
       (when (and (seq q) (not exact?))
         [:button {:class "px-3 py-2 rounded-md bg-emerald-600/20 border border-emerald-600/50 text-emerald-200 text-sm text-left hover:bg-emerald-600/30"
                   :on-click #(rf/dispatch [:open-new])}
@@ -4418,12 +4915,29 @@
      [banner]
      [:div {:class "flex-1 min-h-0 flex flex-col overflow-hidden"}
       [tab-strip]
-      (cond
-        boot?  [bootstrap-panel]
-        ;; keyed by session so switching tabs REMOUNTS the transcript — a tab
-        ;; you switch to opens at the bottom, not at the previous tab's scroll.
-        active ^{:key active} [transcript active]
-        :else  [:div {:class "flex-1 grid place-items-center text-slate-500"} "connecting…"])
+      (let [sessions @(rf/subscribe [:sessions])
+            order @(rf/subscribe [:order])]
+        (cond
+          boot? [bootstrap-panel]
+
+          ;; NOTHING SELECTED — the launch state. The splash is the window and
+          ;; the tab strip above it holds your tabs; no tab is active until the
+          ;; user pokes one. The composer is DISABLED here on purpose (`:send`
+          ;; needs a session id, and inventing one would open a project the user
+          ;; did not ask for), so the hint below names the controls that DO work
+          ;; rather than a prompt box that would swallow the text.
+          (nil? active)
+          [:div {:class "relative flex-1 min-h-0"}
+           [splash
+            []
+            (:version (get-in sessions (first order)))
+            (if (seq order)
+              "no tab selected — click one above to pick up where it left off"
+              "no conversations open — press + above to choose a project")]]
+
+          ;; keyed by session so switching tabs REMOUNTS the transcript — a tab
+          ;; you switch to opens at the bottom, not at the previous tab's scroll.
+          :else ^{:key active} [transcript active]))
       ;; the model's question sits INLINE above the composer — non-modal, no
       ;; focus steal. (approval-dialog stays modal: a blocked turn needs a yes.)
       [question-panel]

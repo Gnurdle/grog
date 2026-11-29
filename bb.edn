@@ -69,6 +69,13 @@
      (let [pb  (ProcessBuilder. [(str elec) "."])
            ;; `web` is already a java.io.File (fs/file), not a Path.
            env (.environment (doto pb (.directory web)))]
+       ;; Electron reads ELECTRON_RUN_AS_NODE BEFORE main.js runs. An Electron-based
+       ;; editor/terminal exports it, so `bb dev` launched from one would boot
+       ;; `electron` as plain Node: no window, no renderer, no log — a silent hang.
+       ;; It cannot be undone from inside main.js (too late by then), so strip it
+       ;; from the child env here.
+       (.remove env "ELECTRON_RUN_AS_NODE")
+       (.remove env "ELECTRON_NO_ATTACH_CONSOLE")
        (.put env "NODE_ENV" "production")          ; load the built bundle, not the dev server
        (.put env "GROG_SPINE_CMD" "clojure")
        (.put env "GROG_SPINE_ARGS" "-M -m grog.server")

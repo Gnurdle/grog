@@ -43,6 +43,8 @@ left out (several were, and the sources list says what they were).
 | 25 | Named subagent types, and a read-only Explore | agent registry (6 built-in) | 🅿️ fold into #10 |
 | 26 | A truncated answer is retried with more output room | max-output-token escalation | ⬜ |
 | 27 | `edit_file`: no silent damage — absent ≠ empty, EOL-tolerant, parse-guarded, strict UTF-8, region mode | 2026-11-18 defect report (`/tmp/ef.md`) | ✅ 2026-11-18 |
+| 28 | A picture is PRESENTED ONCE — one image on the wire, and an MCP tool's pixels actually reach the model | 2026-11-29 session report ("the model acts like it is getting the same image multiple times") | ✅ 2026-11-29 |
+| 29 | UTF-8 that LOOKS broken — an encoding-aware token estimate, cuts that never split a character, and a shipped text face | 2026-11-29 session report (CJK drawn as boxes; "the model is writing UTF-8") | ✅ 2026-11-29 |
 
 ---
 
@@ -1030,6 +1032,168 @@ same tests that caught the original, and it failed three of them.
 wrong about why, and both halves matter: a lying *guess* about the mechanism would
 have produced a diff-applying verifier that fixed nothing. Reproduce first, then
 fix what the reproduction shows.
+
+---
+
+## ✅ #28 — A picture is presented ONCE, and an MCP tool's pixels reach the model (2026-11-29)
+
+**The report.** *"The image logic is correct. The model acts like it is getting the
+same image multiple times."* The first half was right — the image DID reach the
+model — and the second half was the bug, measured in a real session record
+(`grog/state/sessions/…edn`, 2026-11-28): `view_image` on `/tmp/good1.png`,
+answered, then `view_image` on `/tmp/good2.png`, and the request carried BOTH
+pictures. The model, handed a picture it had already described, could not tell the
+new one from the old.
+
+**Why it happened.** A tool's picture cannot be a block on the `tool` result — an
+OpenAI-compatible provider only reads pixels from `user` content — and it cannot be
+rewritten into the prompt either, because the prompt is the TASK at a fixed place
+in the conversation. So it was attached as its own `user` message. But the attach
+was a bare `conj`, once per tool result, and **nothing ever took an older one
+out**: a turn that looked at four screenshots sent four pictures on EVERY later
+step, to the end of the turn.
+
+**What it does now.**
+
+- **A picture lives in ONE place.** `grog.agent.loop/present-images!` runs ONCE per
+  step, after all of that step's tool results, and always as the LAST message.
+  Every request therefore carries exactly the picture the newest step asked for.
+- **The step's picture goes AFTER its results, not between them.** A `user` message
+  inserted between two `tool` results breaks the pairing that says each result
+  answers the call above it (a `400`, and the same reason `grog.agent.context/
+  repair-pairing` exists). A real turn calls `view_image` beside other tools all
+  the time, so this is the ordinary case.
+- **The picture that went is DEMOTED, not deleted.** Its payload is replaced by a
+  note naming the caption it carried ("the picture attached here (Image from
+  view_image:) is no longer attached — call the tool again"). It cannot be MOVED
+  later: that would put the model's answer to the old picture after the new one, so
+  the answer would answer the wrong image. And it cannot stay pixels: that is the
+  bug. A demoted message is a NOTE, not a presentation, so it is never mistaken
+  for the place the next picture goes.
+- **The presentation is identified by CONTENT, not by index.** `compact-messages`
+  runs before every step and can elide messages above the picture, so the index
+  recorded one step is not the same message on the next; `!shown` keeps a
+  `[index signature]` and demotes only when the signature still matches.
+- **The USER's own attached image is never touched.** It is also a `user` message
+  with an `image_url`; `!shown` only ever points at a message the loop APPENDED, so
+  the human's screenshot in the prompt survives (proven in the test, not assumed).
+- **An MCP tool's image now arrives as PIXELS.** The other half of the same bug:
+  `grog.agent.mcp/call-tool!` returned a COUNT of image blocks and threw the bytes
+  away, so every image-returning MCP tool (the imaging server's own `show_image`,
+  `read_png_image`, `write_workspace_png`, …) produced a line saying an image
+  existed and never an image. It now returns `:image-blocks` (both `mimeType` and
+  `mime_type` spellings, `:data` required), which the loop presents like any other
+  tool image; a block with NO BYTES is dropped rather than sent, because a content
+  block with no payload is a provider `400` that would take the text with it.
+
+**Three things the tests caught in my own first draft**, all shipped:
+
+1. a `user` message carrying an `image_url` is BOTH a tool presentation and the
+   PROMPT when a human pastes a screenshot, so a rule keyed on the shape alone
+   would have demoted the picture the user just attached — the original bug from
+   the other side. `!shown` (which only ever points at a message the loop
+   APPENDED) is what tells them apart, and case H pins it.
+2. the first version attached the picture the moment the tool returned, INSIDE the
+   step's tool loop — which put a `user` message between two `tool` results of
+   the same step, breaking the pairing a provider insists on (case I).
+3. `!shown`'s index was computed against `history` while the message list
+   PREPENDS the system message, so every index was off by one: the demotion
+   matched the `tool` result instead of the picture and silently did nothing —
+   the old picture stayed on the wire and turn 2 carried both (case J, which is
+   also the cross-TURN case: the turn loop hands its messages back as `:history`,
+   so a picture from last turn is still there).
+
+**Tests.** `scripts/user-image-test.clj` grew from 23 to **43 checks**, with no
+model and no network (a `:post` fixture that records every request body): three
+screenshots in one turn produce four requests carrying exactly one picture each
+(`AA`, `BB`, `CC` — never repeated, never two at once); the answer's request holds
+the last picture; both pictures that went carry a demoting note naming their
+caption; the user's own attached image is NOT demoted; a single picture survives to
+the end of the turn; two calls in one step keep their results ADJACENT with the
+picture after them, and `repair-pairing` changes nothing; and an MCP image block
+becomes `{:media_type :base64}` (bytes required, both spellings, `image/png`
+default). Also re-checked: a resumed record replays exactly one picture, and
+`compact` at every budget keeps the pairing valid.
+
+---
+
+## ✅ #29 — UTF-8 that LOOKS broken: three defects behind one screenshot (2026-11-29)
+
+**The report.** A screenshot of a transcript where every Han character was an empty
+box, beside `U+2500 … U+2026 … U+2014` reading correctly, with the question: *what
+does grog need to do to support this sort of thing?*
+
+**The first measurement changed the diagnosis.** The session record on disk was
+PERFECT UTF-8 — `实际使用的字符集： UTF-8。具体是六个字符：` intact, box-drawing and
+arrows intact. So nothing was corrupted in storage or on the wire. The failure was
+in DISPLAY, and the other two defects were found by looking for what else assumed
+"a character is a code unit".
+
+**1. The font — a display failure, not a data one.** Chromium resolves `monospace`
+through fontconfig, and this machine has no Han font (`fc-list :lang=zh` returns
+only a bitmap `Misc Fixed Wide`), so every Han character boxes. A face was already
+in the tree (M PLUS 1p, 1.7 MB) but referenced by nothing — and it is a *Japanese*
+face with partial Han coverage, so wiring it up would have produced a **mixture** of
+readable and boxed characters, which reads as corrupted text rather than as a
+missing font. The face now shipped is a **subset**:
+
+- derived from the CODEX, not guessed: 737 real files under
+  `~/grog-projects/*/{state/sessions,dialog,notes}`, 245 461 non-ASCII characters,
+  **1 750 distinct codepoints** (611 Han — the top 1 000 cover 100% of every Han
+  grog has ever printed — plus 1 139 symbols);
+- plus the structural ranges a terminal UI always needs. That mattered: the first
+  attempt omitted **box drawing**, which is the single most common non-ASCII
+  character in these transcripts (`─` and friends, 67 079 occurrences), and a
+  guessed dingbat range missed `✅ ⚠ ✕ ✔ ❌`, the most-used symbols;
+- **311 KB** against 17.7 MB for the full face (1/56th) — which is why it is
+  bundled and the full one is not;
+- it goes **LAST** in every stack, so a real OS face (or `GROG_FONT_FILE` /
+  `GROG_FONT_DIR`) always wins where it exists;
+- **renamed** — Noto Sans SC carries OFL's reserved name `Source`, and OFL 1.1
+  requires a modified version to be renamed. `scripts/rename-font.py` is part of
+  the build, not an optional step: shipping a subset still called "Noto Sans SC"
+  would be a licence violation.
+
+It is **not Korean**: Noto Sans SC has no Hangul syllables at all (measured, U+D55C
+and U+AD6D absent from its cmap). The build script says so rather than listing a
+range that would add nothing.
+
+**2. Both clippers cut through characters.** `tools/clip` (bounds a tool result at
+24 000 chars) and `agent.context/clip` (bounds a message to fit the window) used
+`(count s)` as the budget and `(subs s 0 n)` as the cut — both UTF-16 **code
+units**. A cut can therefore land BETWEEN the halves of a surrogate pair (an emoji,
+an astral Han character), leaving a LONE SURROGATE: not text, no UTF-8 encoding,
+and every encoder downstream silently writes `?`. Measured before/after on the same
+input. The cut is now made on a code point boundary, the marker counts characters,
+and the budget deliberately stays in code units so what a result is CHARGED does
+not change. `scripts/utf8-clip-test.clj` (18 checks) includes a case that
+reproduces the old corruption.
+
+**3. The token estimate was 4x too small for CJK.** `est-tokens` is the loop's
+TRIPWIRE — it decides when `compact-messages` trims before a request goes out — and
+it assumed ~4 characters per token, which is right for English. A tokenizer is
+byte-level: a Han character is 3 bytes and 1–2 tokens, so ~1.5 characters per
+token. Measured, 60 000 Han characters:
+
+```
+old rule   60 000 / 4 = 15 000 tok   -> fits a 20 000-token budget: NO TRIM
+reality                 ~40 000 tok  -> the provider refuses it
+```
+
+So the trim never fired, the provider answered 400, and the recovery path distilled
+the whole conversation — one that a routine trim would have fitted. **The recoverable
+half hid the miscalculation**: the symptom is not "the budget is wrong", it is
+"grok gives worse answers in Chinese". Now encoding-aware (ASCII 1 per character,
+everything else charged at `chars-per-token/chars-per-token-cjk`), accumulated as a
+double and rounded ONCE — per-message rounding was itself a bug the test caught.
+English is unmoved (447 vs 446 tokens). `scripts/cjk-estimate-test.clj` pins the
+rate per script, the budget decision that flips, and the rounding.
+
+**The lesson.** One screenshot, three independent defects, and the obvious reading
+("the model is mangling UTF-8") was wrong about all three. Reproducing the display
+failure took one `fc-list`; finding the other two took asking what ELSE in the code
+treats a character as one byte. The estimate bug is the one that would never have
+been reported as a bug — it is invisible unless you look at the numbers.
 
 ---
 

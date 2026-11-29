@@ -65,6 +65,16 @@ role colours while the shell keeps the slate/Tailwind skin.
   Tabs are keyed by session id, so a tab is never dropped at render time.
 - Opening an already-open project **focuses** it; a project held elsewhere →
   **collision chooser with live search**; unknown name → create-on-demand.
+- The picker also **deletes** a project (the ✕ on each row, confirmed in place).
+  It was the one thing the picker could not do while `/project rm <name>` could,
+  so the projects home only ever grew. Deleting removes the project's directory —
+  its notes and every saved conversation in it — so it asks first, and the two
+  refusals (the project you are in, and the getting-started project) are stated
+  in the row rather than hidden: grog is always in a project, and `ouroboros` is
+  the app's own documentation and the way back to onboarding. The spine kills
+  that project's live sessions before removing the directory and refuses further
+  record writes, or a session still winding down would re-create the project it
+  was meant to be gone from.
 - Per-tab header: live status dot + project name + ✕ (always visible, not hover-only —
   a touchpad user has no hover).
 

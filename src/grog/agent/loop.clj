@@ -152,6 +152,31 @@
 (def ^:private repetition-warn 2)
 (def ^:private repetition-refuse 3)
 
+;; --- a turn that is rate limited waits, rather than dying ---------------------
+
+(def ^:private default-turn-rate-limit-retries
+  "How many 429s a TURN sits out before giving up. Three means four waits.
+
+  Why the turn needs its own budget, separate from the transport's (2): the two
+  waits buy different things. The transport's retries are SECONDS and exist so a
+  single step does not look hung; a turn that has already spent 30 minutes and
+  239 paid calls is worth waiting much longer for, and losing it throws away
+  every step of that work.
+
+  Bounded, because an unbounded wait is a turn that never ends and a bill that
+  never stops — the failure being fixed here was 239 steps, and the answer to
+  “it ran too long” is not “wait forever”."
+  3)
+
+(def ^:private turn-rate-limit-max-wait-ms
+  "The longest a TURN will sit out one 429. Ten minutes, because the provider's
+  own hint was measured at 22 seconds and a token bucket refills in seconds-to-
+  minutes; beyond that the honest answer is to stop and let the user decide.
+
+  Ten minutes of SILENCE is also the threshold at which a user assumes a hang,
+  which is why the wait is announced before it starts — see `on-retry` below."
+  (* 10 60 1000))
+
 (defn- canonical
   "Arguments → a STRING that depends only on the data, not on key order.
 
@@ -260,7 +285,7 @@
   in-process table. A blank result is turned into a visible marker — an empty
   string reads as success to a model, and in this session's own history a tool
   that returned nothing quietly became 'the file was written'."
-  [{:keys [local mcp-conn !deferred !loaded attach!]} name args]
+  [{:keys [local mcp-conn !deferred !loaded attach! !pics]} name args]
   (let [r (cond
             ;; the meta-tool: it MUTATES the session (attaches schemas), which is
             ;; why it is dispatched here rather than being a static handler.
@@ -281,9 +306,26 @@
             (and mcp-conn (str/starts-with? name mcp-prefix))
             (let [server-tool (subs name (count mcp-prefix))]
               (try
-                (let [{:keys [text error? images]} (mcp/call-tool! mcp-conn server-tool args)]
-                  {:text (str text (when (pos? (long (or images 0)))
-                                     (str "\n[MCP returned " images " image block(s)]")))
+                ;; AN MCP TOOL'S IMAGE IS PASSED ON, not counted. The loop used
+                ;; to be told only HOW MANY image blocks came back, so every
+                ;; picture an image-returning MCP tool produced (the imaging
+                ;; server's own `show_image`, `read_png_image`, …) reached the
+                ;; transcript as a line saying an image existed and never as the
+                ;; image. They are COLLECTED with the step's pictures and
+                ;; presented once, after its results, like any other tool image.
+                (let [{:keys [text error? images image-blocks]}
+                      (mcp/call-tool! mcp-conn server-tool args)]
+                  (when (seq image-blocks)
+                    (swap! !pics into (map (fn [img]
+                                              {:caption (str server-tool)
+                                               :media_type (:media_type img)
+                                               :base64 (:base64 img)})
+                                            image-blocks)))
+                  {:text (str text (when (and (pos? (long (or images 0)))
+                                              (empty? image-blocks))
+                                     (str "\n[MCP returned " images " image block(s) with no bytes]"))
+                             (when (seq image-blocks)
+                               (str "\n[attached " (count image-blocks) " image(s)]")))
                    :error? error?})
                 (catch Throwable t
                   {:text (str "MCP call " server-tool " failed: " (.getMessage t)) :error? true})))
@@ -346,6 +388,42 @@
                     (catch Throwable _ 2048))]
       (max 512 (- (long context-limit) (long reserve))))))
 
+(def ^:private rate-limit-ladder
+  "The rungs a 429 is distilled down, gentlest first. A rate limit names NO
+  ceiling, so it cannot say how much to cut; what it must NOT do is jump to
+  `ctx/distillation-ladder`'s harshest rung, which is what a nil budget does
+  (measured: 82 messages / 41,751 tok → 3 messages / 57 tok on the strength of
+  one one-second wait — every tool result in a long turn, dropped).
+
+  Deliberately its own list rather than a slice of the shared ladder, because
+  the two are answering different questions: an overflow says 'this prompt does
+  not fit', so it is cut as far as it takes; a rate limit says 'not this fast',
+  so it is cut only a little and the pace is what changes. It starts at the
+  shared ladder's SECOND rung (10/4000 is too little for a bucket crossed by a
+  big prompt) and shrinks from there on each attempt, so a retry is always
+  strictly smaller than the attempt it follows."
+  [[6 2000] [4 1200] [2 600]])
+
+(defn- distill-opts
+  "What to hand `ctx/distill` for the `attempt`-th try.
+
+    `:overflow-budget`  the caller's override (tests force the last rung);
+    a named ceiling     `overflow-target`, i.e. the window minus room to answer;
+    a 429               `rate-limit-ladder`'s rung for this attempt, because the
+                        provider named no ceiling. Without this the budget is
+                        nil, `distill` takes its harshest rung, and a 429 costs
+                        the whole conversation.
+    a 400 with no numbers  also nil — that is a real window refusal whose body
+                        carried no size, and the harshest rung is then right."
+  [overflow-budget context-limit rate-limited? attempt]
+  (if-let [budget (or overflow-budget (overflow-target context-limit))]
+    {:budget budget}
+    (when rate-limited?
+      (let [ladder rate-limit-ladder
+            [t c] (nth ladder (min (dec (long (max 1 (long attempt))))
+                                   (dec (count ladder))))]
+        {:keep-tail (long t) :max-chars (long c)}))))
+
 (defn- learn-from-overflow!
   "Turn a real refusal into knowledge: the provider named a ceiling, so remember
   it for this (url, model) and forget any smaller figure a probe had guessed.
@@ -362,6 +440,201 @@
       (catch Throwable _ nil))
     limit))
 
+;; --- the user's turn, WITH PIXELS -------------------------------------------
+;;
+;; A PROMPT IS NOT ALWAYS TEXT. A pasted screenshot is an image the model is
+;; supposed to LOOK AT, and OpenAI-compatible providers want it as a content
+;; BLOCK LIST on the user message:
+;;
+;;   {:role "user" :content [{:type "text" :text "what is wrong here?"}
+;;                           {:type "image_url" :image_url {:url "data:image/png;base64,…"}}]}
+;;
+;; grog used to drop every one of them. The renderer built the blocks, the
+;; spine passed them on the `prompt` RPC, `client/loop`'s `send-fn` bound
+;; `contexts` and NEVER READ IT, and `run-turn!` turned the prompt into
+;; `{:role "user" :content message}` — a plain string. So an attached image
+;; left `[grog]` as far as `chat.clj` and was then discarded: the request was
+;; VALID and simply under-specified, which is the worst shape, because the model
+;; answers confidently about an image it never received. (Measured, not inferred:
+;; `scripts/user-image-test.clj` drives both halves and asserted the wire body.)
+;;
+;; The capability question ("can THIS model see?") is deliberately NOT answered
+;; here. grog has no reliable per-model vision flag for an arbitrary
+;; OpenAI-compatible endpoint, and a guess that said "no" would silently drop the
+;; image again — the exact bug. So the image is always SENT and a model that
+;; truly cannot take it answers with the provider's own 400, which is visible and
+;; diagnosable. Refusing client-side on a guess is not.
+
+(defn user-message
+  "The `user` message for a turn: `text`, plus `images` as content blocks when
+  there are any. Plain text stays a STRING rather than a one-element block list,
+  because that is what every provider (and grog's own transcript) already
+  handles, and wrapping it would be a wire change for the common case.
+
+  Each image is `{:media_type \"image/png\" :base64 \"…\"}` (or `{:url \"…\"}`
+  for a remote url). A malformed entry is SKIPPED rather than sent: a content
+  block with no url is a `400` from the provider, and it would take the whole
+  turn with it — including the text."
+  [text images]
+  (let [blocks (vec (keep (fn [img]
+                            (let [mt (str (or (:media_type img) (:mediaType img) "image/png"))
+                                  b64 (:base64 img)
+                                  url (or (:url img)
+                                          (when (and b64 (seq (str b64)))
+                                            (str "data:" mt ";base64," b64)))]
+                              (when (and url (seq (str url)))
+                                {:type "image_url" :image_url {:url (str url)}})))
+                          images))]
+    {:role "user"
+     :content (if (seq blocks)
+                (into (if (seq (str text)) [{:type "text" :text (str text)}] [])
+                      blocks)
+                (str text))}))
+
+;; --- a picture a tool produced is shown ONCE, where the next step looks --------
+;;
+;; THE STEP THAT CALLED THE TOOL CANNOT LOOK AT ITS OWN RESULT. The pixels come
+;; back AFTER that step's request has gone, so they have to be in front of the
+;; model on the step that FOLLOWS. That is why a tool image becomes its own
+;; `user` message rather than a block on the `tool` result: an
+;; OpenAI-compatible provider only reads pixels from `user` content. The other
+;; obvious place — the caller's prompt — is a user message at a fixed position
+;; in the conversation (it is the TASK), so it cannot be rewritten in place
+;; without moving the task.
+;;
+;; BUT A PRESENTATION IS NOT HISTORY. Every tool step CONJ'd a new message, and
+;; nothing ever took an older one out, so a turn that looked at four screenshots
+;; sent four pictures on every step to the end of the turn. The model then read
+;; the newest picture three times over and could not tell it apart from the one it
+;; had already answered — which is exactly the reported "the model acts like it is
+;; getting the same image multiple times". (Measured 2026-11-29 in a real
+;; session: `view_image` on `/tmp/good1.png`, answered, then `view_image` on
+;; `/tmp/good2.png`; the wire body carried both pictures, and the model said it
+;; was seeing the same one again.)
+;;
+;; So a picture lives in EXACTLY ONE PLACE, and where that place is depends on
+;; which step put it there:
+;;
+;;   * the CURRENT step's picture goes after that step's `tool` messages — next
+;;     to the calls that produced it, so the model reads "shot({}) → attached →
+;;     here it is". `present-images!` is called ONCE, after every one of the
+;;     step's results has been pushed, so at that moment the conversation ends
+;;     with them (a `user` message INSERTED between two results would break
+;;     the pairing that says each result answers a call above it);
+;;   * a PREVIOUS step's picture is left where it is but DEMOTED to a note. It
+;;     cannot be moved (the step that put it there is followed by an `assistant`
+;;     message, and `assistant…tool → assistant…tool` is a valid, paired
+;;     conversation — moving the picture would make the model's own answer to
+;;     that picture arrive after the next picture, i.e. the answer would answer
+;;     the wrong one). It cannot be left as pixels either (that is the bug), so
+;;     its payload is replaced by a line saying the picture is no longer
+;;     attached.
+;;
+;; A DEMOTED message is a NOTE, not a presentation: `picture-message?` says
+;; which, so the note is never mistaken for the place the next picture goes.
+
+(defn- image-blocks
+  "The `image_url` blocks of `content` — [] when it is not a block list."
+  [content]
+  (vec (filter #(= "image_url" (str (:type %)))
+               (when (sequential? content) content))))
+
+(defn- block-text
+  "The text of one `text` content block, or nil."
+  [b]
+  (when (= "text" (str (:type b))) (str (:text b))))
+
+(defn- picture-caption
+  "The caption of a presentation — its FIRST text block (\"Image from
+  view_image:\"), which is how the model names the picture that went."
+  [m]
+  (some (comp not-empty block-text) (:content m)))
+
+(defn- picture-message?
+  "True for a message this loop built to PRESENT a picture: a `user` message
+  whose blocks still carry `image_url`. A demoted one carries a note instead."
+  [m]
+  (and (= "user" (str (:role m)))
+       (some? m)
+       (seq (image-blocks (:content m)))))
+
+(defn- demoted-note
+  "What replaces a picture that is no longer the newest one.
+
+  A TEXT block, never an edited `image_url` one: a block that still says
+  `image_url` must still carry a url, and a provider handed the leftover
+  `data:` payload would read THAT instead of this note (the same reasoning as
+  `grog.session_store/elide`)."
+  [caption]
+  {:type "text"
+   :text (str "[the picture attached here ("
+              (or (not-empty (str caption)) "a tool image")
+              ") is no longer attached — call the tool again if you need to look at it]")})
+
+(defn- demote-images
+  "`m` with its pictures replaced by notes, or `m` when it holds none.
+
+  The caption block SURVIVES, so the note and the caption stay one message and
+  the model can still tell which picture went."
+  [m]
+  (if-not (picture-message? m)
+    m
+    (let [caption (picture-caption m)
+          content (->> (:content m)
+                       (map (fn [b]
+                              (if (= "image_url" (str (:type b)))
+                                (demoted-note caption)
+                                b)))
+                       vec)]
+      (assoc m :content content))))
+
+(defn- picture-signature
+  "A cheap identity for a presentation message: its caption plus the shape and
+  size of its payload. An INDEX alone is not an identity — `compact-messages`
+  runs before every step and can elide messages above it, so the index recorded
+  one step is not necessarily the same message on the next."
+  [m]
+  [(picture-caption m) (count (image-blocks (:content m)))
+   (count (str (get-in (first (image-blocks (:content m))) [:image_url :url])))])
+
+(defn- present-images!
+  "Put this step's pictures into `msgs` as ONE `user` message, and demote any
+  presentation a PREVIOUS step left — so exactly one picture is on the wire.
+
+  `pics` is a vector of `{:caption \"view_image\" :media_type … :base64 …}`.
+  Called ONCE per step, after the step's `tool` results have all been pushed and
+  before the next step's request: a `user` message INSERTED BETWEEN two `tool`
+  results would break the pairing that says every result answers a call on the
+  message above it, which providers reject.
+
+  A picture of this step is therefore always the LAST message, and a picture
+  found anywhere else is from an earlier step: it is DEMOTED to a note in place
+  rather than deleted, so the caption still says which picture went (see the
+  comment above `image-blocks`).
+
+  `!shown` holds `[index signature]` for the picture currently attached, so a
+  message that `compact-messages` moved is not demoted by mistake."
+  [msgs !shown pics]
+  (let [msgs (vec msgs)
+        [idx sig] (or @!shown [nil nil])
+        old (when (and (some? idx) (< (long idx) (count msgs)))
+              (nth msgs idx))
+        demote? (and old
+                    (picture-message? old)
+                    (= sig (picture-signature old)))
+        msgs (if demote? (assoc msgs (long idx) (demote-images old)) msgs)
+        msg {:role "user"
+             :content (vec (mapcat (fn [p]
+                                     [{:type "text"
+                                       :text (str "Image from " (:caption p) ":")}
+                                      {:type "image_url"
+                                       :image_url {:url (str "data:" (:media_type p)
+                                                              ";base64," (:base64 p))}}])
+                                   pics))}
+        out (conj msgs msg)]
+    (reset! !shown [(dec (count out)) (picture-signature msg)])
+    out))
+
 (defn run-turn!
   "Run one turn to completion.
 
@@ -371,7 +644,8 @@
    :approved-tools #{name} :max-context-tokens n
    :extra-tools [schema] :local-handlers {name fn}
    :tool-threshold n :loaded-tools [name]
-   :on-overflow (fn [{:keys [step attempt estimate limit]}) …]}
+   :on-overflow (fn [{:keys [step attempt estimate limit]}) …]
+   :on-retry (fn [{:keys [attempt retries error wait-ms rate-limited?]}) …]}
 
   `:max-context-tokens` is the PROACTIVE budget for `compact-messages`. nil means
   NO proactive trimming, which is the honest default when the endpoint's window
@@ -388,6 +662,13 @@
   strictly smaller, so the worst case is a visible report with both sizes rather
   than a dead thread. `:overflow-budget` overrides the distillation target (tests
   use it to force the last rung).
+
+  RATE LIMITS. A 429 that outlived the transport's own retries is waited out
+  here, at TURN level, up to `default-turn-rate-limit-retries` times and
+  `turn-rate-limit-max-wait-ms` per wait; a 429 whose bucket is a REQUEST count
+  (not tokens) is still thrown immediately, because the prompt is not the
+  problem. `:on-retry` announces each wait — the caller passes it only for the
+  turn a human is watching; a subagent waits quietly.
 
   Returns {:status :done|:max-steps|:cancelled :messages [...] :steps n :usage …
            :text :reasoning :tool-log [...] :loaded-tools [name]}.
@@ -413,7 +694,7 @@
   [{:keys [llm message cwd mcp on-event max-steps history system cancel steer
            approve approval approved-tools max-context-tokens tool-threshold
            extra-tools local-handlers loaded-tools max-loaded-tools
-           on-overflow overflow-budget]}]
+           on-overflow overflow-budget on-retry images]}]
   (let [;; `:or` does NOT cover a key that is present-but-nil (a caller reading an
         ;; unset config knob passes nil), and `(> step nil)` is a NullPointer.
         ;; Normalise here, once.
@@ -487,10 +768,32 @@
                        "FILES or CODE on this machine. Behind tool_search:\n"
                        (str/join ", " deferred-names))
                   system)
-        !msgs (atom (vec (concat (when (seq (str system*)) [{:role "system" :content system*}])
-                                 history
-                                 [{:role "user" :content message}])))
+        ;; THE CONVERSATION BEFORE THE FIRST STEP. Named, because `!shown`'s index
+        ;; must be an index into THIS vector: it was computed against `history`
+        ;; while `!msgs` prepends the system message, so every index was off by
+        ;; one and the demotion matched the `tool` result instead of the picture
+        ;; — a silent no-op that left the old picture on the wire.
+        msgs0 (vec (concat (when (seq (str system*)) [{:role "system" :content system*}])
+                           history
+                           [(user-message message images)]))
+        !msgs (atom msgs0)
+        ;; A PICTURE FROM THE PREVIOUS TURN, still in the conversation, is on the
+        ;; wire again — and this turn never appended it, so nothing would ever
+        ;; demote it and the new prompt's picture would arrive as the SECOND one.
+        ;; The prompt's own message is excluded: that image is the USER's, and
+        ;; demoting it would delete what the human just attached.
+        !shown (atom (let [n (count msgs0)
+                          i (last (keep-indexed (fn [j m]
+                                                  (when (and (< j (dec n))
+                                                             (picture-message? m))
+                                                    j))
+                                                msgs0))]
+                      (when (some? i)
+                        [(long i) (picture-signature (nth msgs0 (long i)))])))
         !log (atom [])
+        ;; THIS STEP'S pictures, collected while its tool calls run and shown
+        ;; ONCE when they are all in — see `present-images!`.
+        !pics (atom [])
         !usage (atom nil)
         ;; The turn's TOKEN-RATE accumulator: generation time and generated
         ;; tokens summed across the turn's steps. Kept separate from `!usage`
@@ -499,6 +802,29 @@
         ;; prefill is the wrong rate. Only steps that produced output contribute.
         !gen-ms (atom 0)
         !gen-tok (atom 0)
+        ;; HOW MANY 429s this TURN has sat out. A turn-level counter, not a
+        ;; per-step one: the budget is the turn's, because the work at risk is
+        ;; the turn's — a step that waits four times has still spent nothing but
+        ;; its own prompt, while a turn at step 200 has spent everything.
+        !rate-limit-waits (atom 0)
+        ;; THE BUDGET THIS TURN HAS PROVED THE ENDPOINT TAKES.
+        ;;
+        ;; `max-context-tokens` comes from `context-budget-for`, which returns
+        ;; nil when the endpoint will not report its window — and nil correctly
+        ;; means "no proactive trim" when nothing is known. But a turn that HAS
+        ;; been refused once is no longer in that position: it holds real
+        ;; evidence about what does not fit. Without this, `compact-messages` kept
+        ;; returning the conversation untouched after the refusal, so the only
+        ;; thing standing between the next step and a second 429 was the recovery
+        ;; path — a remedy firing every step instead of the prevention it was
+        ;; meant to be. (This is Gap C in the 429 handoff.)
+        ;;
+        ;; NOT A GUESSED CONSTANT. It is filled from the provider's own refusal
+        ;; (`learn-from-overflow!`'s evidence, threaded below) — an estimate
+        ;; pinned just under the size that was actually refused — so an endpoint
+        ;; that never reports a window gets a budget derived from a measurement
+        ;; of itself, and a turn that never overflowed is untouched.
+        !evidence-budget (atom nil)
         gate! (fn [name args]
                 (cond
                   (contains? @!approved name) :approve
@@ -530,7 +856,8 @@
           {:status :max-steps :messages @!msgs :steps max-steps :tool-log @!log :usage @!usage
            :text last-text :loaded-tools (vec @!loaded)})
         :else
-        (let [_ (when steer
+        (let [_ (reset! !pics [])
+              _ (when steer
                   ;; steering is drained at a STEP boundary — see the ns docstring
                   (let [pending (let [v @steer] (reset! steer []) v)]
                     (when (seq pending)
@@ -542,7 +869,13 @@
               ;; measures, and a budget check that ignores them can pass on a
               ;; request that is refused.
               step-tools (prompt-tools)
-              _ (reset! !msgs (compact-messages @!msgs max-context-tokens step-tools))
+              ;; The learned-evidence budget WINS over the configured one: it is
+              ;; a measurement of this endpoint, where the configured value may be
+              ;; a probe's answer or an override for a different model. Either
+              ;; nil means 'nothing known yet, send it intact'.
+              _ (reset! !msgs (compact-messages @!msgs
+                                                (or @!evidence-budget max-context-tokens)
+                                                step-tools))
               ;; THE RECOVERY LOOP. One iteration per ATTEMPT at this step. A
               ;; context overflow is the one failure the loop can FIX, so it is
               ;; caught here rather than escaping and killing the turn (and taking
@@ -570,8 +903,64 @@
                                                        :on-delta (fn [c] (emit {:kind :answer :text c}))
                                                        :on-reasoning (fn [c] (emit {:kind :thinking :text c}))))
                         (catch Throwable e
-                          (if-not (overflow-error? e)
-                            (throw e)
+                          ;; A RATE LIMIT THAT SURVIVED THE TRANSPORT'S OWN
+                          ;; RETRIES, at TURN level. The transport retries a 429
+                          ;; for a few seconds so a single step does not look
+                          ;; hung; a turn that has spent 30 minutes and 239 paid
+                          ;; calls can afford to wait for the provider's own 22
+                          ;; seconds instead of throwing that work away.
+                          ;;
+                          ;; THIS IS THE HALF THE TRANSPORT FIX COULD NOT DO. Its
+                          ;; ceiling is `rate-limit-max-wait-ms` (30s) and a
+                          ;; bucket crossed by 239 requests does not clear in 2
+                          ;; seconds — so on the measured turn the retry would
+                          ;; have changed only the error message, and the turn
+                          ;; would still have died with all its steps.
+                          ;;
+                          ;; BOUNDED and ANNOUNCED. Unbounded is a turn that
+                          ;; never ends; silent is a ten-minute pause that reads
+                          ;; as a hang, which is the very confusion the stall
+                          ;; messages exist to prevent.
+                          (cond
+                            (and (transport/rate-limited? e)
+                                 (< (long @!rate-limit-waits)
+                                    (long default-turn-rate-limit-retries))
+                                 (let [w (transport/retry-after-ms e)]
+                                   ;; NO INVENTED WAIT: a 429 with no
+                                   ;; `Retry-After` is thrown, because guessing
+                                   ;; how long a bucket needs is how a turn sits
+                                   ;; in silence for the wrong length of time.
+                                   (and (some? w)
+                                        (<= (long w) (long turn-rate-limit-max-wait-ms)))))
+                            (let [wait-ms (long (transport/retry-after-ms e))
+                                  n (swap! !rate-limit-waits inc)]
+                              (emit {:kind :line
+                                     :text (str "[grog] rate limited by the provider"
+                                                " — waiting " (quot wait-ms 1000)
+                                                "s before retrying this step ("
+                                                n " of " default-turn-rate-limit-retries
+                                                "). Nothing is lost; the turn keeps its steps.")})
+                              (when on-retry
+                                (on-retry {:attempt n
+                                           :retries default-turn-rate-limit-retries
+                                           :error e :wait-ms wait-ms
+                                           :rate-limited? true}))
+                              ;; SLEEP IN SLICES, so a stop lands promptly
+                              ;; rather than after a ten-minute wait. This is
+                              ;; the same wedge-safety rule as the stall
+                              ;; watchdog: a stop must never wait on a sleep.
+                              (let [deadline (+ (System/currentTimeMillis) wait-ms)]
+                                (loop []
+                                  (when (and (not @!cancel)
+                                             (< (System/currentTimeMillis) deadline))
+                                    (Thread/sleep (long (min 250 (- deadline (System/currentTimeMillis)))))
+                                    (recur))))
+                              ;; A STOP DURING THE WAIT IS A STOP, not a retry
+                              (if @!cancel
+                                {:cancelled? true}
+                                {:retry true}))
+
+                            (overflow-error? e)
                             (let [d (ex-data e)
                                   context-limit (:context-limit d)
                                   prompt-tokens (:prompt-tokens d)
@@ -587,42 +976,126 @@
                                                     :limit context-limit
                                                     :prompt-tokens prompt-tokens}))
                                   before (est-tokens @!msgs step-tools)
-                                  ;; Distill toward what the server will take, MINUS
-                                  ;; room for the answer — the same reserve the
-                                  ;; budget uses.
-                                  target (overflow-target context-limit)
+                                  rate-limited? (transport/rate-limited? e)
+                                  ;; REMEMBER WHAT THE ENDPOINT REFUSED, so the
+                                  ;; NEXT step trims BEFORE it is refused again
+                                  ;; instead of leaning on this recovery every
+                                  ;; step. Two thirds of the refused size is
+                                  ;; the target: one refusal is evidence that
+                                  ;; `before` is too big, not a measurement of
+                                  ;; where the line is, so aim well under it
+                                  ;; rather than a few tokens below. Never
+                                  ;; RAISES the budget — a later, smaller
+                                  ;; success must not license a bigger prompt.
+                                  _ (swap! !evidence-budget
+                                           (fn [old]
+                                             (let [target (quot (* 2 (long before)) 3)]
+                                               (if (and old (< (long old) (long target)))
+                                                 (long old)
+                                                 (long target)))))
                                   had (count @!msgs)]
                               (if (>= attempt (inc (long max-overflow-recoveries)))
                                 ;; Already shrunk and been refused again. Report it
-                                ;; AS an overflow, with both sizes and what to do —
-                                ;; never as a bare 400 the user has to decode, and
-                                ;; never by silently dropping the conversation.
+                                ;; with both sizes and what to do — never as a
+                                ;; bare 400 the user has to decode, and never by
+                                ;; silently dropping the conversation. A 429 is
+                                ;; named AS a rate limit: nothing overflowed, and
+                                ;; saying "context overflow" would send the user
+                                ;; to /clear when the answer is to wait.
                                 (throw (ex-info
-                                        (str "context overflow: the prompt (~" before
+                                        (str (if rate-limited?
+                                               "rate limited on tokens, and distilling did not help: the prompt (~"
+                                               "context overflow: the prompt (~")
                                              " tokens estimated, "
                                              (when too-big? (str prompt-tokens " by the server's count, "))
                                              "tool schemas included) does not fit the model's context window"
                                              (when context-limit (str " (" context-limit " tokens)"))
-                                             ". Tried " attempt " times, distilling harder each time, and was "
+                                             ". Tried " attempt " time(s), distilling harder each time, and was "
                                              "refused again — the conversation is kept, so nothing was lost, "
-                                             "but this model cannot take it. Start a new session (/clear), pick "
-                                             "a larger-context model (/model), or shorten the request.")
+                                             (if rate-limited?
+                                               (str "but this endpoint will not take the request at this pace. "
+                                                    "Wait for the rate limit to clear, then retry the turn, "
+                                                    "or shorten the request.")
+                                               (str "but this model cannot take it. Start a new session (/clear), "
+                                                    "pick a larger-context model (/model), or shorten the "
+                                                    "request.")))
                                         d))
-                                (let [distilled (ctx/distill @!msgs {:budget (or overflow-budget target)})
+                                (let [distilled (ctx/distill @!msgs
+                                                             (distill-opts overflow-budget context-limit
+                                                                            rate-limited? attempt))
                                       after (est-tokens distilled step-tools)]
                                   (reset! !msgs distilled)
                                   (emit {:kind :tool
-                                         :text (str "[context overflow] the prompt did not fit "
+                                         :text (str (if rate-limited?
+                                                      "[rate limited] the prompt is too big for this "
+                                                      "[context overflow] the prompt did not fit ")
                                                     (or context-limit "the model's window")
                                                     " — distilled " had " message(s) from ~" before
                                                     " to ~" after " tokens and retrying this step"
                                                     (str " (attempt " (inc attempt) " of "
                                                          (inc max-overflow-recoveries) ")"))})
-                                  {:retry true}))))))]
-                  (if (:retry outcome)
-                    (recur (inc attempt))
-                    outcome)))]
-          (when usage (swap! !usage merge-usage usage))
+                                  {:retry true})))
+                            ;; EVERYTHING ELSE. This `cond` replaced a
+                            ;; `(if-not (overflow-error? e) (throw e) …)` and,
+                            ;; with no `:else`, ANY other failure (a 401, a
+                            ;; mid-stream stall, a dead socket) fell out of it
+                            ;; as nil — so the turn reported `:done` with an
+                            ;; empty answer. A swallowed error is the worst
+                            ;; shape available here: it is the same "seven
+                            ;; words and no way forward" failure this loop
+                            ;; exists to end, spelled as silence.
+                            ;;
+                            ;; AND A DIAGNOSIS, not seven words: the endpoint,
+                            ;; the model, how many attempts were made and the
+                            ;; knob to raise, with the cause preserved. The
+                            ;; report that started the stall work was
+                            ;; `[grog] loop error: Read timed out` — true and
+                            ;; unusable.
+                            :else
+                            (throw (ex-info
+                                    (str (if (transport/rate-limited? e)
+                                           "rate limited by the provider"
+                                           "the LLM request failed")
+                                         ": " (.getMessage ^Throwable e)
+                                         " (endpoint " (:url llm) ", model " (:model llm)
+                                         ", after " attempt " attempt(s)"
+                                         (when-let [ms (:socket-timeout-ms llm)]
+                                           (str "; raise :llm :socket-timeout-sec, now "
+                                                (long (quot (long ms) 1000)) "s"))
+                                         ")")
+                                    (merge {:status (or (:status (ex-data e)) :transport)
+                                            :url (:url llm) :model (:model llm)
+                                            :attempts attempt :step step
+                                            :estimate (est-tokens @!msgs step-tools)}
+                                           (ex-data e))
+                                        e)))))]
+                   ;; A STOP IS NOT A RETRY, whichever half saw it: the
+                   ;; transport labels its own cancelled stream `:cancelled?`, and
+                   ;; the rate-limit wait above returns the same key when the wait
+                   ;; was interrupted. Both flow through as the step outcome and
+                   ;; are turned into `:status :cancelled` below — one place, so
+                   ;; the two can never disagree. (Returning a turn-shaped map
+                   ;; HERE instead destructured into a STEP result, so the cancel
+                   ;; came back as `:done` with an empty answer — measured by
+                   ;; scripts/stop-cancel-test.clj.)
+                   (cond
+                     (:retry outcome) (recur (inc attempt))
+                     :else outcome)))]
+           (when usage (swap! !usage merge-usage usage))
+           ;; THE TURN'S TOTAL, AFTER EVERY STEP — not only the terminal one.
+           ;;
+           ;; This used to be emitted on the terminal step alone, so a turn that
+           ;; threw part-way (a stall, a 401, an overflow that survived recovery)
+           ;; never published a total at all — and the tokens its completed steps
+           ;; had already been BILLED for were invisible to every client. Emitting
+           ;; here means the answer to "what has this turn cost so far" is on the
+           ;; wire from the first step that completes, whatever happens next.
+           ;;
+           ;; It is an ABSOLUTE per-turn total, not a delta, so a consumer must
+           ;; REPLACE its turn figure with it rather than add — see
+           ;; `grog.client.loop/record-usage!`, which folds it into the session
+           ;; exactly once.
+           (emit {:kind :usage :text (pr-str (or @!usage {}))})
           ;; THE RATE, per STEP. The client's status bar ticks a live counter
           ;; from its own view of the stream (it is the only party that sees the
           ;; bytes arrive), but this is the one number that can be MEASURED
@@ -656,7 +1129,7 @@
             {:status :cancelled :messages @!msgs :steps (dec step) :tool-log @!log
              :usage @!usage :loaded-tools (vec @!loaded)}
           (if (empty? tool-calls)
-            (do (emit {:kind :usage :text (pr-str (or @!usage {}))})
+            (do
                 ;; THE ANSWER IS PART OF THE CONVERSATION. `:messages` is what the
                 ;; caller replays on the NEXT turn (grog.client.loop stores it in
                 ;; the session's `!messages`), and until now the final assistant
@@ -724,7 +1197,8 @@
                          :error? true}
 
                         :else (dispatch! {:local local :mcp-conn mcp :attach! attach!
-                                          :!deferred !deferred :!loaded !loaded}
+                                          :!deferred !deferred :!loaded !loaded
+                                          :!pics !pics}
                                          (:name c) (:arguments c)))]
                   (swap! !log conj {:name (:name c) :args (:arguments c)
                                     :decision decision
@@ -751,13 +1225,17 @@
                   (emit {:kind :tool :text (str "  " (first (str/split-lines (str rtext))))})
                   (swap! !msgs conj {:role "tool" :tool_call_id (:id c)
                                      :content (str (when rerr "ERROR: ") (tools/clip rtext))})
-                  ;; an image a tool produced is attached as a USER message — the
-                  ;; only place an OpenAI-compatible provider will look at pixels.
+                  ;; a tool's PICTURE is COLLECTED, not attached here — it goes
+                  ;; into the conversation once, after the last of this step's
+                  ;; results, so it sits after the calls that produced it and
+                  ;; never between two results (see `present-images!`).
                   (when rimg
-                    (swap! !msgs conj
-                           {:role "user"
-                            :content [{:type "text" :text (str "Image from " (:name c) ":")}
-                                      {:type "image_url"
-                                       :image_url {:url (str "data:" (:media_type rimg)
-                                                             ";base64," (:base64 rimg))}}]}))))
+                    (swap! !pics conj {:caption (str (:name c))
+                                        :media_type (:media_type rimg)
+                                        :base64 (:base64 rimg)}))))
+              ;; THE STEP'S RESULTS ARE ALL IN. Show its pictures now, and demote
+              ;; any picture a previous step left — so the next request carries
+              ;; exactly one picture, the one this step asked for.
+              (when (seq @!pics)
+                (swap! !msgs present-images! !shown @!pics))
               (recur (inc step))))))))))

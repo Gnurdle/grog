@@ -141,6 +141,34 @@
              (nil? (ctx/parse-overflow 400 nil))
              (nil? (ctx/parse-overflow "400" "hello"))))
 
+;; --- B2. a 429 that names TOKENS is the overflow (measured 2026-11-27) -------
+(println)
+(println "=== B2. a rate limit on TOKENS is an overflow; on REQUESTS it is not ===")
+
+(def rate-limited-body
+  "The VERBATIM body of the refusal that killed a 239-step turn, copied from the
+  session record. Before this file's fixture, `parse-overflow` returned nil on it:
+  the 429 was listed as overflow-capable and `token-rate-pattern` matched, but no
+  `overflow-patterns` entry said 'the prompt is too big', so nothing distilled,
+  nothing was learned and the whole turn died."
+  (str "Rate limit exceeded for 'deepseek/deepseek-v4.1-flash-1017' (tokens). "
+       "Retry after 1 seconds."))
+
+(let [o (ctx/parse-overflow 429 rate-limited-body)]
+  (check! "the measured 429 (tokens) IS an overflow" (true? (:overflow? o)) (pr-str o))
+  (check! "…and it names NO ceiling, so :context-limit is honestly nil"
+          (nil? (:context-limit o)) (pr-str (:context-limit o))))
+
+(check! "a 429 on (requests) is NOT an overflow — the pace is the problem, not the prompt"
+        (nil? (ctx/parse-overflow 429 "Rate limit exceeded for 'x/y' (requests). Retry after 3 seconds."))
+        "distilling the conversation for a request count would be a wrong fix")
+
+(check! "a 429 with 'tokens per minute' IS an overflow (another real spelling)"
+        (true? (:overflow? (ctx/parse-overflow 429 "Rate limit exceeded: tokens per minute. Retry after 2 seconds."))))
+
+(check! "the same body on a 400 is still an overflow (a real window refusal)"
+        (true? (:overflow? (ctx/parse-overflow 400 rate-limited-body))))
+
 ;; --- C. the LOOP recovers ----------------------------------------------------
 (println)
 (println "=== C. the real loop: overflow → distill → re-send → the turn lives ===")
@@ -216,6 +244,112 @@
   (check! "…and it really is emitted, naming the overflow"
           (some #(str/includes? (str (:text %)) "context overflow") @!segs)
           (pr-str (map :text (filter #(= :tool (:kind %)) @!segs)))))
+
+;; --- C2. a 429 names no ceiling, so it must not distill to the bone ----------
+(println)
+(println "=== C2. a rate limit keeps the conversation; it does not throw it away ===")
+
+(defn- rate-limited-then-answer
+  "A `:post` that answers `429 (tokens)` with `Retry-After: 0` on its first
+  request, then answers `text`. Records every request body it was handed, so the
+  test can measure WHAT the retry kept."
+  [text !bodies]
+  (fn [_url opts]
+    (let [body (:body opts)
+          i (count @!bodies)]
+      (swap! !bodies conj (json/parse-string body true))
+      (if (zero? (long i))
+        {:status 429
+         :headers {"Retry-After" "0"}
+         :body (java.io.ByteArrayInputStream.
+                (.getBytes (json/generate-string
+                            {:error {:message (str "Rate limit exceeded for 'deepseek/deepseek-v4.1-flash-1017' "
+                                                   "(tokens). Retry after 0 seconds.")}})
+                           "UTF-8"))}
+        {:status 200 :body (answer text)}))))
+
+(let [!bodies (atom [])
+      history (vec (concat [{:role "user" :content "THE ORIGINAL TASK: fix the thing"}]
+                           (map-indexed (fn [i _] {:role (if (even? i) "assistant" "tool")
+                                                   :tool_call_id (str "c" i)
+                                                   :content (apply str (repeat 4000 "z"))})
+                                        (range 20))))
+      res (loop/run-turn!
+           {:llm {:url "http://fixture/v1" :model "fixture"
+                  :post (rate-limited-then-answer "recovered from a rate limit" !bodies)}
+            :message "hello" :cwd tmp :system "test"
+            :history history})
+      refused (first @!bodies)
+      retried (second @!bodies)]
+  (check! "the turn SUCCEEDED after the rate limit cleared"
+          (= :done (:status res)) (pr-str (:status res)))
+  (check! "…with the answer from the recovered request"
+          (= "recovered from a rate limit" (:text res)) (pr-str (:text res)))
+  (check! "the retry was re-sent (2 requests)" (= 2 (count @!bodies)) (str (count @!bodies)))
+  (check! "the retry KEEPS the conversation — a 429 must not drop it"
+          (> (count (:messages retried)) (/ (count (:messages refused)) 2))
+          (str (count (:messages refused)) " → " (count (:messages retried)) " message(s)"))
+  (check! "…and keeps the ORIGINAL TASK"
+          (some #(str/includes? (str (:content %)) "THE ORIGINAL TASK") (:messages retried)))
+  (check! "…and the system prompt"
+          (= "test" (:content (first (:messages retried))))))
+
+;; --- C3. after ONE refusal, the NEXT step trims BEFORE it is refused again ---
+(println)
+(println "=== C3. the refusal becomes a budget, so the next step is protected ===")
+
+(let [!bodies (atom [])
+      ;; A model with NO tool calls at all: the first step's request is refused
+      ;; (the prompt was too big), the second is answered. So the turn makes two
+      ;; steps, and the SECOND step's request is the one that must be smaller.
+      !answered (atom 0)
+      post (fn [_url opts]
+             (let [parsed (json/parse-string (:body opts) true)
+                   i (count @!bodies)]
+               (swap! !bodies conj parsed)
+               (if (zero? (long i))
+                 {:status 400
+                  :body (java.io.ByteArrayInputStream.
+                         (.getBytes (json/generate-string
+                                     {:error {:message (str "invalid request: request exceeds the context window: "
+                                                           "prompt (990000 tokens) leaves no room to answer in "
+                                                           "the context (32768); requests are never truncated")}})
+                                    "UTF-8"))}
+                 {:status 200 :body (answer "done")})))
+      res (loop/run-turn!
+           {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+            :message "hello" :cwd tmp :system "test"
+            ;; NO `:max-context-tokens` — this is the endpoint that never reports
+            ;; a window, which is exactly the case the old code left with no
+            ;; proactive trim at all.
+            :history (vec (concat [{:role "user" :content "THE ORIGINAL TASK"}]
+                                  (map-indexed (fn [i _]
+                                                 {:role (if (even? i) "assistant" "tool")
+                                                  :tool_call_id (str "r" i)
+                                                  :content (apply str (repeat 6000 "y"))})
+                                               (range 24))))})]
+  (check! "the turn survived the refusal" (= :done (:status res)) (pr-str (:status res)))
+  (check! "the refused request and the retry were both sent" (>= (count @!bodies) 2)
+          (str (count @!bodies)))
+  (check! "the SECOND request is SMALLER than the refused one"
+          (< (count (pr-str (second @!bodies))) (count (pr-str (first @!bodies))))
+          (str (count (pr-str (first @!bodies))) " → " (count (pr-str (second @!bodies))) " chars")))
+
+;; --- C4. a refusal does NOT teach a window it did not name -------------------
+(println)
+(println "=== C4. a 429 must not poison the learned window for that model ===")
+
+(let [;; a 429 names no ceiling. It must never be recorded as a window.
+      calls (atom [])
+      before (fn [& args] args)]
+  (check! "parse-overflow gives :context-limit nil for a 429 (so nothing is learned)"
+          (nil? (:context-limit (ctx/parse-overflow 429 rate-limited-body)))
+          "a learned window is a CEILING, and a rate limit names none")
+  (check! "…while a 400 that names one still does"
+          (= 32768 (:context-limit (ctx/parse-overflow
+                                    400 (str "invalid request: request exceeds the context window: "
+                                             "prompt (38683 tokens) leaves no room to answer in the "
+                                             "context (32768); requests are never truncated"))))))
 
 ;; --- D. bounded ---------------------------------------------------------------
 (println)

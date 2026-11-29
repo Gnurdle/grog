@@ -41,18 +41,63 @@
 (def ^:private max-lines 800)
 (def ^:private max-chars 24000)
 
+(defn safe-cut
+  "`s` cut to at most `n` CODE UNITS, and never through the middle of a character.
+
+  `subs` counts UTF-16 code units, so `(subs s 0 n)` can land BETWEEN the two
+  halves of a surrogate pair — an emoji, or a Han character outside the BMP.
+  The result holds a LONE SURROGATE, which is not text: it has no UTF-8 encoding,
+  and every encoder downstream (a java.io.Writer, a JSON string, the JDK's
+  `getBytes`) silently replaces it with `?`. Measured 2026-11-29:
+  `(count s)` was used as the budget in BOTH clippers here, and an emoji landing
+  on the edge turned into `?` at write time while a round-trip read agreed with
+  itself — a corruption with no error to search for.
+
+  So the cut is made on a CODE POINT boundary: if the character at the limit is
+  the low half of a pair, the limit moves back one, so the cut is at most one
+  code unit shorter than asked and never lands inside a character.
+
+  THE BUDGET STAYS IN CODE UNITS. It was `(count s)` before this fix, and keeping
+  it means the CHARGE for a string does not change (an astral character costs two
+  units; CJK in the BMP costs one). Widening it to code points — the first
+  version of this fix did — would have let a tool result of emoji grow to twice
+  the wire size it was allowed before, which is the budget quietly doubling.
+
+  Returns `[cut dropped-chars]`, where `dropped-chars` counts CODE POINTS (so a
+  report of \"N more char(s)\" is true for a reader, not an off-by-one about
+  UTF-16)."
+  [^String s ^long n]
+  (let [len (.length s)
+        n (long (max 0 (min (long n) len)))
+        ;; step back off a surrogate pair: a HIGH surrogate at n-1 whose LOW
+        ;; partner sits at n is a character split in half by the limit.
+        n (if (and (pos? n) (< n len)
+                   (Character/isHighSurrogate (.charAt s (dec n)))
+                   (Character/isLowSurrogate (.charAt s n)))
+            (dec n)
+            n)
+        cut (subs s 0 n)]
+    [cut (.codePointCount s n len)]))
+
 (defn clip
   "Cut `s` to size WITH a marker saying so. A silent truncation reads as a
-  complete answer, which is how a model ends up asserting half a file."
+  complete answer, which is how a model ends up asserting half a file.
+
+  The cut is made on a CODE POINT boundary (`safe-cut`): an emoji or an
+  astral-plane Han character on the edge must not be split in half, because an
+  unpaired surrogate cannot be written as UTF-8 and lands as `?`.
+  `max-chars` stays a CODE-UNIT budget (see `safe-cut`), so what a result is
+  charged does not change."
   [s]
-  (let [s (str s)
+  (let [^String s (str s)
         lines (str/split-lines s)
         by-lines (if (> (count lines) max-lines)
                    (str (str/join "\n" (take max-lines lines))
                         "\n… truncated: " (- (count lines) max-lines) " more line(s)")
                    s)]
-    (if (> (count by-lines) max-chars)
-      (str (subs by-lines 0 max-chars) "\n… truncated: " (- (count by-lines) max-chars) " more char(s)")
+    (if (> (.length ^String by-lines) (long max-chars))
+      (let [[cut dropped] (safe-cut ^String by-lines (long max-chars))]
+        (str cut "\n… truncated: " dropped " more char(s)"))
       by-lines)))
 
 (defn- ok [s] {:text (clip s) :error? false})

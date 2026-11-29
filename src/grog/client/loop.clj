@@ -347,6 +347,61 @@
        :key (provider-key prov url)})))
 
 
+(defn- fmt-cost
+  "A cost as the status bar shows it: enough decimal places to be non-zero.
+
+  A per-turn cost on a cheap model is fractions of a cent ($0.000156 was a real
+  measured value), and a fixed two decimals rendered every one of those as
+  `$0.00` — a cost meter that always says zero is worse than no meter. The scale
+  is chosen by MAGNITUDE so the significant digits survive."
+  [d]
+  (let [a (Math/abs (double d))]
+    (cond
+      (>= a 0.01)   (format "%.2f" d)
+      (>= a 0.001)  (format "%.5f" d)
+      (>= a 1e-4)   (format "%.7f" d)
+      :else         (format "%.9f" d))))          ; $0.000000001+
+
+(defn fold-usage
+  "Fold ONE TURN's usage `u` into the session's accumulated `prev`, returning
+  `{:usage <new session usage> :publish? <content map or nil>}`.
+
+  PURE AND PUBLIC ON PURPOSE. This is the arithmetic the status bar's number comes
+  from, and the two ways it can be wrong are both silent: counting a turn twice
+  (a double count that grows every turn) and dropping a turn that failed. A
+  reader cannot see either from the transcript, so it is pinned by a test
+  (`scripts/usage-accounting-test.clj`) rather than only by reading the code.
+
+  `u` is the provider's own report for the turn — snake_case, an ABSOLUTE total
+  for the turn, not a delta. `prev` is the session's running totals, whose keys are
+  the kebab-case spelling every other reader of that map expects. The translation
+  happens HERE and only here, at the boundary: the loop's snake_case map must never
+  be merged into the session totals directly (that was the old bug — it accumulated
+  the wrong thing, in the wrong spelling, and left the noise in every snapshot and
+  every session record).
+
+  A COST WITH NO TOKEN COUNT IS STILL A COST, so `publish?` is non-nil when either
+  arrived. The publish used to be gated on a positive token count, which silenced
+  the money figure for any provider that prices per call without reporting tokens."
+  [prev u]
+  (let [tok (long (or (:total_tokens u) (:totalTokens u) (:total-tokens u) 0))
+        cost (some-> (or (:cost u) (:total_cost u) (:cost_usd u)) double)
+        prev (or prev {})
+        sess-tok (+ (long (or (:session-tokens prev) 0)) tok)
+        sess-cost (when (or cost (:session-cost prev))
+                    (+ (double (or (:session-cost prev) 0.0))
+                       (double (or cost 0.0))))
+        sess (assoc prev
+                    :turn-tokens tok
+                    :turn-cost (or cost 0.0)
+                    :session-tokens sess-tok
+                    :session-cost sess-cost)]
+    {:usage sess
+     :publish? (when (or (pos? tok) cost)
+                 (cond-> {:type "usage" :sessionTokens sess-tok}
+                   cost (assoc :lastMessageCost (fmt-cost cost))
+                   sess-cost (assoc :sessionCost (fmt-cost sess-cost))))}))
+
 (defn- abs-path
   "~ and relative paths resolve against `cwd` — the same rule the tools use."
   [cwd p]
@@ -371,6 +426,21 @@
   headless/offline case (and a much smaller tool list for a small local model)."
   []
   (not= "0" (System/getenv "GROG_MCP_ENABLED")))
+
+(defn user-images
+  "ECA `contexts` → `[{:media_type … :base64 …}]`, dropping anything that is not
+  an image with bytes.
+
+  Kept here rather than inline in `send-fn` so it can be tested directly; the
+  drop it used to suffer was invisible for exactly that reason."
+  [contexts]
+  (vec (keep (fn [c]
+               (when (and (map? c) (= "image" (str (:type c))))
+                 (let [mt (or (:mediaType c) (:media_type c) "image/png")
+                       b64 (or (:base64 c) (:data c))]
+                   (when (and b64 (seq (str b64)))
+                     {:media_type (str mt) :base64 (str b64)}))))
+             (or contexts []))))
 
 (defn- make-session!
   [{:keys [project console quit! on-state resume-record]}]
@@ -517,6 +587,39 @@
             :status (record-status)
             :pending (pending-kind)
             :created-at @!created-at}))
+
+        ;; ------------------------------------------------------------------
+        ;; USAGE — accumulated ONCE per turn, folded into the session totals.
+        ;;
+        ;; A turn makes SEVERAL billed calls (one per tool step) and `run-turn!`
+        ;; already sums them (`merge-usage`) into its `:usage`. Everything here is
+        ;; about folding THAT per-turn total into the SESSION, which is what the
+        ;; status bar shows — so the number is a measurement, never a guess.
+        ;;
+        ;; `!turn-usage` holds the turn's total while it is in flight, written by
+        ;; `on-event` from the loop's own `:usage` segment. The loop emits that on
+        ;; every step it COMPLETES, terminal or not, which is what makes a turn
+        ;; that then THROWS countable: the success path has `res :usage`, and the
+        ;; failure path has whatever the last completed step reported.
+        ;;
+        ;; `!usage-recorded?` IS A BOOLEAN, deliberately not "the value I
+        ;; recorded". Both paths carry an ABSOLUTE per-turn total rather than a
+        ;; delta, so comparing values cannot tell "already folded in" from "a
+        ;; different total" — and a turn that both succeeded and unwound would be
+        ;; counted twice. Reset at turn start, set on the first fold.
+        !turn-usage (atom nil)
+        !usage-recorded? (atom false)
+        record-usage!
+        (fn [u]
+          (when (and (map? u) (seq u) (not @!usage-recorded?))
+            (reset! !usage-recorded? true)
+            (let [{:keys [usage publish?]} (fold-usage @(:usage state) u)]
+              (reset! (:usage state) usage)
+              ;; PUBLISH WHENEVER THERE IS ANYTHING TO SAY. It used to be gated on
+              ;; `(pos? tok)`, so a provider that prices per call without
+              ;; reporting tokens (some gateways do) left the money figure frozen
+              ;; — the one number a user watching spend is looking for.
+              (when publish? (chat/publish! state {:type :content :content publish?})))))
 
         persist!
         (fn []
@@ -730,7 +833,6 @@
                  overrides))
 
         spawn-agent!
-        (fn [{:keys [prompt sub-cwd]}]
           ;; a nested loop: isolated message list, NO event fan-out (the parent
           ;; sees only the answer), the SAME approval gate — a subagent must not
           ;; be a way to run a shell command the user would have refused.
@@ -739,7 +841,8 @@
           ;; before that, resolve the ACTIVE id against the small transport,
           ;; which 404'd). There is one model now, so a subagent runs the same
           ;; one the session does.
-          (let [res (loop/run-turn! {:llm (merge (session-llm state)
+          (fn [{:keys [prompt sub-cwd]}]
+            (let [res (loop/run-turn! {:llm (merge (session-llm state)
                                                  (stall-opts {:on-retry nil}))
                                      :message (str prompt)
                                      :cwd (or sub-cwd cwd)
@@ -818,9 +921,21 @@
             ;; aside it is.
             :rate     (chat/publish! state {:type :content
                                             :content {:type "rate" :text (str (:text seg))}})
+            ;; THE LOOP'S OWN RUNNING TOTAL FOR THIS TURN. It is emitted on every
+            ;; step the loop COMPLETES — terminal or not — which is what makes a
+            ;; turn that subsequently throws countable (see `record-usage!`).
+            ;;
+            ;; DELIBERATELY NOT `swap! (:usage state) merge u`. That was the old
+            ;; branch, and it was wrong twice over: it merged a SNAKE_CASE
+            ;; per-turn map (`:prompt_tokens`, `:total_tokens`) straight into the
+            ;; session's SESSION totals, so it neither accumulated correctly nor
+            ;; used the one spelling every reader of that atom expects — and it
+            ;; left the noise in every snapshot and every session record. The
+            ;; session totals are written in exactly one place, from a translated
+            ;; number: `record-usage!`.
             :usage    (when-let [u (try (edn/read-string (str (:text seg)))
                                         (catch Throwable _ nil))]
-                        (when (map? u) (swap! (:usage state) merge u)))
+                        (when (map? u) (reset! !turn-usage u)))
             nil))
 
         send-fn
@@ -830,6 +945,9 @@
           (reset! !cancel false)
           (reset! !steer [])
           (swap! (:usage state) assoc :turn-tokens 0 :turn-cost 0.0)
+          ;; a NEW turn: forget the previous turn's totals and let it be counted
+          (reset! !turn-usage nil)
+          (reset! !usage-recorded? false)
           (reset! (:last-sent state) (str text))
           (touch!)
           ;; the park list's one-line memory of what this session is about. Short
@@ -848,14 +966,49 @@
                   ;; user is watching. A subagent retries quietly and reports once.
                   turn-stall-opts
                   (stall-opts
-                   {:on-retry (fn [{:keys [attempt retries error wait-ms]}]
-                                (line! state (str "[grog] LLM read stalled ("
-                                                  (.getMessage ^Throwable error)
-                                                  ") — retrying in " (long (/ (long wait-ms) 1000))
-                                                  "s (attempt " (inc (long attempt)) " of "
-                                                  (inc (long retries)) ")")))})
+                   {:on-retry
+                    (fn [{:keys [attempt retries error wait-ms rate-limited?]}]
+                      ;; A 429 IS NOT A STALL, and saying it is would name the
+                      ;; wrong culprit — the same class of error the stall
+                      ;; message exists to avoid. The transport marks the two
+                      ;; apart (`:rate-limited?`), so this says which happened:
+                      ;; a bucket refilling, or the wire going quiet.
+                      (line! state
+                             (if rate-limited?
+                               (str "[grog] rate limited by the provider ("
+                                    (.getMessage ^Throwable error)
+                                    ") — retrying in " (long (/ (long wait-ms) 1000))
+                                    "s (attempt " (inc (long attempt)) " of "
+                                    (inc (long retries)) ")")
+                               (str "[grog] LLM read stalled ("
+                                    (.getMessage ^Throwable error)
+                                    ") — retrying in " (long (/ (long wait-ms) 1000))
+                                    "s (attempt " (inc (long attempt)) " of "
+                                    (inc (long retries)) ")"))))})
+                  ;; THE IMAGES THE USER ATTACHED. `contexts` is ECA's
+                  ;; ChatContext list — `{:type "image" :mediaType … :base64 …}`
+                  ;; for a pasted image, `{:type "file" :path …}` for a picked
+                  ;; or dropped file. It reached this fn correctly shaped and
+                  ;; was then DISCARDED, so a pasted screenshot never left the
+                  ;; machine: the prompt went as bare text and the model answered
+                  ;; about an image it had not been given (see
+                  ;; `grog.agent.loop/user-message`).
+                  ;;
+                  ;; Only IMAGE contexts go to the model. A `file` context is a
+                  ;; PATH, not pixels — the spine's own `read-file` tool is how
+                  ;; grog reads a file, and inventing an inline block for a path
+                  ;; would send the provider a string where it expects bytes.
+                  turn-images (user-images contexts)
+                  ;; SAY SO when an image could not be attached. A silently
+                  ;; dropped image is the bug being fixed, so the ONE case that
+                  ;; still drops — an image context with no bytes — is a visible
+                  ;; line rather than an empty turn.
+                  _ (when (and (seq contexts) (empty? turn-images))
+                      (line! state (str "[grog] " (count contexts) " attachment(s) could not be "
+                                        "attached — no image bytes were in the prompt")))
                   res (loop/run-turn! {:llm (merge (session-llm state) turn-stall-opts)
                                        :message (str text)
+                                       :images turn-images
                                        :cwd cwd
                                        :mcp @!mcp
                                        :history (let [h @!messages]
@@ -917,6 +1070,28 @@
                                        ;; be persisted per (url, model) — the
                                        ;; provider's own ceiling beats any probe, and
                                        ;; the next turn then starts knowing.
+                                       ;; A RATE LIMIT THAT SURVIVED THE TRANSPORT'S
+                                       ;; OWN RETRIES. That is the loop's other branch:
+                                       ;; the transport's ceiling is SECONDS, so a bucket
+                                       ;; crossed by a long turn needed a turn-level wait.
+                                       ;; It is ANNOUNCED for the same reason a stall is —
+                                       ;; a silent multi-minute pause reads as a hang —
+                                       ;; and it is the same `:on-retry` shape, so the
+                                       ;; caller needs no second callback.
+                                       :on-retry (fn [{:keys [attempt retries error
+                                                                wait-ms rate-limited?]}]
+                                                   (line! state
+                                                          (if rate-limited?
+                                                            (str "[grog] still rate limited after the transport's retries ("
+                                                                 (.getMessage ^Throwable error)
+                                                                 ") — waiting " (long (/ (long wait-ms) 1000))
+                                                                 "s at turn level, then retrying this step (attempt "
+                                                                 (long attempt) " of " (long retries)
+                                                                 "). Nothing is lost; the turn keeps its steps.")
+                                                            (str "[grog] stalled again (" (.getMessage ^Throwable error)
+                                                                 ") — retrying this step in "
+                                                                 (long (/ (long wait-ms) 1000)) "s (attempt "
+                                                                 (long attempt) " of " (long retries) ")"))))
                                        :on-overflow (fn [{:keys [limit attempt]}]
                                                       (when limit
                                                         (try
@@ -956,40 +1131,23 @@
               (when (= :cancelled (:status res))
                 (line! state (str "[grog] stopped by you after " (:steps res) " step(s)"
                                   " — the answer above is partial, and nothing else was run.")))
-              ;; USAGE / the cost meter. The status bar renders an ECA-shaped
-              ;; content map with CAMELCASE keys — and only when `:sessionTokens`
-              ;; is present (`usage-text`/the status bar gate on it). The loop's
-              ;; provider usage is snake_case (`{:prompt_tokens … :total_tokens …}`),
-              ;; and the first version both read the wrong key (`:total-tokens`)
-              ;; and published `pr-str` of a map the client ignores: hence the
-              ;; vanished meter. Translate, accumulate, publish.
-              (let [u (:usage res)
-                    tok (long (or (:total_tokens u) (:totalTokens u) 0))
-                    cost (some-> (or (:cost u) (:total_cost u) (:cost_usd u)) double)
-                    prev @(:usage state)
-                    sess-tok (+ (long (or (:session-tokens prev) 0)) tok)
-                    sess-cost (when (or cost (:session-cost prev))
-                                (+ (double (or (:session-cost prev) 0.0))
-                                   (double (or cost 0.0))))
-                    fmt (fn [d]
-                          (let [a (Math/abs (double d))]
-                            (cond
-                              (>= a 0.01)   (format "%.2f" d)
-                              (>= a 0.001)  (format "%.5f" d)
-                              (>= a 1e-4)   (format "%.7f" d)
-                              :else          (format "%.9f" d))))] ; $0.000000001+
-                (swap! (:usage state) assoc
-                       :turn-tokens tok
-                       :turn-cost (or cost 0.0)
-                       :session-tokens sess-tok
-                       :session-cost sess-cost)
-                (when (pos? tok)
-                  (chat/publish! state
-                                 {:type :content
-                                  :content (cond-> {:type "usage"
-                                                    :sessionTokens sess-tok}
-                                             cost (assoc :lastMessageCost (fmt cost))
-                                             sess-cost (assoc :sessionCost (fmt sess-cost)))})))
+              ;; USAGE / the cost meter — ONE function, called on EVERY path out
+              ;; of a turn (see `record-usage!`, and the `finally` below).
+              ;;
+              ;; The status bar renders an ECA-shaped content map with CAMELCASE
+              ;; keys, and the loop's provider usage is snake_case
+              ;; (`{:prompt_tokens … :total_tokens …}`). Translate, accumulate,
+              ;; publish — the first version read the wrong key AND published
+              ;; `pr-str` of a map the client ignores, so the meter vanished.
+              ;;
+              ;; IT USED TO LIVE INLINE HERE, i.e. only on the SUCCESS path. A
+              ;; turn that then threw — a stall, a 401, an overflow that survived
+              ;; recovery — skipped it entirely, so every token it had already
+              ;; been billed for was dropped from the session total. That
+              ;; under-reported exactly the turns a user looks at hardest (the
+              ;; ones that failed), and it looked like a plausible small number
+              ;; rather than a bug.
+              (record-usage! (:usage res))
               (swap! !turns inc)
               (when-let [reply (not-empty (str/trim (str (:text res))))]
                 (reset! !last-assistant (subs reply 0 (min 200 (count reply))))
@@ -1065,6 +1223,14 @@
                   :else
                   (line! state (str "[grog] loop error: " (.getMessage e))))))
             (finally
+              ;; TOKENS ARE SPENT BEFORE ANYTHING CAN THROW, so this is where a
+              ;; FAILED turn is counted. `(:usage res)` above covers the success
+              ;; path; `record-usage!` is idempotent per turn, so calling it on
+              ;; both is safe, and a turn that threw still reports what it cost.
+              ;; The loop hands its accumulator out on every one of its exits
+              ;; (`:cancelled`, `:max-steps`, `:done`), and the transport's own
+              ;; sum is what `merge-usage` folds it into.
+              (record-usage! @!turn-usage)
               (reset! running? false)
               (touch!)
               (chat/publish! state {:type :status :value "idle"})
@@ -1183,9 +1349,12 @@
                   (line! state (str "model set: " (:model ms)
                                     " → " (:url r) " · " (:model r)
                                     (when-not (:key r) "  [NO KEY — set one with /secret]")
+                                    ;; ONE literal: two adjacent strings in
+                                    ;; `str` are concatenated with nothing
+                                    ;; between them, so the two halves ran
+                                    ;; together as «dialog's"make default"».
                                     (when-not global?
-                                      "  [this session only — use the Models dialog's"
-                                      " \"make default\" to change it for every project]"))))))))
+                                      "  [this session only — use the Models dialog's \"make default\" to change it for every project]"))))))))
         set-model-1 (fn [nm] (set-model-fn nm nil))
 
         set-trust-fn
@@ -1251,13 +1420,28 @@
               :else
               (let [c (try (config/resolve-model-choice tail) (catch Throwable _ {:kind :list}))]
                 (case (:kind c)
+                  ;; THE LIST: current model, then the numbered recents, then the
+                  ;; NAMED rows. These are TWO independent `if`s inside one `do`,
+                  ;; and the `do` MUST close after them: left open, the `case`
+                  ;; reads the `do` as `:list`'s value and every clause below
+                  ;; becomes a FORM INSIDE it. `:choice` then matches nothing and
+                  ;; a pick dies with "No matching clause: :choice" — the report
+                  ;; that `/model <n>` lists but never switches.
                   :list
                   (do (line! state (str "current: " (or @(:model-label state) @(:model state) "unset")))
-                      (let [choices (try (config/model-choices) (catch Throwable _ []))]
+                      (let [choices (try (config/model-choices) (catch Throwable _ []))
+                            ;; `current?` from the list describes the CONFIG's
+                            ;; model. A session that has picked its own model
+                            ;; runs outside the config, so the tag is derived
+                            ;; from what THIS session runs — otherwise the row
+                            ;; it just left is labelled "(current)".
+                            cur? (fn [{:keys [url model]}]
+                                   (and (= (some-> url str str/trim) (some-> @(:url state) str str/trim))
+                                        (= (some-> model str str/trim) (some-> @(:model state) str str/trim))))]
                         (if (seq choices)
                           (line! state (str "  " (str/join "   "
-                                                           (map (fn [{:keys [n label current?]}]
-                                                                  (str n ". " label (when current? " (current)")))
+                                                           (map (fn [{:keys [n label] :as r}]
+                                                                  (str n ". " label (when (cur? r) " (current)")))
                                                                 choices))))
                           (line! state "no recents yet — pick one in the Models dialog, or /model <name>")))
                       (if-let [named (seq (config/named-models))]
@@ -1265,8 +1449,8 @@
                                           (str/join "   "
                                                     (map (fn [{:keys [name model]}]
                                                            (str name (when (nil? model) " (NO MODEL ID)")))
-                                                         named)))
-                          (line! state "no named models — the Models dialog names them; /model new <endpoint> also works")))
+                                                         named))))
+                        (line! state "no named models — the Models dialog names them; /model new <endpoint> also works")))
 
                   :unknown
                   (line! state (str "no model numbered " (:n c) " — the list has " (:max c)
@@ -1285,7 +1469,7 @@
                   ;; write instead).
                   (set-model-fn (:model c) nil
                                 (cond-> {}
-                                  (:url c) (assoc :url (:url c))))))))))
+                                  (:url c) (assoc :url (:url c)))))))))
 
         sess-map
         {:id id :project project :state state :queue queue
@@ -1397,6 +1581,19 @@
                                                          :project (:project s)
                                                          :state (name ((:record-status s)))
                                                          :live? true
+                                                         ;; DETACHED IS "RUNNING, AND NOBODY IS LOOKING".
+                                                         ;; A live session with no watcher is a tab that
+                                                         ;; was closed (or a client that vanished) while
+                                                         ;; its work carries on — the whole point of a
+                                                         ;; spine that stands alone. The CLIENT cannot
+                                                         ;; work this out for itself: it only knows its
+                                                         ;; OWN tabs, so a session another window (or the
+                                                         ;; console) is holding would look detached here
+                                                         ;; and vice versa. The spine knows, so it says.
+                                                         ;; `0` is the honest answer for a live session,
+                                                         ;; and `:live? false` (parked, below) is a
+                                                         ;; different state entirely.
+                                                         :watchers (long (or (some-> (:watchers s) deref) 0))
                                                          :messages-count (count @(:messages s))
                                                          :turns (long @(:turns s))
                                                          :created-at @(:created-at s)
@@ -1407,7 +1604,13 @@
           parked (->> (session-store/list-all)
                       (remove (fn [r] (contains? live (str (:id r)))))
                       (map (fn [r] (assoc (session-store/summarize r false)
-                                          :live? false))))]
+                                          :live? false
+                                          ;; a parked session is not running at
+                                          ;; all, so nothing can be watching it
+                                          ;; — the key is present so every row
+                                          ;; has the same shape and a reader
+                                          ;; never has to ask whether it exists
+                                          :watchers 0))))]
       (into (vec parked) (vals live))))
 
   (session [_ id]

@@ -602,10 +602,16 @@
 
   The current model is always entry 1, so `/model 1` is a no-op and the numbering
   the user reads is the numbering `/model <n>` accepts. A current model that is
-  ALSO in recents is not listed twice — its recent row is simply marked current."
+  ALSO in recents is not listed twice — its recent row is simply marked current.
+
+  The CURRENT model is read from `effective-llm-cfg`, i.e. the session override
+  merged over the file. A session that has picked another model lists THAT one as
+  entry 1 — reading the file alone told a session which had already switched
+  that its own model was \"1. … (current)\", the model it just left."
   []
-  (let [cur-url (try (llm-url) (catch Throwable _ nil))
-        cur-model (try (llm-model) (catch Throwable _ nil))
+  (let [{cur-url :url cur-model :model} (effective-llm-cfg)
+        cur-url (some-> cur-url str str/trim not-empty)
+        cur-model (some-> cur-model str str/trim not-empty)
         cur {:url cur-url :model cur-model}
         same? (fn [a b] (and (= (non-blank (:url a)) (non-blank (:url b)))
                              (= (non-blank (:model a)) (non-blank (:model b)))))

@@ -11,6 +11,12 @@ rem redirection fails cmd does NOT run the command -- so Electron never launches
 rem and the window "closes instantly". A fresh name per launch makes that
 rem impossible. (Learned the hard way.)
 setlocal
+rem Do NOT let an inherited ELECTRON_RUN_AS_NODE turn grog into Node. Electron
+rem reads it BEFORE main.js runs, so the window never appears and NO log is
+rem written. It is exported by Electron-based editors/terminals; clear it here
+rem (the POSIX twin scripts/grog-client does the same).
+set "ELECTRON_RUN_AS_NODE="
+set "ELECTRON_NO_ATTACH_CONSOLE="
 set "ROOT=%~dp0.."
 set "WEB=%ROOT%\clients\web"
 set "PLAYER=%TEMP%\grog-client-%RANDOM%.log"

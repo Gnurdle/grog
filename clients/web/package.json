@@ -23,6 +23,7 @@
 , "build":
   { "appId": "dev.grog.client"
   , "productName": "grog"
+  , "electronFuses": { "runAsNode": false }
   , "directories": { "output": "../../dist" }
   , "files": ["src/**/*", "resources/**/*", "package.json"]
   , "extraResources":

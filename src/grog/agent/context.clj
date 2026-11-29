@@ -31,18 +31,63 @@
 ;; --- token accounting --------------------------------------------------------
 
 (def ^:private chars-per-token
-  "Deliberately rough (≈4 chars/token). This is a TRIPWIRE, not a meter: it only
-  has to fire before the provider's hard limit, and after an overflow the loop
-  recalibrates from the server's own numbers rather than trusting this."
+  "Deliberately rough (≈4 chars/token) — for ASCII. This is a TRIPWIRE, not a
+  meter: it only has to fire before the provider's hard limit, and after an
+  overflow the loop recalibrates from the server's own numbers rather than
+  trusting this."
   4)
 
+(def ^:private chars-per-token-cjk
+  "What ONE character costs when it is NOT plain ASCII (≈1.5 chars/token).
+
+  THE TRIPWIRE WAS 4x TOO GENEROUS FOR HALF THE PLANET. A tokenizer is
+  byte-level: English averages ~4 characters per token, but a Han character costs
+  1–3 BYTES and typically lands as 1–2 tokens, so it is ~1.5 characters per
+  token — measured, and the vendors document it (OpenAI quotes \"1 token ≈ 0.6
+  Chinese characters\"). Charging CJK at 4 meant a Chinese conversation was estimated at
+  a QUARTER of its real size, so the proactive trim never fired, the provider
+  refused the prompt, and the reply was grog's overflow RECOVERY — a distilled
+  conversation — where a routine trim would have fit. The recoverable half hid
+  the miscalculation, which is why this reads as \"Chinese gets worse answers\"
+  rather than \"the budget is wrong\"."
+  1.5)
+
+(defn- cjk?
+  "True for a character a byte-level tokenizer spends MORE than one byte on —
+  which is every code point above ASCII. Deliberately coarse: this is a tripwire,
+  and over-charging a Latin accent slightly costs far less than under-charging Han
+  by 2.7x."
+  [^long cp]
+  (>= cp 0x80))
+
+(defn- weighted-chars
+  "`s` as an ASCII-equivalent CHARACTER count, so it divides by
+  `chars-per-token` to give tokens.
+
+  ASCII counts 1 per character. Anything else — Han, kana, hangul, Cyrillic,
+  emoji — is charged `chars-per-token/chars-per-token-cjk` (≈2.7) per CODE POINT,
+  because a byte-level tokenizer splits it into multiple tokens were ASCII would
+  have been one. `(count s)` was used here before, which is UTF-16 code units: an
+  emoji counted 2 and a Han character 1, while the wire carried 4 and 3 BYTES."
+  ^double [^String s]
+  (let [len (.length s)
+        ratio (/ (double chars-per-token) (double chars-per-token-cjk))]
+    (loop [i 0 w 0.0]
+      (if (>= i len)
+        w
+        (let [cp (.codePointAt s i)]
+          (recur (+ i (long (Character/charCount cp)))
+                 (+ w (if (>= cp 0x80) ratio 1.0))))))))
+
 (defn- approx-chars
-  "Approximate wire size of `x` — the whole map for a message, so role,
-  `tool_calls` and non-string content are all counted. Counting only `:content`
-  is what made the old estimate under-report by the size of every tool schema and
-  every tool call in the history."
-  [x]
-  (count (if (string? x) x (pr-str x))))
+  "Approximate wire size of `x` as an ASCII-EQUIVALENT character count — the
+  whole map for a message, so role, `tool_calls` and non-string content are all
+  counted. Counting only `:content` is what made the old estimate under-report by
+  the size of every tool schema and every tool call in the history; counting by
+  CODE UNITS is what made it under-report a CJK conversation (see
+  `weighted-chars`)."
+  ^double [x]
+  (weighted-chars (if (string? x) ^String x (pr-str x))))
 
 (defn est-tokens
   "Rough token count for `msgs`, plus `extra` (the tool schemas sent in the same
@@ -51,11 +96,17 @@
   Including `extra` matters: a lazy-but-loaded belt is ~40 schemas and several
   thousand tokens that ride EVERY request and cannot be elided by compaction.
   A budget check that ignores them is a check that can pass on a prompt the
-  server will refuse."
+  server will refuse.
+
+  NON-ASCII IS CHARGED AT ITS OWN RATE. The sum is accumulated in ASCII-
+  equivalent characters and rounded ONCE, at the end, so a hundred short non-ASCII
+  strings do not each round away their fraction (which is how a per-message
+  rounding quietly under-counts)."
   ([msgs] (est-tokens msgs nil))
   ([msgs extra]
-   (+ (quot (reduce + 0 (map approx-chars msgs)) chars-per-token)
-      (if (nil? extra) 0 (quot (approx-chars extra) chars-per-token)))))
+   (let [w (+ (reduce + 0.0 (map approx-chars msgs))
+              (if (nil? extra) 0.0 (approx-chars extra)))]
+     (long (Math/round (/ w (double chars-per-token)))))))
 
 ;; --- compaction: routine, cheap, reversible ---------------------------------
 
@@ -74,6 +125,81 @@
   (if (= "system" (:role (first msgs)))
     [(first msgs) (vec (rest msgs))]
     [nil (vec msgs)]))
+
+;; --- tool-call pairing ------------------------------------------------------
+;;
+;; A CONVERSATION IS NOT A LIST OF INDEPENDENT MESSAGES. Every `tool` message
+;; answers a `tool_call_id` on the `assistant` message immediately before it, and
+;; every `tool_call` demands its result. A provider REJECTS a conversation that
+;; breaks that: an assistant message whose call has no result, or a result whose
+;; call is gone, is `400` — "tool_call_id is not a valid tool call".
+;;
+;; So EVERY trim in this namespace must cut on a BOUNDARY, never on a count. That
+;; was a real defect: `compact` with a tight budget produced
+;; `[system user user tool]` — the call dropped and the result kept — which is a
+;; request the endpoint refuses. Measured before this fix:
+;;
+;;   budget  1000 -> roles [:s :u :u :t]  orphan results ("c7")
+;;
+;; It had never been hit in practice only because the endpoints grog talks to do
+;; not always enforce it, and because `compact` rarely ran (a nil budget means no
+;; trimming). Both are now false, so the pairing is repaired here rather than
+;; hoped for.
+
+(defn- call-ids
+  "Every `tool_call_id` this assistant message demands a result for."
+  [m]
+  (when (= "assistant" (str (:role m)))
+    (->> (:tool_calls m) (keep :id) (map str) set)))
+
+(defn- result-id
+  "The `tool_call_id` this `tool` message answers, or nil."
+  [m]
+  (when (= "tool" (str (:role m)))
+    (some-> (:tool_call_id m) str)))
+
+(defn repair-pairing
+  "Drop the messages that a provider would REFUSE, and nothing else.
+
+  TWO DIRECTIONS, and both are a `400`:
+    * an assistant `tool_call` with no `tool` result — the model waits for an
+      answer that never arrives;
+    * a `tool` result with no `assistant` call before it — measured, a tight
+      `compact` produced `[system user user tool]`, whose `tool` result answers
+      `c7` and has no call before it.
+
+  DROP THE UNPAIRED HALF, NOT THE WHOLE RUN, and keep the order. A free filter
+  is right here and a boundary walk is not: the system message and the original
+  task are `user`-shaped and never pair, so a rule that looked for the first
+  clean index cut them off at a tight budget (measured: `[assistant tool
+  assistant tool]`, and `[assistant tool]` — the task gone). What must never go
+  is the HALF that is still needed: a call with no result is dropped (nothing
+  can arrive for it), and an orphan result is dropped (it answers a call that is
+  gone).
+
+  A `tool_calls` message goes WHOLE when its results are missing, never
+  partially: a message keeping three of four calls is a message with three
+  results and one broken promise. Results go one at a time, because each answers
+  its own id."
+  [msgs]
+  (let [msgs (vec msgs)
+        demanded (into #{} (mapcat #(or (call-ids %) []) msgs))
+        provided (into #{} (keep result-id msgs))
+        keep? (fn [m]
+                (if-let [rid (result-id m)]
+                  ;; a result needs its call
+                  (contains? demanded rid)
+                  ;; a call needs all of its results
+                  (let [ids (call-ids m)]
+                    (or (empty? ids) (every? provided ids)))))]
+    (vec (filter keep? msgs))))
+
+(defn- safe
+  "`repair-pairing` after any trim — the one place every cut goes through, so a
+  new trim cannot forget it."
+  [msgs]
+  (repair-pairing msgs))
+
 
 (defn compact
   "The ROUTINE shrink: elide the middle of the conversation when `msgs` exceeds
@@ -110,11 +236,38 @@
           ;; actually get under the limit is a trim that lies. Drop from the FRONT
           ;; of the tail until it fits, always keeping the most recent message
           ;; (the step in hand) — that is the one thing a model cannot do without.
-          fitting (loop [t tail]
-                    (let [c (compose t (+ elided (- (count tail) (count t))))]
+          ;;
+          ;; A CUT MUST LAND ON A BOUNDARY. Dropping one message at a time from
+          ;; the front passed straight THROUGH a call/result pair, so the tail
+          ;; began with a `tool` result whose `assistant` call had just gone —
+          ;; which the provider refuses. Repairing that afterwards was worse: it
+          ;; removed the unpaired message and, at a tight budget, the newest one
+          ;; with it (measured: `[system user user]` — the whole tail gone).
+          ;;
+          ;; So the tail is TRIMMED TO A START where nothing is outstanding: a
+          ;; `user` message, or an `assistant` message whose every call still has
+          ;; its result inside the tail. That is the only cut that cannot orphan
+          ;; anything, and it costs at most one extra message.
+          startable? (fn [t]
+                       (when (seq t)
+                         (let [ids (into #{} (keep result-id t))
+                               have (into #{} (keep result-id t))
+                               first-m (first t)]
+                           (if-let [_ (result-id first-m)]
+                             ;; a result cannot start a conversation
+                             false
+                             (let [calls (call-ids first-m)]
+                               (or (empty? calls) (every? have calls)))))))
+          cut (fn [t]
+                (loop [t (vec t)]
+                  (if (or (startable? t) (<= (count t) 1))
+                    t
+                    (recur (vec (rest t))))))
+          fitting (loop [t (cut tail)]
+                    (let [c (safe (compose t (+ elided (- (count tail) (count t)))))]
                       (if (or (<= (est-tokens c) (long budget)) (<= (count t) 1))
                         c
-                        (recur (vec (rest t))))))]
+                        (recur (cut (vec (rest t)))))))]
       fitting)))
 
 ;; --- distillation: the recovery shrink, after a REAL overflow ----------------
@@ -134,14 +287,34 @@
     :else (pr-str c)))
 
 (defn- clip
-  "Cut `s` to `max-chars` WITH a marker. A silent truncation reads as a complete
-  answer, which is how a model ends up asserting half a file."
+  "Cut `s` to `max-chars` CHARACTERS (code points), WITH a marker. A silent
+  truncation reads as a complete answer, which is how a model ends up asserting
+  half a file.
+
+  A CODE POINT IS NOT A `subs` INDEX. `subs` counts UTF-16 code units, so cutting
+  an emoji (or an astral-plane Han character) in two leaves a LONE SURROGATE in
+  the message — not text, with no UTF-8 encoding, which every encoder downstream
+  replaces with `?`. That is a corruption a round-trip read cannot detect: the
+  bytes come back, they are just `?`. Measured 2026-11-29 (the cut landed inside
+  an emoji and the result would not encode losslessly).
+
+  `max-chars` stays a CODE-UNIT budget — it was `(count s)` before this fix and it
+  still is, so what a message is CHARGED does not move. Only the cut moves: it
+  steps back off a surrogate pair, and the count of what was cut is in CODE
+  POINTS, the unit the marker names."
   [s max-chars]
-  (let [s (str s)]
-    (if (and (pos? (long (or max-chars 0))) (> (count s) (long max-chars)))
-      (str (subs s 0 (long max-chars))
-           "\n… truncated: " (- (count s) (long max-chars))
-           " more char(s) were cut to fit the model's context window")
+  (let [^String s (str s)
+        limit (long (or max-chars 0))
+        len (.length s)]
+    (if (and (pos? limit) (> len limit))
+      (let [n (if (and (Character/isHighSurrogate (.charAt s (dec limit)))
+                       (Character/isLowSurrogate (.charAt s limit)))
+                (dec limit)
+                limit)
+            cut (subs s 0 n)]
+        (str cut
+             "\n… truncated: " (.codePointCount s n len)
+             " more char(s) were cut to fit the model's context window"))
       s)))
 
 (defn- shrink-message
@@ -160,18 +333,50 @@
                           tc))
                       tcs))))))
 
+(defn- drop-tool-results
+  "Every `tool` message replaced by a ONE-LINE marker, keeping the pairing.
+
+  THE BIGGEST THING IN A CODING TURN IS THE TOOL OUTPUT, and almost none of it is
+  still needed: measured in one real session, 1114 tool results held 1.14 M chars
+  and the live working set (the last 12 messages) was 5 K — so 99.5% of that
+  payload was history nobody would read again. A `read_file` of a file that has
+  since been edited, or a `grep` whose hits were already used, is not context; it
+  is bulk.
+
+  NOT DELETED, MARKED. The `tool` message STAYS, with its `tool_call_id`, because
+  a provider rejects a `tool_calls` message whose results are missing — the same
+  400 as an orphan result. So the shape is preserved and only the payload goes,
+  which is also what stops the model believing it still has the file in front of it.
+  "
+  [m]
+  (if (= "tool" (str (:role m)))
+    (let [c (content-text (:content m))]
+      (assoc m :content (str "[this tool result was dropped to fit the context window"
+                            (when (seq c) (str " — it was " (count c) " char(s)"))
+                            "; re-run the call if you need it again]")))
+    m))
+
 (defn- build
   "The distilled conversation: system, the ORIGINAL task, a marker for what went,
-  then the last `keep-tail` messages with everything clipped."
+  then the last `keep-tail` messages with the tool output dropped and everything
+  else clipped.
+
+  TOOL RESULTS ARE DROPPED FIRST, before any clip: they are the bulk, and a clip
+  that leaves 4000 chars of a `read_file` still keeps 1000 tokens of history for
+  no benefit. The order is the whole point of the ladder being short."
   [msgs keep-tail max-chars]
   (let [[sys rest-msgs] (split-system msgs)
         head (first rest-msgs)
         tail (vec (take-last (max 1 (long keep-tail)) rest-msgs))
-        elided (- (count rest-msgs) (count tail) (if head 1 0))]
-    (vec (concat (when sys [(shrink-message sys max-chars)])
-                 (when head [(shrink-message head max-chars)])
-                 (when (pos? elided) [(marker elided "the model's context window")])
-                 (map #(shrink-message % max-chars) tail)))))
+        elided (- (count rest-msgs) (count tail) (if head 1 0))
+        ;; repair AFTER the cut: dropping the middle can split a call from its
+        ;; result, and a provider refuses that rather than trimming it
+        out (safe (vec (concat (when sys [(shrink-message sys max-chars)])
+                               (when head [(shrink-message head max-chars)])
+                               (when (pos? elided) [(marker elided "the model's context window")])
+                               (map #(shrink-message (drop-tool-results %) max-chars)
+                                    tail))))]
+    out))
 
 (def ^:private distillation-ladder
   "Progressively harsher (keep-tail, max-chars) pairs. A real overflow is EVIDENCE,
@@ -215,8 +420,23 @@
   "Statuses on which a body is worth reading for a context overflow. Everything
   else is somebody else's failure mode (a 401, an overloaded 503) and must not be
   called an overflow — mislabelling those would trade one wrong diagnosis for
-  another."
-  #{400 413 422})
+  another.
+
+  A 429 IS HERE, and only for the `(tokens)` case below. Measured 2026-11-27: a
+  turn with 239 completed steps was refused with `429 … Rate limit exceeded for
+  'deepseek/…' (tokens). Retry after 1 seconds.` — which is the provider saying
+  the request is too big for its tokens-per-minute bucket, i.e. exactly the
+  evidence the overflow recovery exists to act on, in a different spelling. It
+  used to be excluded, so nothing distilled, nothing was learned, and the turn
+  died with 239 steps of paid work."
+  #{400 413 422 429})
+
+(def ^:private token-rate-pattern
+  "A 429 names WHAT was limited. `(tokens)` is the prompt being too big for the
+  bucket, which is an overflow in the only sense that matters here. A rate limit
+  on `(requests)` is a request COUNT, and distilling the prompt for it would be
+  a wrong fix: the conversation is not the problem, the pace is."
+  #"(?i)\((?:tokens|tokens per minute|tpm)\)|per[- ]minute tokens?|tokens per minute")
 
 (def ^:private overflow-patterns
   "How providers SAY 'the prompt did not fit'. Every one of these has been seen in
@@ -232,7 +452,32 @@
    #"(?i)too many tokens"
    #"(?i)reduce the length"
    #"(?i)context size"
-   #"(?i)request exceeds"])
+   #"(?i)request exceeds"
+   ;; A RATE LIMIT THAT NAMES TOKENS. This is the verbatim body of the refusal
+   ;; this whole change exists for (measured 2026-11-27, from the session
+   ;; record) and it matched NOT ONE pattern above:
+   ;;
+   ;;   Rate limit exceeded for 'deepseek/deepseek-v4.1-flash-1017' (tokens).
+   ;;   Retry after 1 seconds.
+   ;;
+   ;; `parse-overflow` therefore returned nil, the loop's recovery branch never
+   ;; fired, and the turn died with 239 steps of paid work — the exact failure
+   ;; the `429` in `overflow-capable-statuses` was added to catch. The status
+   ;; and the token-rate pattern were both already right; the only thing missing
+   ;; was a phrase saying the prompt is too big, which is what this says in the
+   ;; provider's own spelling. Anchored on `(tokens)` so a `(requests)` limit
+   ;; still matches nothing — the pace is not the prompt, and shortening the
+   ;; conversation for it would be a wrong fix.
+   ;; The gap between the two anchors must NOT exclude `.`: the model name in
+   ;; the measured body is `deepseek-v4.1-flash-1017`, and a `[^.]` gap stopped
+   ;; at that dot and matched nothing (the first version of this pattern did
+   ;; exactly that, and the fixture caught it).
+   #"(?i)rate limit[^\n]{0,160}\(tokens\)"
+   ;; The SAME fact in the other two spellings `token-rate-pattern` already
+   ;; accepts — a tokens-per-minute bucket is the identical refusal, and leaving
+   ;; these out would classify one spelling as an overflow and not the other.
+   #"(?i)rate limit[^\n]{0,160}tokens? per minute"
+   #"(?i)rate limit[^\n]{0,160}\btpm\b"])
 
 (def ^:private limit-patterns
   "Where providers put the CEILING. First match wins, so the more specific shapes
@@ -272,10 +517,19 @@
   would replace one wrong diagnosis with another."
   [status text]
   (let [s (str text)
-        status (when (number? status) (long status))]
-    (when (and (contains? overflow-capable-statuses (long (or status 0)))
+        status (when (number? status) (long status))
+        status (long (or status 0))
+        ;; a 429 must name TOKENS. A `(requests)` limit distilling the prompt
+        ;; would be a wrong fix — the conversation is not the problem there.
+        rate-ok? (or (not= 429 status)
+                     (boolean (re-find token-rate-pattern s)))]
+    (when (and (contains? overflow-capable-statuses status)
+               rate-ok?
                (some #(re-find % s) overflow-patterns))
       {:overflow? true
-       :status (long status)
+       :status status
+       ;; A 429 NAMES NO CEILING, so `context-limit` is nil — and that is
+       ;; honest: `learn-from-overflow!` must not remember a window from a rate
+       ;; limit, because the rate limit says nothing about the window size.
        :context-limit (first-int limit-patterns s)
        :prompt-tokens (first-int prompt-patterns s)})))
