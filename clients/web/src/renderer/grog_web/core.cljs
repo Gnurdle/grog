@@ -661,6 +661,14 @@
     (let [db (-> db
                  (assoc :home-project (:project s)
                         :first-run? (boolean (:first-run? s))
+                        ;; THE BUILD, FOR THE WINDOW TITLE. It is the one thing
+                        ;; here that is not about a project. A session snapshot
+                        ;; carries `:version` too (`:open-ok` stores it), but
+                        ;; the title is painted at LAUNCH, before any tab
+                        ;; exists, so this is where the launch title gets it.
+                        ;; nil on an unstamped source tree, and `title-of` then
+                        ;; leaves the version OUT rather than printing "nil".
+                        :version (:version s)
                         :bootstrap-needed? (and (not (:bootstrap-dismissed? db))
                                                 (boolean (get-in s [:bootstrap :needed?])))
                         :bootstrap-configured? (boolean (get-in s [:bootstrap :configured?]))
@@ -672,7 +680,15 @@
         ;; RESTORE THE TABS, SELECT NONE. `:active` stays nil, so `shell` keeps
         ;; the splash up until the user pokes a tab; `:opened?` still goes true
         ;; (in `:restore-tabs`), which is what tells `shell` the spine is up.
-        {:db db, :dispatch [:restore-tabs (assoc saved :active nil)]}
+        ;;
+        ;; THE TITLE IS PUSHED HERE, not only from the tab events. It used to be
+        ;; retitled only when a tab was selected, so a LAUNCH — the one moment
+        ;; the window is called plain "grog", with no build number — was the one
+        ;; moment the title could not yet say which build it was. The version
+        ;; arrives with this same answer, so this is the first instant it CAN.
+        {:db db,
+         :dispatch-n [[:restore-tabs (assoc saved :active nil)]
+                      [:title-sync]]}
 
         ;; the landing is the whole point of a first run, and `shell` paints
         ;; `bootstrap-panel` for it; nothing is opened either way.
@@ -686,8 +702,12 @@
         ;; spine behind it. `:opened?` means "the spine answered", which is why
         ;; `:restore-tabs` sets it; this branch must set it too, or "no tabs" is
         ;; indistinguishable from "still booting". `shell` then paints the splash.
+        ;;
+        ;; BOTH EMPTY CASES PUSH THE TITLE, for the same reason as `saved`: the
+        ;; spine has just said which build it is, and the window is called plain
+        ;; "grog" until something carries it to the main process.
         :else
-        {:db (assoc db :opened? true)}))))
+        {:db (assoc db :opened? true), :dispatch [:title-sync]}))))
 
 ;; --- the conversation of a session this window was not holding ------------
 ;;
@@ -2013,7 +2033,8 @@
       (catch :default _ nil))))
 
 (defn- title-of
-  "The window title for `db`: `grog - <the focused tab's name>`.
+  "The window title for `db`: `grog 0.4.15 - <the focused tab's name>`, or just
+  `grog 0.4.15` when no tab is selected.
 
   Read from the DB and nothing else, deliberately. A subscription would have to
   come from a mounted component (`rf/subscribe` OUTSIDE a reactive context is
@@ -2021,15 +2042,22 @@
   concern — so this reads the same maps the tab strip reads, in one place, and
   the events below are the one list of things that can change it.
 
+  THE VERSION IS IN THE TITLE because the title bar is the OS chrome a user
+  looks at when asking which build they are running. The splash shows it too,
+  but the splash is gone the moment a tab is open. It comes from the spine's
+  `startup` answer (`:version`, stamped into the jar by scripts/build_dist.clj)
+  and is LEFT OUT when the spine carries no stamp: a source tree has no build
+  number, and `grog nil` in a title bar is worse than no number at all.
+
   THE NAME IS NOT `:project`. The tab label and the title are the same idea (see
   `tab-view`), so a conversation gets a real name the moment `/rename` exists,
   and the title follows it for free. Today both fall back to the project.
 
-  A TAB WITH NO NAME FALLS BACK TO PLAIN `grog`, never to `grog - `. A restored
-  (`:asleep?`) tab has no `:project` in the db — the name is on the spine's
-  `:session-list` row instead — so this prefers that, and only then gives up.
-  A trailing dash is a title that looks like a bug, which is worse than the
-  generic name it already had."
+  A TAB WITH NO NAME FALLS BACK TO `grog <version>`, never to `grog - `. A
+  restored (`:asleep?`) tab has no `:project` in the db — the name is on the
+  spine's `:session-list` row instead — so this prefers that, and only then
+  gives up. A trailing dash is a title that looks like a bug, which is worse
+  than the generic name it already had."
   [db]
   (let [id (:active db)
         sess (get-in db [:sessions id])
@@ -2037,8 +2065,12 @@
                (some-> (:project sess) str str/trim not-empty)
                (some->> (:session-list db)
                         (some #(when (= id (:id %)) %))
-                        :project str str/trim not-empty))]
-    (if nm (str "grog - " nm) "grog")))
+                        :project str str/trim not-empty))
+        ver (some-> (:version db) str str/trim not-empty)
+        ;; The spine's label already reads "grog 0.4.15" — the family name is
+        ;; part of it, so this is the whole prefix and the name follows a space.
+        app (str (or ver "grog") " ")]
+    (if nm (str app "- " nm) (str/trim app))))
 
 (rf/reg-event-fx :title-sync
   "Push the window title if it CHANGED. `:db` carries nothing, so this can be an

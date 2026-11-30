@@ -2162,20 +2162,21 @@
                (reset! titles [])
                (rf/dispatch-sync [:renderer-test/seed
                                   {:order ["t#1" "t#2"] :active "t#1"
+                                   :version "grog 0.4.15"
                                    :sessions {"t#1" {:id "t#1" :project "ouroboros" :input "" :attachments []}
                                               "t#2" {:id "t#2" :project "website" :input "" :attachments []}}}])
                (rf/dispatch-sync [:title-sync])
                (tick)))
       (.then (fn [_]
-               (check! "the title is `grog - <the tab's name>`"
-                       "grog - ouroboros" (last @titles))
+               (check! "the title is `grog <version> - <the tab's name>`"
+                       "grog 0.4.15 - ouroboros" (last @titles))
                ;; SWITCHING TABS MUST RETITLE. This is the whole point: one
                ;; window per conversation, and the OS chrome says which.
                (rf/dispatch-sync [:select-tab "t#2"])
                (tick)))
       (.then (fn [_]
                (check! "switching tabs retitles the window"
-                       "grog - website" (last @titles))
+                       "grog 0.4.15 - website" (last @titles))
                ;; AND IT IS IDEMPOTENT. `:title-sync` is dispatched from every
                ;; path that can change the active tab, so most of them change
                ;; nothing; a call per keystroke's status line would be a syscall
@@ -2193,30 +2194,69 @@
                (tick)))
       (.then (fn [_]
                (check! "closing the active tab retitles to the one that is left"
-                       "grog - ouroboros" (last @titles))
+                       "grog 0.4.15 - ouroboros" (last @titles))
                ;; A TAB WITH NO NAME IS PLAIN `grog`, never `grog - `. A restored
                ;; (`:asleep?`) tab has no `:project` in the db — its name is on
                ;; the spine's `:session-list` row — so the fallback has to work,
                ;; and a trailing dash is a title that reads as a bug.
                (rf/dispatch-sync [:renderer-test/seed
                                   {:order ["t#3"] :active "t#3"
+                                   :version "grog 0.4.15"
                                    :sessions {"t#3" {:id "t#3" :input "" :attachments []}}
                                    :session-list []}])
                (rf/dispatch-sync [:title-sync])
                (tick)))
       (.then (fn [_]
-               (check! "a tab with no name is plain `grog`, not `grog - `"
-                       "grog" (last @titles))
+               (check! "a tab with no name is `grog <version>`, not `grog - `"
+                       "grog 0.4.15" (last @titles))
                ;; …and the SPINE's row for that tab is where the name comes from
                (rf/dispatch-sync [:renderer-test/seed
                                   {:order ["t#4"] :active "t#4"
+                                   :version "grog 0.4.15"
                                    :sessions {"t#4" {:id "t#4" :input "" :attachments []}}
                                    :session-list [{:id "t#4" :project "hothouse"}]}])
                (rf/dispatch-sync [:title-sync])
                (tick)))
       (.then (fn [_]
                (check! "a restored tab takes its name from the spine's list"
-                       "grog - hothouse" (last @titles))))
+                       "grog 0.4.15 - hothouse" (last @titles))
+               ;; A SOURCE TREE HAS NO BUILD STAMP, so `:version` is nil — and
+               ;; `grog nil` in a title bar is worse than no number. The
+               ;; version is LEFT OUT rather than printed as "nil".
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order ["t#5"] :active "t#5"
+                                   :version nil
+                                   :sessions {"t#5" {:id "t#5" :project "hothouse" :input "" :attachments []}}
+                                   :session-list []}])
+               (rf/dispatch-sync [:title-sync])
+               (tick)))
+      (.then (fn [_]
+               (check! "an unstamped spine leaves the version OUT of the title"
+                       "grog - hothouse" (last @titles))
+               ;; …and with no tab either, the title is the bare name — not the
+               ;; "grog " a trailing space would have left behind.
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:order [] :active nil :version nil
+                                   :sessions {}}])
+               (rf/dispatch-sync [:title-sync])
+               (tick)))
+      (.then (fn [_]
+               (check! "no stamp and no tab is exactly `grog`"
+                       "grog" (last @titles))
+               ;; THE LAUNCH IS THE CASE THIS EXISTS FOR. `:startup-ok` is what
+               ;; carries the spine's version, and it must PUSH the title before
+               ;; any tab is open — a launch used to read plain "grog" until the
+               ;; user poked a tab, which is the one moment the question "which
+               ;; build is this?" is being asked. No saved tabs (the stub's
+               ;; localStorage has none), so this takes the empty branch.
+               (rf/dispatch-sync [:renderer-test/seed {:order [] :active nil
+                                                       :sessions {} :version nil}])
+               (rf/dispatch-sync [:startup-ok {:project "ouroboros"
+                                               :version "grog 0.4.15"}])
+               (settle)))
+      (.then (fn [_]
+               (check! "the launch sets the title with NO tab open"
+                       "grog 0.4.15" (last @titles))))
 
       (.then (fn [_]
                (println)

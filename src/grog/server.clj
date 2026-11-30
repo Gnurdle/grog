@@ -193,7 +193,13 @@
   and java-keyring (com.github.javakeyring, JNA -> OS secret service).
 
   Exposed as the `debug/jni` method so a freshly built (native) image can prove
-  its JNI works instead of failing at first real use. JSON-serialisable map."
+  its JNI works instead of failing at first real use. JSON-serialisable map.
+
+  The sqlite check earns its place even though the store is no longer SQLite:
+  the ONE thing that still reads a legacy `mem.db` is the migration
+  (`grog.kv-store/legacy-rows`), and a native image whose JNI is broken would
+  fail there — where it matters most, on the one upgrade that cannot be
+  retried from a clean state."
   []
   {:sqlite
    (try
@@ -645,6 +651,18 @@
               ;; fresh install this seeds the getting-started project.
               "startup" (merge (bootstrap/startup-info)
                                {:bootstrap (bootstrap-info)
+                                ;; WHICH BUILD THIS IS, for the window title.
+                                ;; A session snapshot carries `:version`, but the
+                                ;; title is painted at LAUNCH — before any tab is
+                                ;; open, and so before there is a snapshot to
+                                ;; read it from. Without it here the title read
+                                ;; plain "grog" until the first tab was poked,
+                                ;; which is exactly the window a user looks at
+                                ;; when asking "which build is this?". nil when
+                                ;; the running spine carries no build stamp (a
+                                ;; source tree), and the renderer then shows
+                                ;; nothing rather than guessing one.
+                                :version (version/label)
                                 ;; the handshake's answer, in the payload as well
                                 ;; as on the frame: a client that got this far is
                                 ;; compatible, but it can also SEE the number it
