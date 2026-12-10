@@ -247,6 +247,28 @@ jobs:
       - name: A backgrounded tab keeps its conversation and its work
         run: clojure -M scripts/background-tab-test.clj
 
+      # THE SPINE STANDS ALONE — the property this repo's architecture rests on,
+      # and until now pinned only by a test nobody ran. It starts a daemon with NO
+      # GUI anywhere, discovers it the way a client must (rendezvous file, not a
+      # guessed port), creates and parks a session, KILLS that client (the
+      # window-closing case), then attaches a SECOND client and resumes the same
+      # session. It also asserts the posture that makes a standing spine safe:
+      # loopback bind, a minted token, and a token-less TCP request REFUSED.
+      # Hermetic — own config home, own runtime dir, ephemeral port.
+      - name: The spine stands alone — no GUI owns a session
+        run: clojure -M scripts/spine-standalone-test.clj
+
+      # …AND THE SECRET BOTH SIDES CAN KNOW. GROG_SERVER_TOKEN must be HONOURED by
+      # the spine, not merely presented by the client: for a long time the client
+      # read it and nothing on the server side did, so a widened bind was
+      # unreachable from another machine (the token was minted per start and
+      # published only to a 0600 file on the far box). Proves the override works,
+      # that a wrong and an absent token are both refused, that the refusal does
+      # not leak the secret, and that with the variable unset a fresh token is
+      # STILL minted — the safe default must not silently become a fixed one.
+      - name: GROG_SERVER_TOKEN is honoured, and unset still mints
+        run: clojure -M scripts/grog-server-token-test.clj
+
       # THE VERSION BUMP in the release job, without a build. It must bump ONLY
       # after a successful build (a number consumed by a failed build is skipped
       # silently forever) and only the PATCH per commit (the minor is a release
