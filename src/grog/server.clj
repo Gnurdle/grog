@@ -161,6 +161,9 @@
             [grog.config :as config]
             [grog.auto-park :as auto-park]
             [grog.endpoint :as endpoint]
+            ;; The fan-out lives in its own namespace so a transport is a
+            ;; REGISTRATION rather than a signature change. Re-exported below.
+            [grog.hub :as hub]
             [grog.registry :as registry]
             [grog.docs :as docs]
             [grog.mcp-http :as mcp-http]
@@ -254,24 +257,40 @@
 
 ;; --- connection hub --------------------------------------------------------
 ;;
-;; One hub per server process. Every attached transport (stdio writer, or one
-;; writer per socket connection) registers here. Notifications broadcast to
-;; all of them; request responses are written straight back to their origin.
+;; One hub per server process. Every attached transport (stdio writer, one writer
+;; per socket connection, and the web client's SSE bridge) registers here.
+;; Notifications broadcast to all of them; request responses are written straight
+;; back to their origin.
+;;
+;; THE HUB LIVES IN `grog.hub`, NOT HERE. It used to be a private function in this
+;; namespace, which meant `broadcast!` had to be threaded as an argument through
+;; every call level that emits a notification — and that adding a transport meant
+;; changing every one of those signatures. `grog.hub` makes a transport a
+;; REGISTRATION instead.
+;;
+;; Re-exported under the same names so the existing call sites and the web layer's
+;; var-derefs (`@#'grog.server/make-hub`) keep working. The var-deref is
+;; deliberate: `grog.web` reaches the hub through THIS namespace rather than
+;; requiring `grog.hub` directly, so there is one place the hub is named.
 
-(defn- make-hub
-  "Returns {:add! :remove! :broadcast!}. Writers are compared by identity, so
-  each connection is distinct even if two share a writer class."
+(def make-hub
+  "A fresh fan-out hub. See `grog.hub/make-hub`."
+  hub/make-hub)
+
+(defn conn-token!
+  "The token THIS connection must present, or nil when the transport is already
+  authenticated by its own means.
+
+  WHY IT IS PUBLIC. `handle-request` reads `*conn-token*`, and a dynamic var can
+  only be bound by code that can SEE it. The web layer serves the same spine and
+  has to bind it per request, or the var stays nil and `auth-error` returns nil —
+  which admits EVERY request. That is not a hypothetical: it was the actual state
+  of `grog.web` until this var was exported, and it made the token argument
+  decorative."
   []
-  (let [!conns (atom #{})]
-    {:add!       (fn [w] (swap! !conns conj w) w)
-     :remove!    (fn [w] (swap! !conns disj w))
-     :broadcast! (fn [method params]
-                   (doseq [w @!conns]
-                     (try (notify! w method params)
-                          (catch Throwable _ nil))))}))
+  (endpoint/static-token))
 
 ;; --- console publisher -----------------------------------------------------
-
 (def ^:private ^Class char-array-class
   "Class of a primitive char array - `write(char[])` is the third one-arg
   overload a Writer proxy cannot tell apart from the others."
@@ -416,6 +435,36 @@
     (wire-forwarder! broadcast! questions id)
     (client/session id)))
 
+(defn- session-reply
+  "The snapshot a client gets for a session it ASKED FOR — from `open` and from
+  `resume` alike, which is the point: they are one answer on the wire.
+
+  WHY IT IS ONE FUNCTION. `open` and `resume` returned different shapes for the
+  same session, and the renderer had already been bitten by that once: `resume`
+  was given `:messages-count` (deliberately — the tab's replay gate needs it)
+  and `open` was not. So `open` on a project whose session was already awake
+  returned no count, the gate said there was nothing to paint, and `history`
+  was never asked for — a blank tab over a full conversation. Measured:
+  `open` on a live session → `messages-count: nil`, `history` → 4054 messages.
+
+  `:messages-count` comes from the RECORD, not from `client/session`: that is a
+  live snapshot (`chat/snapshot`) with no message list. The no-record case is
+  left out rather than reported as zero — nought and unknown are different
+  claims, and only the second should be silent."
+  [sid]
+  ;; THE RECORD SUPPLIES THE COUNT, and the LIVE conversation is the fallback.
+  ;; A session in the middle of its FIRST turn has messages in memory and no
+  ;; record yet — the record is written at a turn's end — so a count taken from
+  ;; disk alone would call that conversation empty and the tab would open blank.
+  ;; `history` is that same in-memory list for a live session (`!messages`),
+  ;; and the record for a parked one, so the fallback costs nothing worth
+  ;; counting: nothing here is fetched.
+  (let [n (try (if-let [rec (session-store/find-record sid)]
+                 (count (:messages rec))
+                 (count (client/history sid)))
+               (catch Throwable _ nil))]
+    (merge (client/session sid) (when (number? n) {:messages-count n}))))
+
 (defn- revive!
   "Bring an auto-parked session back, because a client just used it.
 
@@ -545,11 +594,63 @@
      ;; see grog.mcps (no secret-store probes on this path).
      :mcps (mcps/available)}))
 
+(defn- open-reply!
+  "The snapshot `open` answers with: the session's own, plus everything a client
+  needs to draw a window around it.
+
+  `snap` is already wired for events — `session-by-project` returns a LIVE
+  session (which `open-session!` wired when it made it) and `open-session!`
+  wires the one it opens, so nothing here may skip that."
+  [broadcast! questions project]
+  (let [snap (or (session-by-project project)
+                 (open-session! broadcast! questions {:project project}))]
+    ;; Remember the SELECTED project as last-used — the deterministic signal
+    ;; that survives a relaunch (and a crash). An explicit close refines it via
+    ;; `disconnect-fn!`; a shutdown does not (see the guard).
+    (when-let [p (some-> (:project snap) str str/trim not-empty)]
+      (projects/write-last-used! p))
+    ;; Onboarding is tied to the getting-started project: opening any OTHER
+    ;; project ends it for this launch (so a user who moves on, or a returning
+    ;; daemon, is not dragged back to the landing). Do this BEFORE
+    ;; `bootstrap-info`, so this snapshot reflects the decision.
+    (bootstrap/note-opened-project! (:project snap))
+    ;; banner = the startup snark line; the renderer seeds it as the first
+    ;; transcript line. :version rides along so every client can show which
+    ;; build it is talking to (nil when the running spine carries no build
+    ;; stamp).
+    (merge (session-reply (:id snap))
+           snap
+           {:banner (soul/startup-snark-line)
+            :version (version/label)
+            ;; the model picker's state: transport, model, provider, sources,
+            ;; recents. `:model-slots` is kept as a key so an older client
+            ;; still finds it.
+            :model-slots {:big (models/slot-info :big)
+                          :small (models/slot-info :small)}
+            :model-info (models/slot-info nil)
+            :model-sources (models/model-sources)
+            :recents (try (config/recents) (catch Throwable _ []))
+            ;; whether an LLM is actually reachable (else the client shows the
+            ;; Job 1 onboarding page) + where the docs are.
+            :bootstrap (bootstrap-info)})))
+
 (def ^:dynamic *conn-token*
   "The token THIS connection must present, or nil when the transport is already
   authenticated by its own means (a Unix socket: mode 0600, owner-only). Bound
   by the accept loop, so the check lives in `handle-request` and every method —
-  present and future — is covered by construction."
+  present and future — is covered by construction.
+
+  `grog.web` binds this per request, from outside this namespace, because it
+  serves the same spine over HTTP. Without that binding the var stays nil,
+  `auth-error` sees no required token, and EVERY request is admitted — which
+  would make the web server's token argument decorative and an open port an open
+  door. THAT IS NOT HYPOTHETICAL: it was the actual state of `grog.web` until the
+  binding was added, and it was found by testing an unauthenticated
+  session.list. `conn-token!` is the accessor for the same value.
+
+  (There is no `^:export` in Clojure — a dynamic var is already visible to any
+  namespace that can `resolve` it. The binding has to happen in the code that
+  HANDLES the request, which is why `grog.web` does it rather than a caller.)"
   nil)
 
 (defn- auth-error
@@ -611,39 +712,7 @@
       (ensure-live! broadcast! questions method params)
       (let [result
             (case method
-              "open" (let [snap (or (session-by-project (:project params))
-                                    (open-session! broadcast! questions params))]
-                       ;; Remember the SELECTED project as last-used — the
-                       ;; deterministic signal that survives a relaunch (and a
-                       ;; crash). An explicit close refines it via
-                       ;; `disconnect-fn!`; a shutdown does not (see the guard).
-                       (when-let [p (some-> (:project snap) str str/trim not-empty)]
-                         (projects/write-last-used! p))
-                       ;; Onboarding is tied to the getting-started project:
-                       ;; opening any OTHER project ends it for this launch (so a
-                       ;; user who moves on, or a returning daemon, is not dragged
-                       ;; back to the landing). Do this BEFORE `bootstrap-info`, so
-                       ;; this snapshot reflects the decision.
-                       (bootstrap/note-opened-project! (:project snap))
-                       ;; banner = the startup snark line; the renderer seeds
-                       ;; it as the first transcript line. :version rides along
-                       ;; so every client can show which build it is talking to
-                       ;; (nil when the running spine carries no build stamp).
-                       (assoc snap
-                              :banner (soul/startup-snark-line)
-                              :version (version/label)
-                              ;; the model picker's state: transport, model,
-                              ;; provider, sources, recents. `:model-slots` is
-                              ;; kept as a key so an older client still finds it.
-                              :model-slots {:big (models/slot-info :big)
-                                            :small (models/slot-info :small)}
-                              :model-info (models/slot-info nil)
-                              :model-sources (models/model-sources)
-                              :recents (try (config/recents) (catch Throwable _ []))
-                              ;; whether an LLM is actually reachable (else the
-                              ;; client shows the Job 1 onboarding page) + where
-                              ;; the docs are.
-                              :bootstrap (bootstrap-info)))
+              "open" (open-reply! broadcast! questions (:project params))
               ;; Which project the client should OPEN at launch, resolved by the
               ;; spine (so no client hard-codes a project name — the renderer
               ;; used to open a literal "grog", which is the developer's own
@@ -674,54 +743,31 @@
               ;; close was the only option and it quietly destroyed.
               "close" (do (client/close! (:id params)) nil)
               "destroy" (do (client/destroy! (:id params)) nil)
+              ;; RESUME and OPEN ARE ONE ANSWER — `session-reply` — plus the
+              ;; two facts only a resume has: whether it LOADED the record
+              ;; (`:resumed?`) or found it already awake (`:reused?`), and, when
+              ;; it did load it, an event forwarder. A resumed session is a NEW
+              ;; in-memory session built from the record, so it has no forwarder
+              ;; and its output would go nowhere: a restored tab that is
+              ;; connected, promptable, and MUTE. Wiring is guarded on the
+              ;; resume having actually happened, because a re-resume of a live
+              ;; session adds a second identical forwarder for nothing.
               "resume" (let [r (client/resume! (:id params))]
-                         ;; `resume` loads a saved record back into memory; the
-                         ;; caller needs the same shape `open` returns, plus the
-                         ;; snapshot fields the shadow state is built from.
-                         ;;
-                         ;; `:messages-count` IS PART OF THAT SHAPE, and it was
-                         ;; missing — which is why a restored session came back to
-                         ;; a BLANK tab with its conversation sitting on disk. The
-                         ;; renderer's ONLY signal for "this tab has history to
-                         ;; paint" is `(:resumed? snap)` AND a non-zero
-                         ;; `:messages-count`, and a resumed session reported no
-                         ;; count at all, so the gate could never pass and
-                         ;; `history` was never asked for.
-                         ;;
-                         ;; `client/session` cannot supply it: that is a LIVE
-                         ;; snapshot (`chat/snapshot`), which has no message list.
-                         ;; The record on disk does, so count it here. The
-                         ;; no-record case is left alone rather than reported as
-                         ;; zero — 0 and "unknown" are different claims, and only
-                         ;; the second should be silent.
-                         (let [n (try (count (:messages (session-store/find-record (:id r))))
-                                      (catch Throwable _ nil))]
-                           ;; AND WIRE IT. A resumed session is a NEW in-memory
-                           ;; session built from the record, so it has no event
-                           ;; forwarder: without this its output goes nowhere and
-                           ;; the restored tab is mute. Wiring is idempotent-ish
-                           ;; per session (a re-resume of a LIVE session returns
-                           ;; early — see `resume` in the adapter — but wiring
-                           ;; again only adds a second identical forwarder, so it
-                           ;; is guarded on the resume having actually happened).
-                           (when (:resumed? r)
-                             (wire-forwarder! broadcast! questions (:id r)))
-                           (merge (client/session (:id r))
-                                  {:id (:id r) :project (:project r)
-                                   ;; `:resumed?` means "LOADED from disk"; a
-                                   ;; session that was already awake comes back
-                                   ;; `:reused?` instead, and WITHOUT this key a
-                                   ;; client could not tell the two apart — both
-                                   ;; shapes reported `:resumed? nil`, so
-                                   ;; "already awake" looked identical to
-                                   ;; "nothing happened". The renderer needs the
-                                   ;; difference: it fetches `history` only for a
-                                   ;; real load, and a live session already has
-                                   ;; its transcript.
-                                   :resumed? (:resumed? r)
-                                   :reused? (boolean (:reused? r))}
-                                  (when (number? n) {:messages-count n})
-                                  {:version (version/label)})))
+                         (when (:resumed? r)
+                           (wire-forwarder! broadcast! questions (:id r)))
+                         ;; `r` IS NOT MERGED IN. It carries `:state` — the
+                         ;; LIVE `grog.chat` state map, whose values are
+                         ;; atoms — and a merge put them on the wire, where
+                         ;; `JSON` encoding threw and the client got no answer
+                         ;; at all. The wire fields come from
+                         ;; `session-reply`; from `r` come only the two
+                         ;; booleans and the id, which is everything the
+                         ;; answer needs and nothing that cannot travel.
+                         (merge (session-reply (:id r))
+                                {:id (:id r) :project (:project r)
+                                 :resumed? (boolean (:resumed? r))
+                                 :reused? (boolean (:reused? r))
+                                 :version (version/label)}))
               "park" (client/park! (:id params))
               "history" (client/history (:id params))
               ;; WATCH / UNWATCH: a client saying which session it is looking at.
@@ -1201,7 +1247,12 @@
                              (System/exit 2))
                          (do (log! "[grog-server] unix socket skipped:" (.getMessage e))
                              nil)))))
-        token (endpoint/random-token)
+        ;; A token the OPERATOR chose, or a fresh one per start. See
+        ;; `endpoint/static-token` for why the env var exists and why it is not
+        ;; the default: the client has always been able to PRESENT a token, and
+        ;; until now the spine could not be told to accept a known one, which
+        ;; made a widened bind unreachable from any other machine.
+        !token (atom (or (endpoint/static-token) (endpoint/random-token)))
         ;; THE BOUND PORT, not the requested one: `port 0` asks the OS for any
         ;; free port, and publishing the 0 we asked for instead of the one we got
         ;; makes the rendezvous file a lie a client cannot recover from. An atom
@@ -1225,6 +1276,20 @@
     (when (or unix-ssc tcp-ssc)
       (log! "[grog-server] endpoint:" (endpoint/whereami (when unix-ssc socket-path)
                                                          (boolean tcp-ssc))))
+    ;; Say WHICH KIND of token this spine is running with. "Why can my client
+    ;; not authenticate?" is otherwise undiagnosable from outside: the refusal
+    ;; deliberately does not leak the secret, and whether the secret was MINTED
+    ;; or SUPPLIED changes how you go and get it.
+    (when tcp-ssc
+      (let [fixed? (endpoint/static-token)]
+        (if fixed?
+          (do
+            (log! "[grog-server] token: operator-supplied (GROG_SERVER_TOKEN)")
+            (when-not (endpoint/loopback? host)
+              (log! "[grog-server] WARNING: a FIXED token on a NON-loopback bind (" host
+                    ") - the secret outlives this process and there is no TLS. "
+                    "Prefer SSH port-forwarding; see doc/session-persistence.md 6.4.5")))
+          (log! "[grog-server] token: minted at startup, published in the rendezvous file"))))
     ;; WHAT THIS SPINE IS, for a BANK: a name, a role, and what it can carry.
     ;; Read from the environment so a launcher (or systemd unit template) can
     ;; stand up N workers with no code change; all optional.
@@ -1243,7 +1308,7 @@
          {:socket (when unix-ssc socket-path)
           :host (when tcp-ssc host)
           :port (when tcp-ssc @!port)
-          :token token
+          :token @!token
           :name name
           :role role
           :labels labels
@@ -1257,7 +1322,7 @@
          {:socket (when unix-ssc socket-path)
           :host (when tcp-ssc host)
           :port (when tcp-ssc @!port)
-          :token token
+          :token @!token
           :role role
           :labels labels
           :max-sessions max-sessions
@@ -1305,13 +1370,13 @@
         unix-ssc
         (do
           (when tcp-ssc
-            (doto (Thread. #(serve-socket! tcp-ssc hub questions token))
+            (doto (Thread. #(serve-socket! tcp-ssc hub questions @!token))
               (.setDaemon true)
               (.start)))
           (serve-socket! unix-ssc hub questions nil))   ; filesystem-authenticated
 
         tcp-ssc
-        (serve-socket! tcp-ssc hub questions token)
+        (serve-socket! tcp-ssc hub questions @!token)
 
         :else
         (do (log! "[grog-server] FATAL: daemon mode with no listener bound (unix and tcp both skipped)")
@@ -1320,7 +1385,7 @@
       :else
       (do
         (when tcp-ssc
-          (doto (Thread. #(serve-socket! tcp-ssc hub questions token))
+          (doto (Thread. #(serve-socket! tcp-ssc hub questions @!token))
             (.setDaemon true)
             (.start)))
         (when unix-ssc
