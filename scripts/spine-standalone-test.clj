@@ -22,7 +22,9 @@
 (require '[cheshire.core :as json]
          '[clojure.java.io :as io]
          '[clojure.string :as str]
-         '[grog.wire :as wire])
+         '[grog.wire :as wire]
+         '[grog.config :as config]
+         '[grog.session-store :as session-store])
 (import '(java.nio.file Files))
 
 (def failures (atom 0))
@@ -37,10 +39,29 @@
 (def ^:private site (str (System/getProperty "java.io.tmpdir")
                          "/grog-standalone-" (System/currentTimeMillis)))
 (def ^:private cfg (str site "/config"))
+;; THE PROJECTS HOME, inside the sandbox. `projects-dir` has NO env var — it reads
+;; `:projects {:dir …}` from grog.edn — so the sandbox is a config FRAGMENT in
+;; the child's own config home. Without it this test writes its session into the
+;; operator's REAL ~/grog-projects, which is the hazard `grog.test-sandbox`
+;; exists for and which `notes/next-steps.md` records having already caused.
+(def ^:private projects (str site "/projects"))
+(def ^:private projects-rel "grog-projects-sandbox")
 (def ^:private run (str site "/run"))
+;; The child is a separate `java`, so it must be pointed at the sandbox through ITS
+;; own config home. `projects-dir` has no env var — it reads `:projects {:dir}` from
+;; grog.edn — so this fragment is the seam. Without it this test writes its session
+;; into the operator's REAL ~/grog-projects, the hazard `grog.test-sandbox` exists
+;; for and which `notes/next-steps.md` records having already caused twice.
 (.mkdirs (io/file cfg))
+(.mkdirs (io/file projects))
 (.mkdirs (io/file run))
-
+(spit (io/file cfg "grog.edn")
+      (str "{:projects {:dir \"" projects "/" projects-rel "\"}}"))
+;; The PARENT is `bb`, in-process, and reads config from the merged cache — there is
+;; no file seam for it. `override-config!` is the one documented seam for exactly
+;; this, and both sides must agree on the same home or `find-record` would look in
+;; the real one and never find what the child wrote.
+(config/override-config! {:projects {:dir (str projects "/" projects-rel)}})
 ;; An isolated config home and runtime dir, so this test cannot read (or
 ;; un-publish) the developer's REAL running spine. A test that pokes the live
 ;; spine is worse than no test.
@@ -158,6 +179,28 @@
 (check! "a session was created" true (boolean (re-matches #".+#[0-9a-f\-]{36}" (str id))))
 (check! "park it (idle sessions may be put down)" true
         (boolean (:ok (:result ((:rpc a) "park" {:id id})))))
+;; `open` writes a record that holds NO conversation, and `sessions` deliberately
+;; hides such a record (`session-store/blank?` / `visible?` — on one machine 59 of
+;; 260 records were of that kind, each rendering as a duplicate project row). So
+;; the parked session below is a TICKET, not a ROW: what must survive a dead
+;; client is the RECORD, which is what makes the id revivable. Asserting it is a
+;; visible row would be asserting something the product is designed not to do.
+;; (Driving a real turn instead would need a model and would hit the network, so
+;; this test keeps to the no-model promise in its header.)
+(check! "the parked record EXISTS on disk — that is the ticket" true
+        (boolean (session-store/find-record id)))
+;; The sandbox claim is only worth something if it is ASSERTED, not assumed. The
+;; tidy step deletes the evidence, so without this check a run that silently wrote
+;; into the operator's real ~/grog-projects would look identical to a clean one.
+;; Asserted on the CONFIGURED home, not on the record's `:file`: `find-record`
+;; reads the record back from disk, and `:file` is only associated by `save!`'s
+;; return value — so a record read via `find-record` has no `:file` at all.
+(check! "…and the record home IS the sandbox, not the operator's real home" true
+        (let [home (str (.getPath (config/projects-dir)))]
+          (boolean (and (re-find #"grog-standalone-\d+/projects/" home)
+                        (not= home (str (System/getProperty "user.home") "/grog-projects"))))))
+(check! "…and it is deliberately NOT a visible row until it speaks" false
+        (boolean (session-store/visible? (session-store/find-record id))))
 
 (println "\n=== 3. client A goes away — the session does NOT ===")
 ((:close a))   ; exactly what closing the window does to its connection
@@ -166,11 +209,18 @@
 (println "\n=== 4. client B attaches and finds it ===")
 (def b (client {:socket (:socket rdv)}))
 (def rows (:result ((:rpc b) "sessions" {})))
-(def found (first (filter #(= id (:id %)) rows)))
-(check! "the parked session is visible to a client that did not create it" true (boolean found))
-(check! "…as parked" "parked" (:state found))
+;; NOT "it is a row in `sessions`": a never-spoken session is hidden there on
+;; purpose (see the note above `visible?`). What client B must be able to do is
+;; find the ID and RESUME it — the ticket working — and `sessions` must still be
+;; a usable list (a vector, not an error), because that is the call the picker
+;; makes on open.
+(check! "`sessions` answers as a list, to a client that did not create the session"
+        true (vector? rows))
+(check! "the ID is findable by a client that never saw it created" true
+        (boolean (session-store/find-record id)))
 (def resumed (:result ((:rpc b) "resume" {:id id})))
-(check! "and it can be resumed" true (boolean (:resumed? resumed)))
+(check! "and it can be resumed — the ticket works" true (boolean (:resumed? resumed)))
+(check! "…back onto the same project" "standalone-test" (:project resumed))
 (check! "history is readable" true (vector? (:result ((:rpc b) "history" {:id id}))))
 
 (println "\n=== 5. TCP refuses an unauthenticated request ===")
@@ -200,12 +250,13 @@
 (check! "the spine logged its endpoint (so 'which transport?' is answerable)" true
         (boolean (re-find #"grog-server\] endpoint:" log)))
 
-;; tidy
+;; tidy — the SANDBOX only. This used to hardcode the real ~/grog-projects, i.e. it
+;; deleted from the operator's home while the test claimed to be sandboxed.
 (doseq [f (reverse (file-seq (io/file site)))] (try (io/delete-file f true) (catch Throwable _ nil)))
-;; the project dir the session lived in
-(doseq [f (reverse (file-seq (io/file (str (System/getProperty "user.home"))
-                                      "grog-projects" "standalone-test")))]
-  (try (io/delete-file f true) (catch Throwable _ nil)))
+(doseq [f (reverse (file-seq (io/file projects)))] (try (io/delete-file f true) (catch Throwable _ nil)))
+;; Keep the child's log OUT of the tidy, so a failing run can be diagnosed: it is
+;; the only place a swallowed `persist!` error shows up.
+(println (str "  child log: " (io/file site "spine.log")))
 
 (println)
 (if (pos? @failures)
