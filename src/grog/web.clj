@@ -53,6 +53,19 @@
 (def ^:private make-hub @#'grog.server/make-hub)
 (def ^:private handle-request @#'grog.server/handle-request)
 
+;; THE AUTH GATE. `handle-request` reads `grog.server/*conn-token*` to decide
+;; whether a request proved it may talk to us, and a dynamic var can only be
+;; bound by code that can SEE it. Reaching it by var-deref keeps `grog.server`
+;; free of any `^:export` widening for HTTP's benefit — the same trick as the two
+;; seams above.
+;;
+;; THIS BINDING IS LOAD-BEARING, NOT CEREMONY. Without it the var stays nil,
+;; `auth-error` sees no required token, and EVERY request is admitted: the token
+;; argument would be decorative and an open port would be an open door. That was
+;; the actual state of this namespace until the binding was added, and it was
+;; found by testing an unauthenticated `session.list`.
+(def ^:private conn-token-var @#'grog.server/*conn-token*)
+
 ;; --- content types ----------------------------------------------------------
 
 (def ^:private mime
@@ -85,7 +98,7 @@
 
 (defn- send-file! [^HttpExchange ex ^java.io.File f]
   (with-open [in (io/input-stream f)
-              out (.ResponseBody ex)]
+              out (.getResponseBody ex)]
     (.sendResponseHeaders ex 200 (.length f))
     (io/copy in out)))
 
@@ -140,7 +153,7 @@
           ;; no-store: the injected page must not come back stale after a rebuild
           (.getResponseHeader ex "Cache-Control" "no-store")
           (.sendResponseHeaders ex 200 (alength bytes))
-          (with-open [o (.ResponseBody ex)] (.write o bytes)))))))
+          (with-open [o (.getResponseBody ex)] (.write o bytes)))))))
 
 (defn- serve-static! [^HttpExchange ex root rel]
   (let [f (when (safe-child? root rel) (io/file root rel))]
@@ -165,7 +178,7 @@
   as they do for the stdio and socket writers, so the spine needs no knowledge
   that HTTP exists."
   [^HttpExchange ex]
-  (let [out (.ResponseBody ex)
+  (let [out (.getResponseBody ex)
         pw (PrintWriter. (BufferedWriter.
                           (OutputStreamWriter. out StandardCharsets/UTF_8)))]
     ;; No buffering, or the browser sees nothing until the buffer fills — which
@@ -208,13 +221,13 @@
           ;; as a JSON-RPC error body rather than a bare status.
           (do (.getResponseHeader ex "Content-Type" "application/json")
               (.sendResponseHeaders ex 400 20)
-              (with-open [o (.ResponseBody ex)]
+              (with-open [o (.getResponseBody ex)]
                 (.write o (.getBytes "{\"error\":\"bad frame\"}" StandardCharsets/UTF_8))))
           (let [send! (fn [obj]
                         (let [s (json/generate-string obj)]
                           (.getResponseHeader ex "Content-Type" "application/json")
                           (.sendResponseHeaders ex 200 (.length s))
-                          (with-open [o (.ResponseBody ex)]
+                          (with-open [o (.getResponseBody ex)]
                             (.write ^java.io.OutputStream o
                                     (.getBytes ^String s StandardCharsets/UTF_8)))))]
             ;; THE SPINE DECIDES AUTH AND WIRE VERSION. This layer passes the
@@ -228,7 +241,7 @@
             ;; argument would be decorative and an open port would be an open door.
             ;; Verified: with the binding removed, an unauthenticated session.list
             ;; returns real session ids.
-            (binding [grog.server/*conn-token* token]
+            (binding [conn-token-var token]
               (handle-request send! (:broadcast! hub) questions frame))))))))
 
 (defn start!
