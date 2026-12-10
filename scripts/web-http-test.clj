@@ -1,11 +1,17 @@
 ;; Proof that the web client reaches the spine over HTTP, and that the auth gate
 ;; actually gates. Run: clojure -M scripts/web-http-test.clj
 ;;
-;; This is the test that found the hole: an unauthenticated request was ADMITTED,
-;; because grog.web never bound grog.server/*conn-token* and so auth-error saw no
-;; required token. Every check here is a real HTTP request against a real server.
+;; THIS TEST FOUND TWO REAL BUGS, both by failing rather than by reading:
+;;   * grog.web never bound grog.server/*conn-token*, so auth-error saw no required
+;;     token and ADMITTED every request;
+;;   * (.RequestBody ex) and (.ResponseBody ex) are METHODS, not fields — the
+;;     field-style form resolved to nil, so bodies never arrived and responses went
+;;     out empty. The client saw a connection reset, which looked like networking.
+;;
+;; Every check here is a real HTTP request against a real server.
 (require '[clojure.string :as str]
-         '[grog.web :as web])
+         '[grog.web :as web]
+         '[grog.wire :as wire])
 
 (def failures (atom 0))
 (defn check [label ok]
@@ -13,7 +19,7 @@
   (when-not ok (swap! failures inc)))
 
 (defn- rpc!
-  "A real HTTP POST to /rpc. `frame` is the raw JSON body. Returns [status body]."
+  "A real HTTP POST to /rpc. Returns [status body]."
   [url frame]
   (let [c (java.net.http.HttpClient/newHttpClient)
         rb (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))]
@@ -23,63 +29,74 @@
           ^java.net.http.HttpResponse r r]
       [(.statusCode r) (.body r)])))
 
-(defn- get!
-  [url]
+(defn- get! [url]
   (let [c (java.net.http.HttpClient/newHttpClient)
         r (.send c (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
                  java.net.http.HttpResponse$BodyHandlers/ofString)
         ^java.net.http.HttpResponse r r]
     [(.statusCode r) (.body r)]))
 
+;; A frame in the shape the BROWSER client actually sends: `:token` and `:wire`
+;; beside method/params. `wire` is required — the spine refuses a frame without it.
+(defn- frame!
+  [id method params token]
+  (str "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"" method "\""
+       ",\"params\":" (or params "{}")
+       (when token ",\"token\":\"" token "\"")
+       ",\"wire\":" wire/protocol-version "}"))
+
 (let [token "test-token-abc123"
       srv (web/start! "clients/web/resources/public" "127.0.0.1" 0 token (atom {}))
       port (web/port-of srv)
       url (str "http://127.0.0.1:" port "/rpc")]
-  (println (str "web server on port " port))
+  (println (str "web server on port " port " (wire " wire/protocol-version ")"))
 
-  ;; 1. A real method works, with the token ON THE FRAME — which is how the
-  ;;    browser client sends it, and why a header would be useless here.
-  (let [hello (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.hello\","
-                   "\"params\":{\"client\":\"web-http-test\"},\"token\":\"" token "\"}")
-        [status body] (rpc! url hello)]
-    (check "HTTP 200 for server.hello" (= 200 status))
-    (check "hello says ok" (str/includes? (or body "") "\"ok\""))
-    (check "hello names the client" (str/includes? (or body "") "web-http-test")))
+  ;; 1. A real method works, with the token ON THE FRAME.
+  (let [[status body] (rpc! url (frame! 1 "choices" "{}" token))]
+    (check "HTTP 200 for a real method" (= 200 status))
+    (check "the response is JSON-RPC, not empty"
+           (and (some? body) (str/includes? body "\"jsonrpc\"")))
+    ;; NOT an error frame: the request was admitted and answered.
+    (check "admitted, no error" (not (str/includes? (or body "") "\"error\""))))
 
   ;; 2. NO TOKEN IS REFUSED. THE check that found the hole.
-  (let [[status body] (rpc! url
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server.hello\",\"params\":{}}")]
-    (check "no token -> refused, not admitted"
-           (str/includes? (or body "") "unauthorized"))
-    ;; And the spine is STILL healthy: a rejected request must not take it down.
-    (let [[s2] (rpc! url (str "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server.hello\","
-                              "\"params\":{},\"token\":\"" token "\"}"))]
-      (check "spine survives a rejected request" (= 200 s2))))
+  (let [[_ body] (rpc! url (frame! 2 "choices" "{}" nil))]
+    (check "no token -> refused" (str/includes? (or body "") "unauthorized"))
+    ;; The spine must SURVIVE a rejected request.
+    (let [[s2 b2] (rpc! url (frame! 3 "choices" "{}" token))]
+      (check "spine survives a rejected request"
+             (and (= 200 s2) (not (str/includes? (or b2 "") "\"error\""))))))
 
   ;; 3. A WRONG TOKEN IS ALSO REFUSED.
-  (let [[_ body] (rpc! url
-        (str "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server.hello\","
-             "\"params\":{},\"token\":\"wrong-token\"}"))]
+  (let [[_ body] (rpc! url (frame! 4 "choices" "{}" "wrong-token"))]
     (check "wrong token -> refused" (str/includes? (or body "") "unauthorized")))
 
-  ;; 4. AN UNAUTHENTICATED CALL CANNOT LIST SESSIONS. If this ever returns real
-  ;;    session ids, the gate is broken.
-  (let [[_ body] (rpc! url "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.list\",\"params\":{}}")]
-    (check "unauthenticated session.list -> refused, no data"
+  ;; 4. AN UNAUTHENTICATED CALL CANNOT REACH DATA. If this ever returns a result,
+  ;;    the gate is broken.
+  (let [[_ body] (rpc! url (frame! 5 "projects" "{}" nil))]
+    (check "unauthenticated projects -> refused, no data"
            (and (str/includes? (or body "") "unauthorized")
                 (not (str/includes? (or body "") "\"result\"")))))
 
   ;; 5. There is no "public" method: even a benign one is gated.
-  (let [[_ body] (rpc! url "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"server.status\",\"params\":{}}")]
-    (check "server.status also gated" (str/includes? (or body "") "unauthorized")))
+  (let [[_ body] (rpc! url (frame! 6 "recents" "{}" nil))]
+    (check "recents also gated" (str/includes? (or body "") "unauthorized")))
 
-  ;; 6. Static assets serve.
+  ;; 6. A frame with NO wire version is refused — the old-UI gate.
+  (let [[_ body] (rpc! url
+        (str "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"choices\",\"params\":{},"
+             "\"token\":\"" token "\"}"))]
+    (check "missing wire -> refused, not silently answered"
+           (str/includes? (or body "") "wire")))
+
+  ;; 7. Static assets serve.
   (let [[status body] (get! (str "http://127.0.0.1:" port "/"))]
     (check "GET / serves the shell" (and (= 200 status) (str/includes? (or body "") "grog-ui")))
-    (let [[s2 b2] (get! (str "http://127.0.0.1:" port "/app.js"))]
-      (check "GET /app.js serves the UI" (and (= 200 s2) (str/includes? (or b2 "") "rpc")))))
+    (let [[s2 b2] (get! (str "http://127.0.0.1:" port "/grog-browser-api.js"))]
+      (check "GET /grog-browser-api.js serves the API"
+             (and (= 200 s2) (str/includes? (or b2 "") "rpc")))))
 
-  ;; 7. Path traversal does not escape the web root.
+  ;; 8. Path traversal does not escape the web root.
   (let [[_ body] (get! (str "http://127.0.0.1:" port "/..%2f..%2fetc/passwd"))]
     (check "traversal does not leak /etc/passwd"
            (not (str/includes? (or body "") "root:"))))

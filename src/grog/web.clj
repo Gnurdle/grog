@@ -212,7 +212,11 @@
   second protocol to keep in sync."
   [hub questions token]
   (fn [^HttpExchange ex]
-    (let [body (slurp (.RequestBody ex) StandardCharsets/UTF_8)]
+    ;; `getRequestBody`, NOT `(.RequestBody ex)`: it is a METHOD, and the
+    ;; field-style form silently resolved to nothing — the same trap as
+    ;; `getResponseBody`. A nil body made `slurp` throw, which the JDK server
+    ;; swallowed, so the client saw a connection reset instead of an error.
+    (let [body (slurp (.getRequestBody ex) StandardCharsets/UTF_8)]
       (let [frame (try (json/parse-string (str/trim body) true)
                        (catch Throwable _ nil))]
         (if-not (map? frame)
@@ -291,9 +295,10 @@
      (.createContext srv "/"
        (reify HttpHandler
          (handle [_ ex]
-           (let [p (-> (.requestURI ex) str (#(.substring ^String % 1)))]
+           (let [uri (.getRequestURI ex)
+                 rel (when uri (.substring ^String uri 1))]
              (serve-static! ex (io/file root)
-                            (if (str/blank? p) "index.html" p))))))
+                            (if (str/blank? rel) "index.html" rel))))))
      (.start srv)
      {::server srv ::hub hub ::port (long (.getPort (.getAddress ^HttpServer srv)))
       ::questions questions})))
