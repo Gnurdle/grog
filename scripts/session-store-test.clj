@@ -19,6 +19,10 @@
 ;;      so a conversation with a picture in it can still be reopened.
 ;;   5. IDS — a project name with an apostrophe and spaces still yields a legal
 ;;      file name, and the id round-trips through its own file.
+;;   4d/4e. A BLANK RECORD IS NOT A CONVERSATION, and a project's records are
+;;      searchable: `save!` refuses a record that holds nothing, so a project
+;;      cannot collect one empty row per `open`; `current-record` finds the
+;;      project's newest REAL one, even when a leftover blank is newer still.
 ;;
 ;; No model, no network, no window. Uses a throwaway project home.
 (require '[clojure.java.io :as io]
@@ -232,6 +236,75 @@
 (check! "…and that note is text" "text" (get-in replay [1 :content 0 :type]))
 (check! "a clean conversation comes back unchanged" messages
         (ss/messages (assoc back :messages messages)))
+
+;; ---------------------------------------------------------------------------
+;; 4d. A BLANK RECORD IS NOT A CONVERSATION, AND A PROJECT'S RECORD IS FOUND
+;;
+;; Reported 2026-12-04: "in the sessions list, there are duplicate sessions per
+;; project" and then "when I click on a background project, it doesn't open it as
+;; I expected it to". Both are one bug with two faces, and both were measured on
+;; this machine's own state dir:
+;;
+;;   * 59 of 260 records had `:turns 0` and NO messages — one per (project,
+;;     process), i.e. one per `open` that minted a new session. Collapsed in the
+;;     list they all rendered as one line: project name, "parked", "0 msg".
+;;   * `open` on a project whose session had been auto-parked found nothing in
+;;     the spine's registry and minted a NEW, EMPTY session beside the parked
+;;     conversation — so the project opened, and the conversation did not.
+;;
+;; So: `save!` must refuse a record that holds no conversation, `current-record`
+;; must find the project's newest real one, and neither may lose an ask.
+(println "\n=== 4d. a blank record is not written, and the project's record is found ===")
+
+(def blank-rec (ss/record {:id (ss/new-id proj) :project proj
+                          :snapshot {:model "m"} :turns 0 :messages []}))
+(check! "a session that never spoke is blank" true (boolean (ss/blank? blank-rec)))
+;; IT IS WRITTEN ALL THE SAME, and that is the point: the record is what makes
+;; a parked id findable, so `ensure-live!` can wake the tab. It is the LIST and
+;; `current-record` that must ignore it.
+(check! "a blank record IS written (so a parked id stays revivable)" true
+        (boolean (ss/save! blank-rec)))
+(check! "…and it is found by id, which is how a revive finds it" true
+        (boolean (ss/find-record (:id blank-rec))))
+(check! "…but it is NOT a row: a list must not show it" false
+        (boolean (ss/visible? (ss/find-record (:id blank-rec)))))
+(check! "…and it is not the conversation an open resumes" nil
+        (ss/current-record (str blank-rec)))
+
+;; A NEEDS-INPUT record has no completed turn and no messages, and it is the ONE
+;; record whose loss would lose a question the model is waiting on.
+(def asking (assoc blank-rec :status "needs-input"))
+(check! "a record waiting on an answer is NOT blank" false (boolean (ss/blank? asking)))
+
+
+;; A project's NEWEST record is the one `open` resumes, and a BLANK one cannot
+;; shadow a real conversation: the blanks already on disk were written before
+;; `save!` refused them, so `current-record` must skip what `save!` no longer
+;; writes.
+(println "\n=== 4e. a project's own record is the one an open resumes ===")
+(def proj2 (str proj " two"))
+(def real-2 (ss/save! (ss/record {:id (ss/new-id proj2) :project proj2
+                                  :snapshot {:model "m"} :turns 1
+                                  :messages [{:role "user" :content "second"}]})))
+;; a BLANK record for the SAME project, NEWER, written straight to disk — the
+;; exact shape `save!` used to leave behind on every `open` that minted.
+(def blank-2-id (str proj2 "#00000000-0000-0000-0000-000000000000"))
+(def blank-2-file (io/file (projects/projects-home) (str proj2) "state" "sessions"
+                           "00000000-0000-0000-0000-000000000000.edn"))
+(.mkdirs (.getParentFile blank-2-file))
+(spit blank-2-file
+      (pr-str {:id blank-2-id :project proj2 :schema 1 :turns 0 :messages []
+               :status "parked" :pid 1 :host "test"
+               :created-at (System/currentTimeMillis)
+               :updated-at (+ 60000 (System/currentTimeMillis))}))
+(check! "the blank record IS on disk, and it is NEWER" true
+        (and (some? (ss/find-record blank-2-id))
+             (> (long (:updated-at (ss/find-record blank-2-id)))
+                (long (:updated-at (ss/find-record (:id real-2)))))))
+(check! "the project's own record is the one WITH the conversation" (str (:id real-2))
+        (str (:id (ss/current-record proj2))))
+(check! "a project that never spoke has no record to resume" nil
+        (ss/current-record (str proj " never-spoken")))
 
 (println "\n=== 5. ids ===")
 (def a (ss/new-id proj))

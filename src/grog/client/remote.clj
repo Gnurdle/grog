@@ -243,12 +243,20 @@
 ;; --- the adapter -----------------------------------------------------------
 
 (defn- shadow-state
-  "A local grog.chat state seeded from the server's open snapshot."
-  [{:keys [project chat-id model model-label provider url status trust usage
+  "A local grog.chat state seeded from the server's open snapshot.
+
+  `:state` IS WHERE THE ANSWER'S STATE IS — not `:status`. The spine reports
+  `running` / `needs-input` / `parked` / `interrupted` as `:state` (derived from
+  the session's live atoms, see `client/sessions`), and `:status` is not in its
+  answer at all: reading `:status` left every shadow at `chat/make-state`'s
+  `idle`, so `open` on a live session produced a tab whose status line said
+  `idle` while the sessions list called the same session `running`."
+  [{:keys [project chat-id model model-label provider url state status trust usage
            connected running?]}]
   (let [st (chat/make-state {:project project :chat-id chat-id :model model
                              :model-label model-label :provider provider :url url})]
-    (when status (reset! (:status st) (str status)))
+    (when-let [v (or state status)]
+      (reset! (:status st) (str v)))
     (reset! (:trust st) (boolean trust))
     (when usage (reset! (:usage st) usage))
     (reset! (:connected st) (boolean connected))

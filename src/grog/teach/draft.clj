@@ -27,6 +27,7 @@
   human's procedure, and `:provenance :agent` exists precisely so it cannot pretend
   it did not."
   (:require [clojure.string :as str]
+            [grog.kv-store :as kv]
             [grog.procedure-history :as history]
             [grog.teach :as teach]
             [grog.teach.rules :as rules]))
@@ -47,19 +48,12 @@
   Returns [{:key :text :value}] with `:text` lowercased for matching."
   []
   (let [^java.io.File f (history/store-file)]
-    (if-not (and f (.exists f))
+    (if-not (and f (.exists (kv/snapshot-file f)))
       []
       (try
-        (with-open [conn (history/open f)]
-          (history/ensure-schema! conn)
-          (with-open [ps (.prepareStatement conn "SELECT key,value FROM memory")]
-            (with-open [rs (.executeQuery ps)]
-              (loop [acc []]
-                (if (.next rs)
-                  (let [k (.getString rs 1)
-                        v (String. (.getBytes rs 2) "UTF-8")]
-                    (recur (conj acc {:key k :text (str/lower-case v) :value v})))
-                  (vec acc))))))
+        (let [entries (kv/all-entries f)]
+          (vec (map (fn [[k v]] {:key k :text (str/lower-case (str v)) :value (str v)})
+                    entries)))
         (catch Throwable _ [])))))
 
 (def ^:private stopwords

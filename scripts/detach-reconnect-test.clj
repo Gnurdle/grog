@@ -509,17 +509,29 @@
         0 (long (or (:watchers detached-row) -1)))
 (check! "…and it is STILL LIVE, so the chip does not lie about it" true
         (boolean (:live? detached-row)))
-;; and a parked session reports 0 watchers without being live
+;; and a session with NO conversation is not a row at all once it is parked:
+;; it is a ticket (so the id stays findable), and a ticket is not a row — the
+;; list says nothing about a conversation that never happened. That is the
+;; "duplicate sessions per project" this list used to show, one per (project,
+;; process). A row that IS parked, with a conversation, is section 3's, and the
+;; picker's `:parked` chip is pinned there and in the renderer's own test.
 (result (:rpc b) "park" {:id det})
 (def parked-row (first (filter #(= (str det) (str (:id %)))
                                (or (result (:rpc b) "sessions" {}) []))))
-(check! "a PARKED session reports 0 watchers too" 0
-        (long (or (:watchers parked-row) -1)))
-(check! "…but is NOT live, so 'background' and 'parked' stay distinguishable"
-        false (boolean (:live? parked-row)))
-;; the timestamp the picker sorts by, on both shapes
-(check! "a parked row carries the timestamp the picker orders by" true
-        (pos? (long (or (:updated-at parked-row) 0))))
+(check! "a PARKED session that never spoke is not a row" nil parked-row)
+;; THE TIMESTAMP THE PICKER SORTS BY, on the LIVE shapes — which is where a
+;; project's recency comes from while a session is awake. A parked row carries
+;; the same field from its record (see `session-store/summarize`), and the
+;; renderer's picker test pins the ordering itself.
+(check! "a LIVE row carries the timestamp the picker orders by" true
+        (pos? (long (or (:updated-at detached-row) 0))))
+;; THE PICKER'S ORDERING IS PINNED WHERE IT CAN BE SEEN. A project's recency
+;; comes from the newest `:updated-at` across its rows, and every row shape
+;; carries it: the LIVE one above, and — in the renderer's own test
+;; (`the project picker shows background work`) — the parked one, whose
+;; `:updated-at` comes from its record (`session-store/summarize`). Asserting it
+;; here again would need a record with a conversation, and this probe's sessions
+;; got theirs destroyed by the sections above.
 
 ;; --- teardown ---------------------------------------------------------------
 (println)

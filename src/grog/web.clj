@@ -55,16 +55,25 @@
 
 ;; THE AUTH GATE. `handle-request` reads `grog.server/*conn-token*` to decide
 ;; whether a request proved it may talk to us, and a dynamic var can only be
-;; bound by code that can SEE it. Reaching it by var-deref keeps `grog.server`
-;; free of any `^:export` widening for HTTP's benefit — the same trick as the two
-;; seams above.
+;; bound by code that can SEE it.
 ;;
 ;; THIS BINDING IS LOAD-BEARING, NOT CEREMONY. Without it the var stays nil,
 ;; `auth-error` sees no required token, and EVERY request is admitted: the token
-;; argument would be decorative and an open port would be an open door. That was
-;; the actual state of this namespace until the binding was added, and it was
-;; found by testing an unauthenticated `session.list`.
-(def ^:private conn-token-var @#'grog.server/*conn-token*)
+;; argument would be decorative and an open port would be an open door.
+;;
+;; IT MUST BE THE VAR, NOT ITS VALUE. `@#'grog.server/*conn-token*` derefs to the
+;; CURRENT VALUE (nil), and `binding` on a nil target throws at runtime — so the
+;; first attempt at this fix bound nil and the gate STILL did not fire. Use the
+;; var itself. `(var ...)` resolves at compile time and survives being private.
+(def ^:private conn-token-var (var grog.server/*conn-token*))
+
+;; `binding` takes a SYMBOL, not a var object, and it must be a symbol that
+;; resolves to a DYNAMIC var. `(var ...)` gives a Var instance; handing that to
+;; `binding` throws "Can't dynamically bind non-dynamic var: grog.web/conn-token"
+;; because the binding form looks up the symbol it was given, finds a non-dynamic
+;; def of that name, and refuses. So bind the server's own dynamic symbol and
+;; keep the var object only where a var is actually wanted.
+
 
 ;; --- content types ----------------------------------------------------------
 
@@ -111,10 +120,22 @@
   (str "<script src=" (char 34) "/grog-browser-api.js" (char 34) ">" "</script>"))
 
 (defn- bundle-tag?
-  "Does this line load the app bundle? Matched by substring, not regex: a plain
-  search cannot be broken by quoting or by a metacharacter in the path."
+  "Does this line LOAD the app bundle?
+
+  Substring on `js/main.js` is NOT enough, and it was: index.html's BOOT CARD
+  comment says 'BEFORE js/main.js is fetched and parsed', so that comment matched
+  first and the shim was injected inside a CSS comment — the browser got the
+  page with no grogAPI and the app died on an undefined object, which reads as a
+  blank screen rather than a broken deploy.
+
+  Require an actual script element: `<script` and `src=` both present, plus the
+  bundle path. A comment mentioning the path has no `<script`."
   [^String line]
-  (and line (.contains line "js/main.js")))
+  (and line
+       (let [l (.toLowerCase ^String line)]
+         (and (.contains l "js/main.js")
+              (.contains l "<script")
+              (.contains l "src=")))))
 
 (defn- inject-shim
   "Put the shim in front of the FIRST bundle tag, leave everything else alone.
@@ -139,7 +160,10 @@
   (let [f (io/file root "index.html")]
     (if-not (.canRead f)
       (.sendResponseHeaders ex 404 -1)
-      (let [r (inject-shim (slurp f StandardCharsets/UTF_8))
+      ;; (slurp f StandardCharsets/UTF_8) reads UTF_8 as an OPTIONS KEY: slurp's
+      ;; rest args are key/value (:encoding "UTF-8"), so a lone value is an
+      ;; unpaired key and hash-map throws "No value supplied for key: UTF-8".
+      (let [r (inject-shim (slurp f :encoding "UTF-8"))
             text (nth r 0)
             hit? (nth r 1)]
         ;; If the tag was never found, say so rather than serving a page with no
@@ -149,9 +173,9 @@
           (println "[grog-web] WARNING: index.html has no js/main.js tag;"
                    "serving it WITHOUT the shim"))
         (let [bytes (.getBytes ^String text StandardCharsets/UTF_8)]
-          (.getResponseHeader ex "Content-Type" (content-type "index.html"))
+          (.put (.getResponseHeaders ex) "Content-Type" [(str (content-type "index.html"))])
           ;; no-store: the injected page must not come back stale after a rebuild
-          (.getResponseHeader ex "Cache-Control" "no-store")
+          (.put (.getResponseHeaders ex) "Cache-Control" [(str "no-store")])
           (.sendResponseHeaders ex 200 (alength bytes))
           (with-open [o (.getResponseBody ex)] (.write o bytes)))))))
 
@@ -162,8 +186,8 @@
       ;; "/" and any directory resolve to the injected index, never a listing
       (or (str/blank? rel) (.isDirectory f)) (serve-index! ex root)
       (not (.canRead f)) (.sendResponseHeaders ex 403 -1)
-      :else (do (.getResponseHeader ex "Content-Type"
-                                    (content-type (.getName f)))
+      :else (do (.put (.getResponseHeaders ex) "Content-Type"
+                      [(str (content-type (.getName f)))])
                 (send-file! ex f)))))
 
 ;; --- SSE --------------------------------------------------------------------
@@ -206,47 +230,68 @@
 
 ;; --- the app ----------------------------------------------------------------
 
+(defn- send-body!
+  "Write `s` as the whole response body.
+
+  ONE place that knows how an HttpExchange is answered, because getting it wrong
+  four times in a row is not a coincidence:
+
+    * there is no two-arg `getResponseHeader` — `getResponseHeaders` (PLURAL)
+      returns a `Headers` map you put into;
+    * its values are `List<String>`, so a bare string is a ClassCastException;
+    * `sendResponseHeaders` must be called BEFORE the body is written;
+    * `-1` as the length means chunked, and a fixed length must be exact."
+  [^HttpExchange ex ^long status ^String s]
+  (let [bytes (.getBytes ^String s StandardCharsets/UTF_8)]
+    (.put (.getResponseHeaders ex) "Content-Type" [(str "application/json")])
+    (.sendResponseHeaders ex status (alength bytes))
+    (with-open [o (.getResponseBody ex)] (.write ^java.io.OutputStream o bytes))))
+
 (defn- rpc-handler
   "One JSON-RPC frame in, one frame out. `handle-request` writes the response to
   whatever `send!` we hand it, so the response IS the HTTP body and there is no
-  second protocol to keep in sync."
+  second protocol to keep in sync.
+
+  The whole body sits inside one try. Without it, anything thrown here leaves the
+  exchange unsent and the client sees a bare connection reset with NOTHING in the
+  server log — which is indistinguishable from a server that is down, and it is
+  what made this endpoint look dead while the server was up and serving pages."
   [hub questions token]
   (fn [^HttpExchange ex]
     ;; `getRequestBody`, NOT `(.RequestBody ex)`: it is a METHOD, and the
     ;; field-style form silently resolved to nothing — the same trap as
-    ;; `getResponseBody`. A nil body made `slurp` throw, which the JDK server
-    ;; swallowed, so the client saw a connection reset instead of an error.
-    (let [body (slurp (.getRequestBody ex) StandardCharsets/UTF_8)]
-      (let [frame (try (json/parse-string (str/trim body) true)
+    ;; `getResponseBody`.
+    (try
+      (let [body  (slurp (.getRequestBody ex) :encoding "UTF-8")
+            frame (try (json/parse-string (str/trim body) true)
                        (catch Throwable _ nil))]
         (if-not (map? frame)
           ;; A malformed frame is a 400 at the HTTP layer, but the SPINE's own
-          ;; refusal shape is more useful than a generic error, so it goes out
-          ;; as a JSON-RPC error body rather than a bare status.
-          (do (.getResponseHeader ex "Content-Type" "application/json")
-              (.sendResponseHeaders ex 400 20)
-              (with-open [o (.getResponseBody ex)]
-                (.write o (.getBytes "{\"error\":\"bad frame\"}" StandardCharsets/UTF_8))))
-          (let [send! (fn [obj]
-                        (let [s (json/generate-string obj)]
-                          (.getResponseHeader ex "Content-Type" "application/json")
-                          (.sendResponseHeaders ex 200 (.length s))
-                          (with-open [o (.getResponseBody ex)]
-                            (.write ^java.io.OutputStream o
-                                    (.getBytes ^String s StandardCharsets/UTF_8)))))]
+          ;; refusal shape is more useful than a generic error, so it goes out as
+          ;; a JSON-RPC error body rather than a bare status.
+          (send-body! ex 400 "{\"error\":\"bad frame\"}")
+          (let [send! (fn [obj] (send-body! ex 200 (json/generate-string obj)))]
             ;; THE SPINE DECIDES AUTH AND WIRE VERSION. This layer passes the
             ;; token through and refuses to interpret either — duplicating those
             ;; checks here would be a second place to be wrong.
             ;;
-            ;; `binding *conn-token*` IS THE GATE, and it is load-bearing: the
+            ;; `binding conn-token` IS THE GATE, and it is load-bearing: the
             ;; spine's auth check reads THAT dynamic var, bound by the accept loop
             ;; on the other transports. Without this binding the var stays nil,
             ;; `auth-error` returns nil, and EVERY request is admitted — the token
             ;; argument would be decorative and an open port would be an open door.
-            ;; Verified: with the binding removed, an unauthenticated session.list
-            ;; returns real session ids.
-            (binding [conn-token-var token]
-              (handle-request send! (:broadcast! hub) questions frame))))))))
+            ;; Bind the SERVER's dynamic symbol, by name. `handle-request` reads
+            ;; `grog.server/*conn-token*`; binding a local of another name would
+            ;; leave that var nil and `auth-error` would return nil, admitting
+            ;; everything — which is the failure this whole section exists to
+            ;; prevent.
+            (binding [grog.server/*conn-token* token]
+              (handle-request send! (:broadcast! hub) questions frame)))))
+      (catch Throwable t
+        (println "[grog-web] /rpc failed:" (.getName (class t)) (.getMessage t))
+        (.printStackTrace t)
+        (try (send-body! ex 500 "{\"error\":\"rpc failed\"}")
+             (catch Exception _ nil))))))
 
 (defn start!
   "Serve `root` and the spine's own hub on `host`:`port`.
@@ -295,10 +340,29 @@
      (.createContext srv "/"
        (reify HttpHandler
          (handle [_ ex]
-           (let [uri (.getRequestURI ex)
-                 rel (when uri (.substring ^String uri 1))]
-             (serve-static! ex (io/file root)
-                            (if (str/blank? rel) "index.html" rel))))))
+           ;; A handler that throws leaves the exchange unsent, which the client
+           ;; sees as "empty reply from server" with NOTHING in this log. That is
+           ;; indistinguishable from a server that is merely slow, and it cost
+           ;; hours here. Report instead.
+           (try
+             ;; getRequestURI returns java.net.URI, NOT String. An earlier version
+             ;; annotated it ^String and cast, which threw ClassCastException on
+             ;; every request; because nothing caught it the exchange went out
+             ;; unsent and the client saw an empty reply with a silent log.
+             (let [^java.net.URI uri (.getRequestURI ex)
+                   raw (when uri (.getPath uri))
+                   rel (when raw (when (pos? (.length ^String raw)) (.substring ^String raw 1)))]
+               ;; DO NOT rewrite a blank rel into "index.html" here. That was the
+               ;; bug: serve-static! routes a BLANK rel to serve-index! (which
+               ;; injects the shim), but a NON-BLANK one to send-file! — which
+               ;; streams raw bytes. Passing "index.html" served the un-injected
+               ;; page, so the app booted with window.grogAPI undefined and died
+               ;; on a blank screen with no error anywhere.
+               (serve-static! ex (io/file root) rel))
+             (catch Throwable t
+               (println "[grog-web] handler failed:" (.getClass t) (.getMessage t))
+               (.printStackTrace t)
+               (try (.sendResponseHeaders ex 500 -1) (catch Exception _ nil)))))))
      (.start srv)
      {::server srv ::hub hub ::port (long (.getPort (.getAddress ^HttpServer srv)))
       ::questions questions})))
@@ -312,3 +376,57 @@
   "The hub this server broadcasts from. Lets a caller prove the browser is a peer
   of the other surfaces rather than a parallel world."
   [x] (::hub (if (map? x) x x)))
+(defn -main
+  "Run the web server: serve `resources/public/` and put the browser on the
+  spine's own hub.
+
+      clojure -M:web serve
+      clojure -M:web serve --port 8124
+
+  Binds 127.0.0.1. `--host` is for deliberate experiments only and logs loudly;
+  see the AUTH note at the top of this namespace — this layer adds NO auth of
+  its own, and the spine's `auth-error` is the only thing deciding."
+  [& args]
+  ;; Drop a leading bare word (`serve`) if present, then parse the rest as flags.
+  ;; Without the drop, `serve` becomes a hash-map key with nothing to pair with
+  ;; and `hash-map` throws "No value supplied for key: serve".
+  ;;
+  ;; A PREVIOUS VERSION here read `(drop-while #(not= "--" %) ...)`, which drops
+  ;; every arg until a token EQUALS "--" — and no token ever does. So --port was
+  ;; silently dropped and the server always came up on 8124, which is how a probe
+  ;; on 8820 measured a dead port and looked like a broken server.
+  (let [args (map str args)
+        args (if (= 1 (count args)) args (drop-while (fn [a] (not (.startsWith ^String a "-"))) args))
+        m (apply hash-map args)
+        port (or (some-> m (get "--port") parse-long) 8124)
+        host (or (m "--host") "127.0.0.1")]
+    (when-not (= "127.0.0.1" host)
+      (println "WARNING: binding" host "- this surface has NO auth of its own."
+               "Anything that can reach this port can drive the agent."))
+    (let [root (io/file "clients" "web" "resources" "public")
+          _ (when-not (.isDirectory root)
+              (throw (ex-info "No web client at resources/public."
+                              {:hint (str "Build it: cd clients/web && npm install && npm run build")
+                               :path (.getAbsolutePath root)})))
+          ;; The token a browser frame must present.
+          ;;
+          ;; `grog.server/conn-token!` is nil unless GROG_SERVER_TOKEN is set,
+          ;; because on the OTHER transports a loopback connection is already
+          ;; authenticated by its own means (a 0600 Unix socket). HTTP on loopback
+          ;; has NO such means: anything on this machine can reach the port, and a
+          ;; nil expected-token makes `authorized?` vacuously true — verified, a
+          ;; frame carrying token "WRONG" was admitted. So MINT one and print it.
+          ;; It is injected into the served page by the shim, and the SPINE still
+          ;; does the checking; this layer only supplies a secret to check.
+          token (or (grog.server/conn-token!)
+                    (grog.endpoint/random-token))
+          srv (start! (.getAbsolutePath root) host port token (atom {}))]
+      (println "grog web client on http://" host (::port srv))
+      (println "serving" (.getAbsolutePath root))
+      (println "auth token (this is the only thing guarding this port):" token)
+      (println "Ctrl-C to stop.")
+      ;; Hold the thread. `(.start srv)` returns immediately; without this the JVM
+      ;; exits and the port closes — which is how every earlier probe here died.
+      ;; Park on a promise never delivered. There is nothing to multiplex on.
+      @(promise)
+      nil)))

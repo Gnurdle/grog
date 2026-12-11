@@ -50,3 +50,20 @@ dist/
 
 # Per-instance run logs
 *.pid.log
+
+# Legacy SQLite memory stores are disposable artifacts — the EDN release
+# (mem.edn beside each .db) is the source of truth and IS committed. These are
+# never deleted, only renamed `.deprecated` after a verified migration.
+*.db
+*.db.deprecated
+
+# Intermediates of the release protocol (see grog.kv-store). A `.bak` is a live
+# recovery image that should disappear after a successful fsync'd rename; one
+# left behind means a write was interrupted, and it must NOT be committed as if
+# it were the store.
+*.edn.bak
+*.edn.tmp
+
+# The legacy reader is built from resources/bin/sqread.go — the binary is not
+# committed (8 MB, and it differs per platform).
+resources/bin/sqread

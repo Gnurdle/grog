@@ -589,7 +589,8 @@
   (subdir-of (ensure-project-dir! project-name) name))
 
 (defn state-dir
-  "The project's `state/` directory (working data, sqlite memory). Created lazily."
+  "The project's `state/` directory (working data: the memory image, jobs,
+  dialog). Created lazily."
   ^File [project-name]
   (subdir project-name "state"))
 

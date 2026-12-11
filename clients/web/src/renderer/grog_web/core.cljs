@@ -1409,18 +1409,38 @@
         (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] sessions failed: " (.-message e))]))))
     {}))
 
-;; OPEN/RESUME a row. A live session is attached by its id; a parked one is
-;; loaded back into memory first (`resume`), and BOTH then go through the same
-;; `:open-ok` path a project pick takes — so there is one way a tab is born.
+;; OPEN/RESUME a row, and the RPC follows the BUTTON, not the row's liveness.
+;;
+;; A `background` row is a LIVE session nobody is looking at, and this used to
+;; send `resume` for it — the load path — because the button was chosen by
+;; `:live?` on the row while this chose by whether THIS WINDOW holds a tab.
+;; The two disagreed exactly where it matters: a live session with no tab here
+;; is resumed, `resume` answers `:reused?` (it is not loaded from disk), and
+;; what came back was a session the client treated as newly opened. `open` is
+;; the call that means "attach me to this project's session, awake or asleep" —
+;; it answers with the same snapshot either way (`session-reply` in the spine),
+;; and it is the call the picker's own row makes.
+;;
+;; `:open` takes a PROJECT (`open` in the spine is by project, not by id), so
+;; a row that has no project falls back to the id path.
 (rf/reg-event-fx :session-attach
-  (fn [{:keys [db]} [_ id]]
+  (fn [{:keys [db]} [_ id project live?]]
     (if (contains? (:sessions db) id)
       ;; already a tab: this is a switch, not a load
       {:db db, :dispatch [:dialog-close]}
       (do
-        (-> (.call js/window.grogAPI "resume" (clj->js {:id id}))
+        ;; A LIVE ROW IS ATTACHED BY PROJECT, a parked one RESUMED by id.
+        ;; `open` finds the live session or wakes the project's newest
+        ;; conversation and answers with `messages-count` either way, so the tab
+        ;; is painted; `resume` means "load THAT record", which is what a
+        ;; parked row is. A row with no project (an older spine, or a caller
+        ;; that only knows the id) still resumes by id — that path needs
+        ;; nothing else.
+        (-> (if (and live? (seq (str project)))
+              (.call js/window.grogAPI "open" (clj->js {:project (str project)}))
+              (.call js/window.grogAPI "resume" (clj->js {:id id})))
             (.then (fn [snap] (rf/dispatch [:open-ok (js->clj snap :keywordize-keys true)])))
-            (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] resume failed: " (.-message e))]))))
+            (.catch (fn [e] (rf/dispatch [:sessions-msg (str "[grog] could not open that session: " (.-message e))]))))
         {:db db}))))
 
 ;; DESTROY is the only non-recoverable action in this dialog, so it is the only
@@ -4123,7 +4143,14 @@
         live-confirm @(rf/subscribe [:session-confirm-destroy])
         expanded? (contains? @(rf/subscribe [:session-expanded]) id)
         confirming? (= live-confirm id)
-        open? (boolean (:live? s))
+        ;; `open?` = this WINDOW holds a tab for it; `live?` = awake in the
+        ;; spine; `attached?` = somebody is WATCHING it, in this window or in
+        ;; another one. `open?` must not be `:live?` — those are two different
+        ;; questions, and answering the window's half with the spine's half is how
+        ;; a button comes to say "open" about a session with no tab, and to send
+        ;; `resume` for one that was never asleep.
+        open? (and (boolean (:live? s)) (pos? (long (or (:watchers s) 0))))
+        live? (boolean (:live? s))
         lu (:last-user s)
         la (:last-assistant s)]
     ^{:key id}
@@ -4160,7 +4187,14 @@
           "no reply yet — the last turn was still running, or it errored before answering"])
        [:div {:class "flex items-center gap-2 text-[0.64rem] mt-0.5 flex-wrap"}
         [:span {:class (str "font-medium " (:text look))} (:label look)]
-        [:span {:class "text-slate-500"} (ago (:updated-at s))]
+        ;; HOW LONG AGO, and WHICH MOMENT. The relative age alone made two
+        ;; rows of one project read the same whenever both were "3d ago", which
+        ;; is most of a list; the timestamp is the tie-break, and it is the same
+        ;; number the row sorts by.
+        [:span {:class "text-slate-500" :title (when (:updated-at s)
+                                                (str "last activity: "
+                                                     (.toLocaleString (js/Date. (long (:updated-at s))))))}
+         (ago (:updated-at s))]
         (when-let [m (:model s)]
           [:span {:class "text-slate-500 break-all"} "· " (or (:model-label s) m)])
         (when-let [n (:messages-count s)]
@@ -4181,9 +4215,18 @@
                  :title (if expanded? "Collapse this row" "Show the whole last exchange")
                  :on-click #(rf/dispatch [:session-expand-toggle id])}
         (if expanded? "▾" "▸")]
+       ;; OPEN, OR RESUME — and the two mean DIFFERENT things, so the label and
+       ;; the call must agree. `open?` used to be the row's `:live?`, so a
+       ;; `background` row (live, no tab in this window) was labelled "open" and
+       ;; dispatched a `resume`; and a live session with no tab here has to be
+       ;; ATTACHED (`open` by project, which answers with `messages-count`)
+       ;; rather than loaded. A row that is awake is "open"; a parked one is
+       ;; "resume", because that is the call that reads it off disk.
        [:button {:class "px-2 py-1 rounded text-sky-200 hover:bg-sky-500/20"
-                 :title (if open? "Switch to this session's tab" "Load this session's conversation back into memory")
-                 :on-click #(rf/dispatch [:session-attach id])}
+                 :title (if open? "Switch to this session's tab"
+                            (if live? "Attach to this session - it is still awake"
+                                "Load this session's conversation back into memory"))
+                 :on-click #(rf/dispatch [:session-attach id (:project s) (boolean live?)])}
         (if open? "open" "resume")]
        (when open?
          [:button {:class "px-2 py-1 rounded text-slate-400 hover:bg-slate-800"

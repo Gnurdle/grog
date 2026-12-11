@@ -192,7 +192,10 @@
 ;; have put down, and putting something down must not make it permanent — a
 ;; refusal that can never be lifted is a project you can never remove.
 (def put-down (:id (result rpc "open" {:project "put-down"})))
-(result rpc "watch" {:id put-down})
+;; `watch` needs a LIVE session: `ensure-live!` revives a parked one, and this is
+;; the live one `open` just made — but the WATCH has to be on it while it is
+;; awake, so assert the count rather than assuming the call took.
+(check! "a tab is taken on the put-down session" 1 (result rpc "watch" {:id put-down}))
 (check! "the project of a watched session is refused" false
         (:deleted (result rpc "delete-project" {:name "put-down" :confirm? true})))
 (result rpc "unwatch" {:id put-down})

@@ -55,7 +55,7 @@ by reading docs — where the docs and the code disagree, the disagreement is ca
 | Sessions | **files** — `~/grog-projects/<proj>/state/sessions/<uuid>.edn`, auto-parked, resumable, full tool log in the record |
 | Projects | first-class: `~/grog-projects/<proj>/` with `notes/`, `dialog/`, `state/`, `jobs/`, `tasks.edn` |
 | Tools | ~78 MCP tools in **one** `grog-mcp` JVM + 15 unprefixed loop tools, **lazily loaded** above 20 (`tool_search`) |
-| Memory | `grog-memory` SQLite kv store, 16 `assoc_*` tools, **per-project**, with `${key}` references (depth 5, cycle-safe) and a reserved `global` store |
+| Memory | `grog-memory` text-snapshot kv store (`mem.edn`), 16 `assoc_*` tools, **per-project**, with `${key}` references (depth 5, cycle-safe) and a reserved `global` store |
 | Skills | directories `<root>/<id>/{skill.edn,SKILL.md}`; roots from `:skills :roots`; `list/read/save/delete_skill` |
 | Scheduling | `:chron` — interval strings in `grog.edn`, **in-process**, stderr output |
 | Jobs | `/jobs` — per-project queue, drained by **asking** (`/jobs next`), not autonomously |

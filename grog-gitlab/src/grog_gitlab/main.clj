@@ -21,8 +21,7 @@
     2. otherwise the well-known account `GITLAB_TOKEN` (`/secret set GITLAB_TOKEN <value>`).
   Both live in the store. There is no `:token` literal, no `${ENV}` and no
   `:token-file` any more, so several instances can hold several distinct tokens
-  without any of them reaching a config file or a child process env. (grog used
-  to inject `GROG_GITLAB_TOKEN`, but everything in an MCP child's env is written
+  without any of them reaching a config file or a child process env. (grog used  to inject `GROG_GITLAB_TOKEN`, but everything in an MCP child's env is written
   verbatim into the generated ECA config, so the token landed on disk in
   plaintext.)
   Tokens NEVER appear in tool output, in source, or in a config file.
@@ -31,7 +30,7 @@
 
     {:instances [
         {:name \"prod\", :url \"https://gitlab.example.com/api/v4\",
-         :token-secret \"GITLAB_PROD_TOKEN\"},
+         :token-secret \"GITLAB_PROD_TOKEN\", :allow-write false},
         {:name \"stage\", :url \"https://stage.example.com/api/v4\",
          :token-secret \"GITLAB_STAGE_TOKEN\"}]}
 
@@ -40,9 +39,11 @@
   ${ENV} / ${ENV:-default} interpolation inside the instances file is honored for
   `:url` only — never for a credential.
 
-  Auth is PRIVATE-TOKEN (resolved per instance — see above). Every tool is
-  read-only. A model sees the tools as `grog-mcp__<tool>` (the single grog-mcp
-  process serves every server's tools)."
+  Auth is PRIVATE-TOKEN (resolved per instance — see above). Read tools are
+  always available; the write tools (create_label, create_issue, update_issue,
+  add_issue_note) are refused unless the instance declares `:allow-write true`,
+  because this is a shared production instance. A model sees the tools as
+  `grog-mcp__<tool>` (the single grog-mcp process serves every server's tools)."
 
   (:require [clojure.string :as str]
             [clojure.java.io :as io]
@@ -150,7 +151,11 @@
               {:name name
                :url url
                ;; the secret-store ACCOUNT NAME, not the token itself
-               :token-secret (some-> (:token-secret i) str str/trim not-empty)}))
+               :token-secret (some-> (:token-secret i) str str/trim not-empty)
+               ;; the write switch travels WITH the instance map: a parser that
+               ;; drops it makes `:allow-write true` in the config a silent
+               ;; no-op, and every write is then refused for the wrong reason
+               :allow-write (boolean (:allow-write i))}))
           insts)))
 
 (defn- load-config!
@@ -174,7 +179,8 @@
                                    (str/join ", " (map name missing))) {})))
             [{:name "default"
               :url (normalize-url (interp (:url cfg)))
-              :token-secret (some-> (:token-secret cfg) str str/trim not-empty)}])
+              :token-secret (some-> (:token-secret cfg) str str/trim not-empty)
+              :allow-write (boolean (:allow-write cfg))}])
 
           :else
           (let [cfg-file (not-empty (str/trim (str (or (:config cfg) "~/.config/grog/gitlab-instances.edn"))))
@@ -307,36 +313,100 @@
                     {:http-status (:status resp) :url (api-url tail) :body-preview (body-preview resp 500)}))))
 
 (defn- api-get
-  "GET a GitLab API tail, asserting 2xx, returning the response."
+  "GET a GitLab API tail, asserting 2xx, returning the response.
+
+  `:as :string` is required for pagination: clj-http parses a JSON body into
+  keywords by default, and then `parse-body` re-reads the ALREADY-PARSED value
+  as a string, so `json/read-str` throws on a map."
   [tail]
   (let [resp (http/get (api-url tail) {:headers (auth-map)
+                                       :as :string
                                        :throw-exceptions false
                                        :conn-timeout-ms (conn-timeout-ms)})]
     (assert-2xx! :GET tail resp)
     resp))
 
 (defn- parse-body
-  "json-parse the :body (edn-style keyword keys)."
+  "json-parse the :body into edn-style KEYWORD keys.
+
+  `:key-fn keyword` is required, not decoration: `json/read-str` defaults to
+  STRING keys, so every `(:labels issue)` / `(:state issue)` here reads nil
+  against a string-keyed map. It fails silently — an all-nil result looks like
+  'the project has no labels', not like a key mismatch."
   [resp]
-  (-> resp :body (json/read-str)))
+  (-> resp :body (json/read-str :key-fn keyword)))
 
 (defn- api-json
   "GET tail and return parsed JSON."
   [tail]
   (parse-body (api-get tail)))
 
+;; --- WRITE ------------------------------------------------------------------
+;; GitLab is a shared production instance, so a write needs a gate the model
+;; cannot open from a tool argument: `:allow-write true` on the instance in
+;; ~/.config/grog/gitlab.edn, exactly as grog-homeassistant does for
+;; `call_service`. Default is read-only, so an unconfigured checkout can only
+;; ever read.
+
+(defn- writable-instance
+  "The active instance, but only if it is declared writable. Throws otherwise, so
+   a write can never fall through onto a read-only instance."
+  [what]
+  (let [inst (active-instance)]
+    (when-not (:allow-write inst)
+      (throw (ex-info (str "Instance '" (:name inst) "' is read-only (:allow-write false), so "
+                           what " is refused. Set :allow-write true on that instance in "
+                           "~/.config/grog/gitlab.edn to permit it.")
+                      {:instance (:name inst) :allow-write false})))
+    inst))
+
+(defn- api-write
+  "POST/PUT/DELETE a GitLab API tail, asserting 2xx and returning parsed JSON."
+  [method tail params]
+  (let [resp (http/request {:method method
+                            :url (api-url tail)
+                            :headers (auth-map)
+                            :form-params (or params {})
+                            :content-type :json
+                            :accept :json
+                            :throw-exceptions false
+                            :conn-timeout-ms (conn-timeout-ms)})]
+    (assert-2xx! method tail resp)
+    (parse-body resp)))
+
 (defn- add-arg
   "append ?k=v or &k=v to a url."
   [url arg]
   (str url (if (str/includes? url "?") \& \?) arg))
 
+(defn- header [resp k]
+  (let [hs (:headers resp)]
+    (some (fn [[hk v]] (when (= (str/lower-case (name hk)) (str/lower-case k)) v)) hs)))
+
+(defn- next-page
+  "The next page number GitLab says exists, from the `x-next-page` header.
+
+  This header is the ONLY safe signal. Guessing from `(= 100 (count got))` reads
+  page 1 as 'there is more' even when it is the last page, and then the loop
+  stops on the wrong condition; a caller that only ever fetched page 1 sees a
+  TRUNCATED list that looks like a complete one. That is exactly how 356 issues
+  read as the first page of them."
+  [resp]
+  (let [v (some-> (header resp "x-next-page") str str/trim not-empty)]
+    (when v (parse-long (re-find #"\d+" v)))))
+
 (defn- fetch-all
-  "Eagerly paginate all pages of an endpoint; tail-fn is (fn [page] -> tail)."
+  "Eagerly paginate all pages of an endpoint; tail-fn is (fn [page] -> tail).
+
+  Follows `x-next-page` and stops when it is absent — never by counting rows.
+  A non-sequential body (a single resource) is returned as-is, not paginated."
   [tail-fn]
-  (loop [page 1 acc []]
-    (let [body (api-json (tail-fn page))]
-      (if (seq body)
-        (recur (inc page) (into acc body))
+  (loop [page (long 1) acc []]
+    (let [resp (api-get (tail-fn page))
+          body (parse-body resp)
+          acc  (if (sequential? body) (into acc body) body)]
+      (if-let [n (next-page resp)]
+        (recur (long n) acc)
         acc))))
 
 ;; ---------------------------------------------------------------------------
@@ -459,6 +529,119 @@
         state (or (:state args) "opened")]
     (fetch-all #(str "projects/" pid "/issues?state=" state "&per_page=100&page=" %))))
 
+;; --- labels / boards / issues (the planner's tools) ---------------------------
+;; `state` must be `all` to see closed issues too: the default (`opened`) hides
+;; every delivery that has shipped, so a report built on the default is a report
+;; on HALF the project.
+(defn- state-param [args]
+  (let [s (some-> (:state args) str str/trim not-empty)]
+    (cond (nil? s) ""
+          (= "all" s) "&state=all"
+          :else (str "&state=" s))))
+
+(defn- label-param [args]
+  (let [l (some-> (:labels args) str str/trim not-empty)]
+    (if l (str "&labels=" (url-encode l)) "")))
+
+(defn- search-param [args]
+  (let [q (some-> (:search args) str str/trim not-empty)]
+    (if q (str "&search=" (url-encode q)) "")))
+
+(defn t-list-labels [args]
+  (let [pid (t-project-id (:project args))]
+    (fetch-all #(str "projects/" pid "/labels?per_page=100&page=" %))))
+
+(defn t-list-boards [args]
+  (let [pid (t-project-id (:project args))]
+    (fetch-all #(str "projects/" pid "/boards?per_page=100&page=" %))))
+
+(defn t-list-board
+  "One board WITH its lists, in board order. The board's own GET carries the
+  lists; /boards/lists does not exist (it 404s), and a list owns its :label, so
+  the label name has to be read out of it."
+  [args]
+  (let [pid (t-project-id (:project args))
+        bid (str (:board args))]
+    (api-json (str "projects/" pid "/boards/" bid))))
+
+(defn t-list-issues
+  "All issues in a project, filtered by state/labels/search, with `scope=all`.
+
+  `scope=all` is NOT optional: the default scope is the user's own issues, so a
+  project-wide report silently returns only what the token's owner created."
+  [args]
+  (let [pid (t-project-id (:project args))]
+    (fetch-all #(str "projects/" pid "/issues?scope=all&per_page=100&page=" %
+                     (state-param args) (label-param args) (search-param args)))))
+
+(defn t-list-board-issues
+  "Issues in a board, optionally one list (label)."
+  [args]
+  (let [pid (t-project-id (:project args))
+        bid (str (:board args))
+        label (some-> (:labels args) str str/trim not-empty)]
+    (fetch-all #(str "projects/" pid "/boards/" bid "/issues?per_page=100&page=" %
+                     (if label (str "&labels=" (url-encode label)) "")))))
+
+(defn t-get-issue [args]
+  (let [pid (t-project-id (:project args))]
+    (api-json (str "projects/" pid "/issues/" (str (:issue args))))))
+
+;; --- WRITES (gated by :allow-write on the instance) -------------------------
+
+(defn t-create-label [args]
+  (let [inst (writable-instance "create_label")
+        pid (t-project-id (:project args))
+        name (or (some-> (:name args) str str/trim not-empty)
+                 (throw (ex-info "name is required" {})))
+        ;; GitLab needs a colour on create; a label's colour is decoration here,
+        ;; so default it rather than making the caller invent one
+        color (or (some-> (:color args) str str/trim not-empty) "#428BCA")]
+    (api-write :post (str "projects/" pid "/labels")
+               {:name name :color color
+                :description (some-> (:description args) str str/trim not-empty)})))
+
+(defn t-update-issue
+  "Update an issue: add/remove labels, set title/description, open/close.
+
+  Adds and removes are SEPARATE GitLab parameters (`add_labels` /
+  `remove_labels`), never a single `labels` list: `labels` REPLACES the set, so a
+  report tool that means 'add this tag' would silently strip every other label
+  the ticket carries."
+  [args]
+  (let [inst (writable-instance "update_issue")
+        pid (t-project-id (:project args))
+        iid (str (:issue args))
+        state-event (some-> (:state_event args) str str/trim not-empty)]
+    (api-write :put (str "projects/" pid "/issues/" iid)
+               (cond-> {}
+                 (some-> (:add_labels args) str str/trim not-empty) (assoc :add_labels (:add_labels args))
+                 (some-> (:remove_labels args) str str/trim not-empty) (assoc :remove_labels (:remove_labels args))
+                 (some-> (:title args) str str/trim not-empty) (assoc :title (:title args))
+                 (some-> (:description args) str str/trim not-empty) (assoc :description (:description args))
+                 state-event (assoc :state_event state-event)))))
+
+(defn t-create-issue
+  [args]
+  (let [inst (writable-instance "create_issue")
+        pid (t-project-id (:project args))
+        title (or (some-> (:title args) str str/trim not-empty)
+                  (throw (ex-info "title is required" {})))]
+    (api-write :post (str "projects/" pid "/issues")
+               (cond-> {:title title}
+                 (some-> (:description args) str str/trim not-empty) (assoc :description (:description args))
+                 (some-> (:labels args) str str/trim not-empty) (assoc :labels (:labels args))
+                 (some-> (:assignee_ids args)) (assoc :assignee_ids (:assignee_ids args))))))
+
+(defn t-add-issue-note
+  [args]
+  (let [inst (writable-instance "add_issue_note")
+        pid (t-project-id (:project args))
+        body (or (some-> (:body args) str str/trim not-empty)
+                 (throw (ex-info "body is required" {})))]
+    (api-write :post (str "projects/" pid "/issues/" (str (:issue args)) "/notes")
+               {:body body})))
+
 ;; ---------------------------------------------------------------------------
 ;; Tool specs
 ;; ---------------------------------------------------------------------------
@@ -540,7 +723,85 @@
    {:name "gitlab_list_issues"
     :description "List issues for a project (state default opened)."
     :schema (json/write-str {:type :object :properties {:project (:project ps) :state {:type "string"}} :required ["project"]})
-    :fn (fn [a] (t-list-project-issues a))}])
+    :fn (fn [a] (t-list-project-issues a))}
+
+   ;; --- planner: labels, boards, issues ------------------------------------
+
+   {:name "gitlab_list_labels"
+    :description "List every label on a project (paginated). A board list keeps only the label it is keyed on, so the full label set — workflow tags included — is only available here."
+    :schema (json/write-str {:type :object :properties {:project (:project ps)} :required ["project"]})
+    :fn (fn [a] (t-list-labels a))}
+
+   {:name "gitlab_list_boards"
+    :description "List a project's issue boards (:id/:name). Each board's lists are only on the single-board GET."
+    :schema (json/write-str {:type :object :properties {:project (:project ps)} :required ["project"]})
+    :fn (fn [a] (t-list-boards a))}
+
+   {:name "gitlab_get_board"
+    :description "Get one board WITH its lists in board order (:id, :name, and each list's :label/:position). The board's own GET carries the lists; /boards/lists does not exist."
+    :schema (json/write-str {:type :object :properties {:project (:project ps) :board {:type "string"}} :required ["project" "board"]})
+    :fn (fn [a] (t-list-board a))}
+
+   {:name "gitlab_list_all_issues"
+    :description "List ALL issues in a project (open AND closed by default) with scope=all, filtered by state/labels/search. Use this rather than gitlab_list_issues for a project-wide report: the scope default is the token owner's own issues, and the state default is opened, so either default alone reports on a fraction of the project."
+    :schema (json/write-str {:type :object
+                             :properties {:project (:project ps)
+                                          :state {:type "string" :description "\"all\" (default), \"opened\" or \"closed\""}
+                                          :labels {:type "string" :description "Comma-separated label names, all must match"}
+                                          :search {:type "string" :description "Search title and description"}}
+                             :required ["project"]})
+    :fn (fn [a] (t-list-issues a))}
+
+   {:name "gitlab_list_board_issues"
+    :description "List the issues in a board, optionally restricted to one list (label)."
+    :schema (json/write-str {:type :object :properties {:project (:project ps) :board {:type "string"} :labels {:type "string"}} :required ["project" "board"]})
+    :fn (fn [a] (t-list-board-issues a))}
+
+   {:name "gitlab_get_issue"
+    :description "Get one issue by iid, including its full description."
+    :schema (json/write-str {:type :object :properties {:project (:project ps) :issue {:type "string"}} :required ["project" "issue"]})
+    :fn (fn [a] (t-get-issue a))}
+
+   ;; --- planner: WRITES (refused unless the instance is :allow-write) -------
+
+   {:name "gitlab_create_label"
+    :description "WRITE: create a project label. Refused unless the configured instance has :allow-write true. Idempotent in the sense that matters here — an existing label name 409s rather than duplicating."
+    :schema (json/write-str {:type :object
+                             :properties {:project (:project ps) :name {:type "string"}
+                                          :color {:type "string" :description "e.g. #428BCA (default)"}
+                                          :description {:type "string"}}
+                             :required ["project" "name"]})
+    :fn (fn [a] (t-create-label a))}
+
+   {:name "gitlab_update_issue"
+    :description "WRITE: add or remove labels, set the title/description, or close/reopen an issue. Refused unless the configured instance has :allow-write true. add_labels/remove_labels are separate on purpose: GitLab's `labels` REPLACES the whole set, so passing it would strip every label the ticket already carries."
+    :schema (json/write-str {:type :object
+                             :properties {:project (:project ps)
+                                          :issue {:type "string"}
+                                          :add_labels {:type "string" :description "Comma-separated labels to add"}
+                                          :remove_labels {:type "string" :description "Comma-separated labels to remove"}
+                                          :title {:type "string"}
+                                          :description {:type "string"}
+                                          :state_event {:type "string" :enum ["close" "reopen"]}}
+                             :required ["project" "issue"]})
+    :fn (fn [a] (t-update-issue a))}
+
+   {:name "gitlab_create_issue"
+    :description "WRITE: create an issue. Refused unless the configured instance has :allow-write true."
+    :schema (json/write-str {:type :object
+                             :properties {:project (:project ps) :title {:type "string"}
+                                          :description {:type "string"}
+                                          :labels {:type "string"}
+                                          :assignee_ids {:type "array" :items {:type "integer"}}}
+                             :required ["project" "title"]})
+    :fn (fn [a] (t-create-issue a))}
+
+   {:name "gitlab_add_issue_note"
+    :description "WRITE: comment on an issue. Refused unless the configured instance has :allow-write true."
+    :schema (json/write-str {:type :object
+                             :properties {:project (:project ps) :issue {:type "string"} :body {:type "string"}}
+                             :required ["project" "issue" "body"]})
+    :fn (fn [a] (t-add-issue-note a))}])
 
 (defn- normalize-args
   "Keywordize MCP tool-argument keys. Arguments arrive STRING-keyed over the
@@ -582,7 +843,9 @@
   (when (nil? @config*) (load-config!))
   (let [{:keys [instances by-name]} @config*
         instance-names (mapv :name instances)
-        instance-summaries (mapv (fn [i] {:name (:name i) :url (:url i)}) instances)]
+        instance-summaries (mapv (fn [i] {:name (:name i) :url (:url i)
+                                          :allow-write (boolean (:allow-write i))})
+                                 instances)]
     (into
      (mapv wrap-args
            [{:name "gitlab_list_instances"

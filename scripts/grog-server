@@ -30,6 +30,35 @@ log="$state/spine.log"
 pidfile="$state/spine.pid"
 mkdir -p "$state"
 
+# --- inherited transport settings are a TRAP, so say so out loud --------------
+#
+# A shell that once ran the Electron smoke harness has GROG_SERVER_* exported,
+# and an AppImage/desktop launch passes its own set to everything it spawns
+# (main.js sets GROG_SERVER_NO_TCP=1, GROG_MCP_HTTP=0, ... for a CLIENT-owned
+# spine). A child inherits those, so `grog-server` silently runs a DIFFERENT
+# transport than the operator asked for — and because the failure is "a listener
+# I expected is missing", it reads as a code bug. It has cost real debugging
+# time twice.
+#
+# So: report what was inherited, then neutralise the ones that change the
+# transport. Deliberately NOT a hard failure — a systemd unit or a deliberate
+# `GROG_SERVER_NO_TCP=1` is legitimate — but silence is what made this costly.
+inherited="$(env | grep '^GROG_SERVER_' | sort || true)"
+if [ -n "$inherited" ]; then
+  echo "grog-server: INHERITED GROG_SERVER_* from the calling environment:" >&2
+  echo "$inherited" | sed 's/^/    /' >&2
+  # Strip ONLY what removes a listener, and leave the operator's own choices
+  # (PORT / BIND / TOKEN / SOCKET) alone: those are deliberate, and an inherited
+  # GROG_SERVER_PORT is far likelier to be a wanted port than a stray one.
+  for v in GROG_SERVER_NO_SOCKET GROG_SERVER_NO_TCP; do
+    if [ -n "${!v:-}" ]; then
+      echo "    unsetting $v (was '${!v}') — it would silently drop a listener" >&2
+      unset "$v"
+    fi
+  done
+  echo "  -> PORT/BIND/TOKEN are passed through as given; re-set them if you meant otherwise." >&2
+fi
+
 # --- how to start the spine ---------------------------------------------------
 # THE SOURCE TREE FIRST when there is one, because a stale `target/grog-spine.jar`
 # silently runs LAST WEEK'S spine — the exact failure this script's first test run

@@ -136,15 +136,22 @@
       :else (do (Thread/sleep 1000) (recur)))))
 (def rows (rpc "sessions" {}))
 
-(def mine (first (filter #(= (str sess-id) (str (:id %))) rows)))
+;; A SESSION THAT NEVER SPOKE IS NOT A ROW, so "parked" here means GONE from the
+;; list — its record is the ticket that leaves the id findable, and the row was
+;; never there to say anything (see `session-store/blank?`). What this asserts is
+;; therefore "the spine unloaded it on its own", which is what `:live?` reported
+;; above and what the record below proves.
+(def mine (first (filter #(= (str sess-id) (str (:id %)))
+                        (filter :live? rows))))
 (when-not mine
   (let [lf (io/file site "spine.log")]
     (println "     no parked row for" sess-id)
     (when (.exists lf)
       (doseq [l (take-last 12 (str/split-lines (slurp lf)))] (println "       " l)))))
-(check! "the idle session was PARKED by the spine itself, with no client asking"
-        (str "parked") (str (:state mine)))
-(check! "…and it is no longer live in memory" false (boolean (:live? mine)))
+(check! "the idle session was UNLOADED by the spine itself, with no client asking"
+        nil mine)
+(check! "…and it is no longer live in memory" false
+        (boolean (some #(and (= (str sess-id) (str (:id %))) (:live? %)) rows)))
 (def rec-file (io/file (str (System/getProperty "user.home"))
                        "grog-projects" "bank-test" "state" "sessions"))
 (check! "…a record file exists for the project" true

@@ -144,10 +144,28 @@
 ;; This is the case the old gate excluded. The session never left memory, so the
 ;; spine sets no `:resumed?`; the count is the only signal, and it must be there.
 (def live-resume (rpc "resume" {:id sid}))
+;; see section 2 of `session-rpc-smoke`: a `resume` over the wire answers with
+;; `session-reply`, which is the shape this pins; `client/resume!` is the live
+;; map it wraps, and `session-reply` is what the contract is about.
 (check! "resume on a LIVE session reports the count" 3
         (long (or (:messages-count live-resume) 0)))
 (check! "…and history still returns the conversation" 3
         (count (or (rpc "history" {:id sid}) [])))
+
+(println "\n=== 4b. `open` on the project RESUMES its parked conversation ===")
+;; THE OTHER FACE OF THE SAME BUG. `open` on a project whose session had been
+;; auto-parked (or whose tab was closed and reaped) found nothing live and
+;; MINTED a new, empty session beside the parked conversation: the project
+;; opened, the conversation did not. It now resumes the project's own record
+;; (see `open` in the adapter), so this pins both halves — the SAME id comes
+;; back, and the tab can be painted.
+(def reopened (rpc "open" {:project project}))
+(check! "open on a project with no live session resumes its own record" (str sid)
+        (str (:id reopened)))
+(check! "…and the tab has a conversation to paint" 3
+        (long (or (:messages-count reopened) 0)))
+(check! "…and it is not a second, empty session in the list" 1
+        (count (filter #(= project (str (:project %))) (rpc "sessions" {}))))
 
 (println "\n=== 4. `open` on a project whose session is LIVE reports history ===")
 ;; The startup path a fresh window takes.

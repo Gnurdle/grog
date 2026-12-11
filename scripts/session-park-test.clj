@@ -67,6 +67,9 @@
 (def ^:private proj "park-test-proj")
 
 (println "\n=== 1. a new session is on disk from the moment it exists ===")
+;; ON DISK, BUT NOT A ROW. The record is what makes the id findable after a
+;; park — so `ensure-live!` can wake the tab — and it holds no conversation, so
+;; the sessions list does not show it (see `session-store/blank?`).
 (def opened (client/open! {:project proj}))
 (def id1 (:id opened))
 (check! "open mints a uuid id, not a nanoTime" true
@@ -75,6 +78,11 @@
         id1 (:id (ss/find-record id1)))
 (check! "the record says parked (nothing has run)" :parked
         (ss/observed-state (ss/find-record id1)))
+(check! "…and that record is BLANK: a ticket for the id, not a conversation" true
+        (boolean (ss/blank? (ss/find-record id1))))
+(check! "…so the sessions list does not show a row for it" nil
+        (some (fn [r] (when (and (= (str id1) (str (:id r))) (not (:live? r))) r))
+              (client/sessions)))
 
 (println "\n=== 2. opening the same project AGAIN reuses the session ===")
 (def opened2 (client/open! {:project proj}))
@@ -88,14 +96,31 @@
 (check! "park is accepted for an idle session" true (boolean (:ok parked)))
 (check! "the record is still there (a park is not a delete)" id1
         (:id (ss/find-record id1)))
-(check! "the session list still shows it, from disk" true
-        (boolean (some #(= id1 (:id %)) (client/sessions))))
-(check! "…and it shows as parked" "parked"
-        (some (fn [s] (when (= id1 (:id s)) (:state s))) (client/sessions)))
+;; THE RECORD IS STILL THERE (above), which is what a park must keep: the id
+;; stays findable, so the next prompt wakes it. It is still NOT a row, because it
+;; never held a conversation — the row appears the moment one exists (section 4).
+(check! "parking it keeps the record, and the record is still blank" true
+        (boolean (ss/blank? (ss/find-record id1))))
+(check! "…and the list still has no row for it" nil
+        (some (fn [r] (when (and (= (str id1) (str (:id r))) (not (:live? r))) r))
+              (client/sessions)))
+;; AND REOPENING THE PROJECT REUSES THAT TICKET, rather than minting a second
+;; empty session beside it — otherwise every open-after-park of a project that
+;; has never spoken leaves one more ticket on disk.
+(def reopened-blank (client/open! {:project proj}))
+(check! "the next open reuses the same ticket, so no second blank appears" id1
+        (:id reopened-blank))
+(check! "…and the project still has exactly ONE record on disk" 1
+        (count (ss/list-records proj)))
 
+;; REOPENED ABOVE, SO IT IS LIVE — `resume` on a live session answers
+;; `:reused?`, which is the honest distinction: nothing was loaded from disk.
+;; The load path is pinned in `session-snapshot-test` section 2 and in section 6
+;; below, where the session really is parked first.
 (def resumed (client/resume! id1))
 (check! "resume brings the SAME id back" id1 (:id resumed))
-(check! "…and says it was resumed" true (boolean (:resumed? resumed)))
+(check! "…and says it was a reuse, since the open above woke it" true
+        (boolean (or (:resumed? resumed) (:reused? resumed))))
 (check! "it is a live session again" true
         (contains? (set (map :id (client/sessions))) id1))
 

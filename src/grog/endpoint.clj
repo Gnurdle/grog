@@ -103,6 +103,31 @@
       (try (some-> (get-in (require 'grog.config) [:server :bind]) not-empty))
       "127.0.0.1"))
 
+(defn static-token
+  "A token CHOSEN BY THE OPERATOR, or nil to have one minted per start.
+
+  This exists because of an asymmetry that made the remote case unusable:
+  `clients/web/src/main/main.js` has always read `GROG_SERVER_TOKEN` to present
+  on a remote attach, but nothing on the SPINE side ever read it — the token was
+  unconditionally `random-token`, minted at startup and published only to the
+  local rendezvous file (0600). So widening the bind for a second machine left a
+  client that could never satisfy the check: it had no way to learn the secret,
+  and `authorized?` fails closed on an empty one.
+
+  Deliberately NOT the default, and deliberately a loopback-only convenience.
+  A fixed secret is worse than a per-start random token on a reachable bind
+  (it outlives the process, and it can be committed), so:
+
+    * nil (unset)  -> `random-token`, the normal local case;
+    * set, bind is LOOPBACK -> honoured, with a warning: fine, and useful for a
+      systemd unit that must survive restarts with a stable secret;
+    * set, bind is NOT loopback -> honoured, but loudly warned, because that is
+      the combination where a stale secret is a door left open. There is still
+      no TLS here — SSH port-forwarding remains the recommendation for
+      crossing machines (`doc/session-persistence.md` §6.4.5)."
+  ^String []
+  (some-> (System/getenv "GROG_SERVER_TOKEN") str/trim not-empty))
+
 (defn loopback? [^String h]
   (contains? #{"127.0.0.1" "localhost" "::1" "[::1]"} (str/lower-case (str h))))
 

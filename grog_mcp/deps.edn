@@ -10,6 +10,12 @@
         ;; stderr). Symlinks are NOT an alternative: git stores them as
         ;; symlinks, Windows checks them out as plain text files, and
         ;; tools.build's copy-dir silently skips them.
+        ;; the shared associative-memory store (`grog.kv-store`) lives in the
+        ;; root grog project, NOT copied here: the CLI's own `assoc_*` tools
+        ;; (src/grog/assoc_memory.clj) and this bundle's (src/grog_mcp/memory.clj)
+        ;; must read the SAME snapshot, and two copies of the migrator would drift
+        ;; — one would rename the db while the other still looked for it.
+        grog/grog                 {:local/root ".."}
         grog/grog-alpaca         {:local/root "../grog-alpaca"}
         grog/grog-babashka       {:local/root "../grog-babashka"}
         grog/grog-fetch          {:local/root "../grog-fetch"}
@@ -38,7 +44,8 @@
         org.postgresql/postgresql {:mvn/version "42.7.4"}
         ;; grog-search reads the Brave key from the OS keyring
         com.github.javakeyring/java-keyring {:mvn/version "1.0.4"}
-        ;; assoc-memory store (Clojure repl of grog-memory) — SQLite via JDBC
+        ;; SQLite for the ONE-WAY migration of a legacy `mem.db` only — the store
+        ;; itself is `grog.kv-store`'s EDN release (see the root grog deps.edn).
         org.xerial/sqlite-jdbc {:mvn/version "3.45.1.0"}
         org.slf4j/slf4j-nop {:mvn/version "2.0.3"}
         ;; Streamable-HTTP MCP server transport (the SAME library ECA uses as an

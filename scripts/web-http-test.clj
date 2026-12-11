@@ -101,7 +101,7 @@
     (check "traversal does not leak /etc/passwd"
            (not (str/includes? (or body "") "root:"))))
 
-  (.stop ^com.sun.net.httpserver.HttpServer (::web/server srv))
+  (.stop ^com.sun.net.httpserver.HttpServer (::web/server srv) 0)
   (println)
   (if (pos? @failures)
     (do (println (str "web-http-test: FAILED - " @failures " check(s)")) (System/exit 1))

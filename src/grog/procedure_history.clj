@@ -2,11 +2,12 @@
   "RUN HISTORY for procedures — the answer to `when did this last pass, and what
   changed since?`
 
-  Kept in the project's OWN memory store (`<project>/state/mem.db`), because that is
-  where a project's durable facts live (`grog.assoc-memory`), and because a procedure
-  belongs to one project. The key shape is `procedure.<id>.run.<UTC>` — a zero-padded,
-  UTC, sortable key, so `SELECT … WHERE key LIKE 'procedure.x.run.%' ORDER BY key DESC
-  LIMIT 1` is the last run and no index is needed (`key` is the PRIMARY KEY).
+  Kept in the project's OWN memory store (`<project>/state/mem.edn`, text snapshot
+  beside the legacy `mem.db`), because that is where a project's durable facts live
+  (`grog.assoc-memory`), and because a procedure belongs to one project. The key shape
+  is `procedure.<id>.run.<UTC>` — a zero-padded, UTC, sortable key, so `SELECT … WHERE
+  key LIKE 'procedure.x.run.%' ORDER BY key DESC LIMIT 1` is the last run and no index is
+  needed.
 
   WHY A SEPARATE NAMESPACE instead of a call through the MCP memory tools: history is
   written by the RUNNER, and the runner must work with no model and no MCP bundle — a
@@ -19,35 +20,27 @@
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [grog.kv-store :as kv]
             [grog.projects :as projects]
             [grog.version :as version])
   (:import (java.io File)
            (java.time Instant)
-           (java.time.format DateTimeFormatter)
-           (java.util Date)))
+           (java.time.format DateTimeFormatter)))
 
 ;; ---------------------------------------------------------------------------
 ;; the store
 ;; ---------------------------------------------------------------------------
 
 (def ^:private table-name
-  "THE REAL TABLE. `grog.assoc-memory` names its table **assoc**, not `memory` —
-  measured against `engage-box/state/mem.db`, whose only table is `assoc` with
-  columns key/value/updated_at. The first version of this namespace created its own
-  table called `memory`, which means every run it 'recorded' went somewhere NOTHING
-  ELSE READS: the history looked implemented and was invisible to the assistant that
-  was supposed to use it. History in a private table is not history."
+  "THE REAL STORE. `grog.assoc-memory` uses the same store — the text snapshot
+  (`<project>/state/mem.edn`) that replaced the SQLite `assoc` table. History and
+  assoc tools read and write the same file, so a rule or a run written by either is
+  visible to the other."
   "assoc")
-
-(def ^:private ddl
-  (str "CREATE TABLE IF NOT EXISTS " table-name " ("
-       "key TEXT PRIMARY KEY, "
-       "value BLOB NOT NULL, "
-       "updated_at TEXT)"))
 
 
 (defn store-file
-  "The project's default store (`<project>/state/mem.db`), or nil when there is no
+  "The project's default store (`<project>/state/mem.db`; the text snapshot `mem.edn` lives beside it), or nil when there is no
   active project — in which case there is nowhere honest to put a run.
 
   PUBLIC because the DRAFTER (`grog.teach.draft`) reads the SAME store for the rules
@@ -57,13 +50,7 @@
   ^File []
   (some-> (projects/active-memory-db-path) io/file))
 
-(defn open [^File f]
-  (Class/forName "org.sqlite.JDBC")
-  (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" (.getPath f))))
 
-(defn ensure-schema! [conn]
-  (with-open [st (.createStatement conn)]
-    (.execute st ddl)))
 
 (defn- now-key
   "`20261122T143005Z` — UTC, zero-padded, sortable. The padding is the point: an
@@ -107,17 +94,7 @@
                 :grog-version (version/version)}
           json (cheshire-generate body)]
       (.mkdirs (.getParentFile f))
-      (with-open [conn (open f)]
-        (ensure-schema! conn)
-        (with-open [ps (.prepareStatement conn
-                        (str "INSERT INTO " table-name
-                             " (key,value,updated_at) VALUES(?,?,?) "
-                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
-                             "updated_at=excluded.updated_at"))]
-          (.setString ps 1 k)
-          (.setBytes ps 2 (.getBytes ^String json "UTF-8"))
-          (.setString ps 3 (str (Instant/now)))
-          (.executeUpdate ps)))
+      (kv/set! f k json)
       {:key k :db (.getPath f)})
     {:skipped :no-active-project}))
 
@@ -125,47 +102,32 @@
 ;; reading it back
 ;; ---------------------------------------------------------------------------
 
-(defn- parse-value [^bytes b]
-  (let [s (String. b "UTF-8")]
-    (try (json/parse-string s true)
-         (catch Throwable _ s))))
+(defn- parse-value [s]
+  (try (json/parse-string s true)
+       (catch Throwable _ s)))
 
 (defn last-run
   "The most recent run of `procedure-id`, or nil. Newest first by KEY, which sorts
   chronologically because it is zero-padded UTC."
   [procedure-id]
   (when-let [^File f (store-file)]
-    (when (.exists f)
-      (with-open [conn (open f)]
-        (ensure-schema! conn)
-        (with-open [ps (.prepareStatement conn
-                        (str "SELECT key,value FROM " table-name " WHERE key LIKE ? "
-                             "ORDER BY key DESC LIMIT 1"))]
-          (.setString ps 1 (str "procedure." procedure-id ".run.%"))
-          (with-open [rs (.executeQuery ps)]
-            (when (.next rs)
-              {:key (.getString rs 1)
-               :run (parse-value (.getBytes rs 2))})))))))
+    (let [entries (kv/all-entries f)
+          matches (map (fn [[k v]] {:key k :run (parse-value v)})
+                       (filter (fn [[k _]] (str/starts-with? k (str "procedure." procedure-id ".run.")))
+                               entries))]
+      (when (seq matches)
+        (first (reverse (sort-by :key matches)))))))
 
 (defn recent-runs
   "The last `n` runs of `procedure-id`, newest first."
   ([procedure-id] (recent-runs procedure-id 10))
   ([procedure-id n]
    (when-let [^File f (store-file)]
-     (when (.exists f)
-       (with-open [conn (open f)]
-         (ensure-schema! conn)
-         (with-open [ps (.prepareStatement conn
-                         (str "SELECT key,value FROM " table-name " WHERE key LIKE ? "
-                              "ORDER BY key DESC LIMIT ?"))]
-           (.setString ps 1 (str "procedure." procedure-id ".run.%"))
-           (.setInt ps 2 (int n))
-           (with-open [rs (.executeQuery ps)]
-             (loop [acc []]
-               (if (.next rs)
-                 (recur (conj acc {:key (.getString rs 1)
-                                   :run (parse-value (.getBytes rs 2))}))
-                 acc)))))))))
+     (let [entries (kv/all-entries f)
+           matches (map (fn [[k v]] {:key k :run (parse-value v)})
+                        (filter (fn [[k _]] (str/starts-with? k (str "procedure." procedure-id ".run.")))
+                                entries))]
+       (vec (take n (reverse (sort-by :key matches))))))))
 
 (defn summarize-last
   "One line for a listing: `last run 2026-11-22T14:30:05Z — ok (3 step(s), 812 ms)`.

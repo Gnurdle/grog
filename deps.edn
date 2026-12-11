@@ -17,7 +17,11 @@
         org.boofcv/boofcv-feature {:mvn/version "1.2.2"}
         ;; macOS Keychain / Windows Credential Manager / Linux Secret Service (GNOME/KDE)
         com.github.javakeyring/java-keyring {:mvn/version "1.0.4"}
-        ;; associative-memory tools backed by a local SQLite file (java.sql / JDBC DriverManager)
+        ;; SQLITE IS A MIGRATION DEPENDENCY, NOT THE STORE. The memory store is a
+        ;; plain map released to an EDN file (`grog.kv-store`); this driver is
+        ;; linked for exactly one thing — reading a legacy `mem.db` so it can be
+        ;; converted and renamed `.deprecated`. Nothing opens it after that, and no
+        ;; store operation goes through SQL.
         org.xerial/sqlite-jdbc {:mvn/version "3.45.1.0"}
         ;; PROCEDURES: a procedure file is EDN whose FORM HEAD IS ITS TYPE, so it
         ;; needs a reader that (a) keeps symbols exactly as written (an
@@ -40,6 +44,14 @@
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.13"}}
           :ns-default build}
   :eca-test {:main-opts ["-m" "grog.eca-test"]}
+  ;; WEB CLIENT: serve `resources/public/` and put the browser on the spine's own
+  ;; hub over HTTP (`grog.web`). Same src/deps as everything else — no separate
+  ;; toolchain, which is the point: a second build is a second thing to rot.
+  ;;   clojure -M:web serve            # loopback, token printed by the server
+  ;;   clojure -M:web serve --port 8124
+  ;; `:web` adds no dependencies; `grog.web` needs only `cheshire` (already here)
+  ;; and the JDK's own `com.sun.net.httpserver`.
+  :web {:main-opts ["-m" "grog.web"]}
   :jline-native {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
   ;; GraalVM native-image for the backend (grog.server). `graal-build-time`
   ;; makes Clojure classes initialize at build time so the image doesn't do the

@@ -119,10 +119,21 @@
 (check! "the client takes a watch, as an open tab does" 1
         (:result (rpc "watch" {:id sess-id})))
 
-;; the reaper ticks every 30s; give it room to make the decision
-(def parked (wait-until rpc sess-id #(and % (false? (:live? %))) 90000))
-(check! "the idle session was parked out of memory" false (boolean (:live? parked)))
-(check! "…and its record says parked" "parked" (str (:state parked)))
+;; the reaper ticks every 30s; give it room to make the decision. THIS session
+;; never spoke, so it has a TICKET on disk and no row in the list: the wait is
+;; for the row to be gone, which is the same event as "unloaded from memory".
+(def parked (wait-until rpc sess-id #(nil? %) 90000))
+(check! "the idle session was parked out of memory" nil parked)
+;; ITS RECORD IS STILL THERE, and that is the whole point: a record is what
+;; makes a parked id findable, so `ensure-live!` can wake it. It is not a ROW
+;; (it says nothing about a conversation — see `session-store/blank?`).
+(def rec-file (io/file (str (System/getProperty "user.home"))
+                       "grog-projects" "revive-idle" "state" "sessions"
+                       (str (subs sess-id (inc (.lastIndexOf ^String sess-id "#"))) ".edn")))
+(check! "…and a record was left on disk for it, so the id is findable" true
+        (boolean (.exists rec-file)))
+(check! "…which the list does NOT show, because it holds no conversation" nil
+        (row-for rpc sess-id))
 
 ;; ---------------------------------------------------------------------------
 (println "\n=== 2. the next prompt REVIVES it instead of failing ===")

@@ -9,9 +9,11 @@
   Rationale & tradeoffs:
     * Per-MCP composability is preserved: each tool is defined in its own
       grog-*.main namespace, and the bundle just collects them (see :servers).
-    * `grog-memory` (Python) intentionally stays separate — SQLite/FastMCP was
-      the cleanest zero-dep impl, and it guards the memory store from a native
-      crash in the JVM bundle.
+    * The store is `grog.kv-store` (a TEXT snapshot), reached from the root
+      grog project via `:local/root` — NOT a second copy. The CLI's own
+      `assoc_*` tools and this bundle's read and write the SAME snapshot, so a
+      rule written by one is visible to the other. (The Python
+      `grog-memory/` server that this replaced is gone.)
     * Failure isolation is reduced: a native crash (e.g. Tesseract) now takes
       the bundle down instead of one tool. Use --server <id> to run a single
       server standalone when you want that isolation back.
@@ -63,7 +65,7 @@
    :grog-gitlab         {:name "grog-gitlab" :version "0.2.0" :tools 'grog-gitlab.main/build-tools}
    :grog-homeassistant  {:name "grog-homeassistant" :version "0.1.0" :tools 'grog-homeassistant.main/build-tools}
    :grog-alpaca         {:name "grog-alpaca" :version "0.1.0" :tools 'grog-alpaca.main/build-tools}
-   :grog-memory         {:name "grog-memory" :version "1.30.0" :tools 'grog-mcp.memory/tools}})
+   :grog-memory         {:name "grog-memory" :version "2.0.0" :tools 'grog-mcp.memory/tools}})
 
 (def server-ids (set (keys servers)))
 

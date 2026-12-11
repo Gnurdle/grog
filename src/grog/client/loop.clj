@@ -1510,7 +1510,7 @@
 
 (defrecord LoopClient []
   client/Client
-  (open [_ opts]
+  (open [this opts]
     ;; REUSE, DO NOT DUPLICATE. Before this, every `open` on a project already
     ;; held minted a SECOND session for it (`server.clj` had to dedupe by project
     ;; name to hide that), and a client that reconnected got a fresh, empty
@@ -1518,14 +1518,52 @@
     (if-let [existing (some #(when (= (str (:project %)) (str (:project opts)))
                                %)
                             (vals @!sessions))]
-      {:id (:id existing) :project (:project existing) :state (:state existing)
+      ;; `:state` COMES FROM `record-status`, NOT FROM THE CHAT STATE. The chat
+      ;; state's `:status` is ECA residue and is `"idle"` for a live session
+      ;; with no turn in flight, so `open` answered `"parked"` for a session the
+      ;; sessions list (which reads `record-status`) called `"running"` — two
+      ;; answers for one session, and a caller that believes the wrong one reaps
+      ;; or waits on the wrong thing.
+      {:id (:id existing) :project (:project existing)
+       :state (name ((:record-status existing)))
        :reused? true}
-      (let [s (make-session! opts)]
+      ;; NOTHING LIVE: THE PROJECT'S OWN CONVERSATION IS STILL ON DISK, SO
+      ;; RESUME IT. This is the half that was missing, and it is what "clicking
+      ;; a background project doesn't open it" is: the session had been
+      ;; auto-parked (or its tab tried and dropped), `!sessions` had nothing
+      ;; for the project, and this fell through to `make-session!` — a NEW,
+      ;; EMPTY session beside the parked conversation, which then got persisted
+      ;; as a second row saying the same project name.
+      (let [rec (or (session-store/current-record (:project opts))
+                    ;; NO CONVERSATION, BUT A TICKET: a session of this
+                    ;; project existed, never spoke, and was parked. Resume
+                    ;; THAT rather than minting a second empty session beside
+                    ;; it — otherwise every open-after-park of a project that
+                    ;; has never spoken leaves one more ticket on disk, and the
+                    ;; tickets are exactly what the list must not show.
+                    (first (session-store/list-records (:project opts))))
+            ;; THE CALLER'S HOOKS GO WITH IT. `make-session!` takes
+            ;; `:on-state`/`:console`/`:quit!`, and a session built without
+            ;; them is one whose state nobody holds: the server's console
+            ;; publisher would resolve a state that never arrives, and a
+            ;; `client/open!` caller gets a map it cannot dereference. So the
+            ;; resume goes through `make-session!` with the record and the
+            ;; caller's opts together — ONE construction, one set of hooks, and
+            ;; the record as the only difference.
+            s (make-session! (if rec (assoc opts :resume-record rec) opts))]
         (swap! !sessions assoc (:id s) s)
-        ;; a new session is on disk from the moment it exists, so the sessions
-        ;; list is never missing one that is actually running
+        ;; `:state` is the LIVE state map, as `open` has always answered;
+        ;; `:resumed?` says this came from the project's own record, which is
+        ;; what the caller needs to know to skip an empty-tab message.
+        ;;
+        ;; A NEW SESSION IS ON DISK FROM THE MOMENT IT EXISTS — that is what
+        ;; makes an id findable after a park, and so what makes `ensure-live!`
+        ;; able to wake the tab. What it is NOT is a ROW: `blank?` keeps it out
+        ;; of the sessions list and out of `current-record`, so the list cannot
+        ;; collect one empty entry per (project, process).
         (try ((:persist! s)) (catch Throwable _ nil))
-        {:id (:id s) :project (:project s) :state (:state s)})))
+        {:id (:id s) :project (:project s) :state (:state s)
+         :resumed? (boolean rec)})))
 
   ;; CLOSE = DETACH. The record stays: closing a tab is "I am done looking at
   ;; this", and until now it was a quiet destroy that also leaked the worker
@@ -1603,6 +1641,14 @@
                              @!sessions))
           parked (->> (session-store/list-all)
                       (remove (fn [r] (contains? live (str (:id r)))))
+                      ;; A BLANK RECORD IS A TICKET, NOT A ROW. It exists so a
+                      ;; parked id can be woken (`ensure-live!`), and it says
+                      ;; nothing about a conversation: on this machine 59 of 260
+                      ;; records were of that kind, each one rendering as a row
+                      ;; with only its project's name and "0 msg" — which reads
+                      ;; as a duplicate of the project. See
+                      ;; `session-store/visible?`.
+                      (filter session-store/visible?)
                       (map (fn [r] (assoc (session-store/summarize r false)
                                           :live? false
                                           ;; a parked session is not running at

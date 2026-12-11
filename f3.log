@@ -1,0 +1,11 @@
+=== compact: repaired at every budget, newest message kept
+  budget 3000            msgs  7 roles [:s :u :u :a :t :a :t]   orphan calls ()    orphan results ()
+  budget 2000            msgs  5 roles [:s :u :u :a :t]         orphan calls ()    orphan results ()
+  budget 1000            msgs  3 roles [:s :u :u]               orphan calls ()    orphan results ()
+  budget 600             msgs  3 roles [:s :u :u]               orphan calls ()    orphan results ()
+  budget 200             msgs  3 roles [:s :u :u]               orphan calls ()    orphan results ()
+  budget 50              msgs  3 roles [:s :u :u]               orphan calls ()    orphan results ()
+
+=== distill: tool payload dropped, tail KEPT
+  distill                msgs  3 roles [:s :u :u]               orphan calls ()    orphan results ()
+  tool results kept: 0   (the tool message stays, only its payload goes)

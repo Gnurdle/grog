@@ -1191,6 +1191,35 @@
                  (check! "…with the actual words that were said"
                          true (boolean (some #(re-find #"still running" (str (:text %))) segs))))))
 
+      ;; A "BACKGROUND" ROW — LIVE, and nobody looking at it — IS ATTACHED BY
+      ;; PROJECT, not resumed by id. This is the row the picker chips green, and
+      ;; clicking it used to send `resume`: the row's button was chosen by
+      ;; `:live?` while `:session-attach` chose by "do I hold a tab", so the two
+      ;; disagreed exactly here. `open` is the call that means "attach me to
+      ;; this project's session", and it answers with a `messages-count` so the
+      ;; tab is painted — which `resume` on an awake session would not.
+      (.then (fn [_]
+               (println "
+a 'background' row is opened, not resumed:")
+               (reset! sent [])
+               (stub! {"open" {:id "bg#7" :project "beta" :state "parked"
+                               :messages-count 4
+                               :model "qwen3-32b" :trust false :running? false
+                               :version "grog 0.4.3"}
+                       "history" [{:role "user" :content "the thread so far"}
+                                  {:role "assistant" :content "and its answer"}]})
+               (rf/dispatch-sync [:session-attach "bg#7" "beta" true])
+               (settle)))
+      (.then (fn [_]
+               (check! "a live row is opened BY PROJECT, so the spine can find it"
+                       [["open" {:project "beta"}]] (filter #(= "open" (first %)) @sent))
+               (check! "…and it is NOT resumed by id (which would not paint it)"
+                       [] (filter #(= "resume" (first %)) @sent))
+               (check! "…the tab is a real tab"
+                       true (boolean (some #{"bg#7"} @(rf/subscribe [:order]))))
+               (check! "…and it is painted from the count open answered with"
+                       [["history" {:id "bg#7"}]] (filter #(= "history" (first %)) @sent))))
+
       ;; A BRAND-NEW session has no conversation, so it must not pay an RPC for
       ;; one. This is what the count is for — the gate is not "always ask".
       (.then (fn [_]

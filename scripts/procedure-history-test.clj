@@ -186,25 +186,22 @@
   (check! "…and for the agent one" :agent
           (:provenance (first (filter #(= "auto" (:id %)) rows)))))
 
-(println "\n=== 7b. history lands in the REAL table (`assoc`), not a private one ===")
+(println "\n=== 7b. history lands in the REAL store (the text snapshot), not a private one ===")
 ;; The first version created its own table called `memory`. Every run it "recorded"
 ;; went somewhere nothing else reads — history looked implemented and was invisible
-;; to the assistant supposed to use it. So: the key must be readable with a plain
-;; query against `assoc`, the table grog.assoc-memory actually uses.
+;; to the assistant supposed to use it. The store is now a text snapshot (see
+;; grog.kv-store), so the check is: a run is visible via the same text snapshot the
+;; assoc tools use.
+(require '[grog.kv-store :as kv])
 (let [db (java.io.File. (str db-path))
       _ (p/run-procedure (p/load-procedure dir "good") {:emit (fn [_])})
-      conn (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" (.getPath db)))]
-  (with-open [c conn]
-    (let [tables (with-open [ps (.prepareStatement c "select name from sqlite_master where type='table'")]
-                   (with-open [rs (.executeQuery ps)]
-                     (loop [acc #{}]
-                       (if (.next rs) (recur (conj acc (.getString rs 1))) acc))))
-          found (with-open [ps (.prepareStatement c "select count(*) from assoc where key like ?")]
-                  (.setString ps 1 "procedure.good.run.%")
-                  (with-open [rs (.executeQuery ps)] (.next rs) (.getLong rs 1)))]
-      (check-true! "the store has the real `assoc` table" (contains? tables "assoc"))
-      (check-true! "a run is visible in `assoc`" (pos? found))
-      (check! "…and there is NO private `memory` table" false (contains? tables "memory")))))
+      snapshot (kv/snapshot-file db)]
+  (check-true! "a snapshot exists (the text source of truth)" (.exists snapshot))
+  (let [entries (kv/all-entries db)
+        runs (filter (fn [[k _]] (str/starts-with? k "procedure.good.run.")) entries)]
+    (check-true! "a run is visible in the snapshot" (pos? (count runs))))
+  (check! "the legacy db is either gone or renamed to .deprecated" false
+          (boolean (.exists db))))
 
 (println "\n=== 8. summarize-last is honest when there is no history ===")
 (check! "an unseen procedure has no summary" nil (h/summarize-last "never-ran-ever"))

@@ -1,5 +1,5 @@
 (ns grog-mcp.memory
-  "grog-memory — associative key/value store backed by SQLite over JDBC.
+  "grog-memory — associative key/value store backed by a TEXT snapshot (`grog.kv-store`).
 
   Served by the consolidated grog-mcp bundle, byte-compatible with the
   grog-memory MCP server:
@@ -8,24 +8,25 @@
       since (`assoc_span`, `assoc_append`, `assoc_import`, …). Deliberately no
       count: this header once claimed seven, and stayed that way for nine more
       tools, because a stale count is worse than none.
-    * Same SQLite schema: CREATE TABLE IF NOT EXISTS assoc (key TEXT PRIMARY KEY,
-      value TEXT NOT NULL, updated_at TEXT NOT NULL);
-    * Same default DB resolution (file ~/.config/grog/memory.edn {:db ...},
-      default ./grog-memory.db)
+    * Same default store location (file ~/.config/grog/memory.edn {:db ...});
+      what lives there is now `<db>.edn`, a text snapshot, not a SQLite file —
+      see `grog.kv-store`;
+    * The legacy `mem.db` is exported into that snapshot, verified, then renamed
+      `<name>.db.deprecated` on first use. Never deleted.
     * Same handle semantics: assoc_open_store(\"<path>\") opens/creates a store
       and returns its abs path as the handle; pass handle to the other tools to
       use that DB instead of the default.
     * Values are strings (JSON text for structured data) — same as Python.
 
-  Because the SCHEMA and file format are identical, existing state/mem.db files
-  created by the Python server are read as-is — no migration."
+  The Python twin (`grog-memory/`) is GONE — this is the only implementation.
+  An existing `state/mem.db` is migrated in place, not rejected."
 
   (:require [clojure.string :as str]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [cheshire.core :as json])
-  (:import [java.sql Connection DriverManager]
-           [java.nio.file Paths]))
+            [cheshire.core :as json]
+            [grog.kv-store :as kv])
+  (:import [java.io File]))
 
 (set! *warn-on-reflection* true)
 
@@ -72,38 +73,23 @@
     (expand-tilde raw)))
 
 ;; ---------------------------------------------------------------------------
-;; Store registry: abs-path -> {:conn java.sql.Connection :u long}
-;; LRU by insertion order; guarded by a single lock (same as Python's threading.Lock).
+;; Store addressing
+;;
+;; `grog.kv-store` owns the format, the migration and the atomic write. This
+;; namespace owns only ADDRESSING — which file a call means — because that rule is
+;; grog's, not the store's: the reserved label `global` always means the
+;; cross-project store, any other label is a `<name>` beside the default store,
+;; and no label means the default (the active project's store when grog exported
+;; GROG_MEMORY_CONFIG).
 ;; ---------------------------------------------------------------------------
-
-(def ^:private stores (java.util.LinkedHashMap.))
-(def ^:private lock (Object.))
-
-(defn- now-iso []
-  ;; UTC, offset-free — `updated_at` is meant to be a SORTABLE axis, and an
-  ;; OffsetDateTime string carries the machine's current offset, so the same
-  ;; instant reads differently either side of a DST change and no longer sorts
-  ;; chronologically. Instant.toString is always `...Z`.
-  (str (java.time.Instant/now)))
 
 (defn- abs-path
   "Resolve a possibly-relative path to absolute (returns a java String).
   A leading `~/` is expanded first — `Paths/get` alone would have made
   `~/.config/grog/global-mem.db` a literal `~` directory under the process cwd."
   [p]
-  (let [^java.nio.file.Path path (Paths/get (expand-tilde p) (make-array String 0))]
+  (let [^java.nio.file.Path path (java.nio.file.Paths/get (expand-tilde p) (make-array String 0))]
     (str (.toAbsolutePath path))))
-
-;; --- store addressing -------------------------------------------------------
-;; grog's assoc tools address a store by `name` (see grog.assoc-memory, the CLI
-;; twin): the reserved label `global` ALWAYS means the cross-project store at
-;; <config-home>/global-mem.db, any other label is a `<name>.db` beside the
-;; default store, and no label means the default — the active project's
-;; state/mem.db when grog exported GROG_MEMORY_CONFIG.
-;;
-;; `name` must be honored: a caller asking for "global" must not silently hit
-;; the default (project) store, which would leave global-mem.db unreachable
-;; while a project is active.
 
 (defn- store-label
   "The store label a caller passed (`name`/`store`/`Namespace`), or nil."
@@ -141,42 +127,13 @@
 
       :else (abs-path (default-db)))))
 
-(defn- open-conn! [^String abs]
-  (doto (DriverManager/getConnection (str "jdbc:sqlite:" abs))
-    (.setAutoCommit true)))
-
-(defn- schema! [^Connection conn]
-  (with-open [st (.createStatement conn)]
-    (.execute st "CREATE TABLE IF NOT EXISTS assoc (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")))
-
-(defn- touch-lru! [key]
-  (when (.containsKey ^java.util.LinkedHashMap stores key)
-    (let [entry (.get ^java.util.LinkedHashMap stores key)]
-      (.remove ^java.util.LinkedHashMap stores key)
-      (.put ^java.util.LinkedHashMap stores key entry)))
-  (when (> (.size ^java.util.LinkedHashMap stores) (max-open))
-    (let [it (.entrySet ^java.util.LinkedHashMap stores)
-          first (.next (.iterator it))
-          evict-k (.getKey first)]
-      (.remove ^java.util.LinkedHashMap stores evict-k)
-      (when-let [^Connection c (:conn (.get ^java.util.LinkedHashMap stores evict-k))]
-        (try (.close c) (catch Exception _))))))
-
-(defn- connection ^Connection [path]
-  (let [abs (abs-path (if (and path (not (str/blank? path))) path (default-db)))
-        db-file (java.io.File. abs)]
-    (when-let [pf (.getParentFile db-file)]
-      (.mkdirs pf))
-    (locking lock
-      (when-not (.containsKey ^java.util.LinkedHashMap stores abs)
-        (let [conn (open-conn! abs)]
-          (try (schema! conn)
-               (catch Exception e
-                 (try (.close conn) (catch Exception _))
-                 (throw e)))
-          (.put ^java.util.LinkedHashMap stores abs {:conn conn :u 0})))
-      (touch-lru! abs)
-      (:conn (.get ^java.util.LinkedHashMap stores abs)))))
+(defn- store-file
+  "The store file a call addresses, migrated if it is still a legacy `mem.db`."
+  ^File [args]
+  (let [f (java.io.File. (effective-store args))]
+    (.mkdirs (.getParentFile f))
+    (kv/migrate-if-needed! f)
+    f))
 
 ;; ---------------------------------------------------------------------------
 ;; Tools (same contract as the Python server)
@@ -190,30 +147,23 @@
   (let [target (if-let [p (some-> (:path args) str str/trim not-empty)]
                  (abs-path p)
                  (effective-store args))]
-    (connection target)
+    (kv/migrate-if-needed! (java.io.File. ^String target))
     target))
 
-(defn assoc-close-store [handle]
-  (locking lock
-    (let [abs (abs-path handle)
-          conn (:conn (.get ^java.util.LinkedHashMap stores abs))]
-      (when conn
-        (try (.close ^Connection conn) (catch Exception _))
-        (.remove ^java.util.LinkedHashMap stores abs)
-        "closed")
-      (if conn "closed" "absent"))))
+(defn assoc-close-store
+  "A no-op that reports what the caller asked for.
+
+  There is nothing to release: `grog.kv-store` opens the snapshot per operation
+  and closes it again, so no handle is held between calls. The tool survives
+  because a caller that opened a store must be able to close one, and returning
+  'absent' would be a lie about what it just opened."
+  [handle]
+  (let [^java.io.File f (java.io.File. ^String (abs-path handle))]
+    (if (.exists f) "closed" "absent")))
 
 (defn assoc-store [key value store]
-  (let [conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn
-                     "INSERT INTO assoc(key,value,updated_at) VALUES(?,?,?)
-                      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")]
-        (.setString st 1 (str key))
-        (.setString st 2 (str value))
-        (.setString st 3 (now-iso))
-        (.executeUpdate st)))
-    (str key)))
+  (kv/set! (store-file store) (str key) (str value))
+  (str key))
 
 ;; --- ${ref} resolution ------------------------------------------------------
 ;;
@@ -233,14 +183,11 @@
 (def ^:private esc-sentinel "\u0001ASSOC-ESC\u0001")
 
 (defn- raw-get
-  "The stored value for `key` using the ALREADY-OPEN `conn`, or nil when absent.
-  Kept separate from `assoc-get` so reference resolution reuses ONE connection
-  instead of opening another per hop."
-  ^String [^Connection conn ^String key]
-  (with-open [st (.prepareStatement conn "SELECT value FROM assoc WHERE key=?")]
-    (.setString st 1 (str key))
-    (with-open [rs (.executeQuery st)]
-      (when (.next rs) (.getString rs 1)))))
+  "The stored value for `key` using the ALREADY-LOADED entries map, or nil when
+  absent. Kept separate from `assoc-get` so reference resolution reads the
+  snapshot ONCE instead of re-reading it per hop."
+  ^String [entries ^String key]
+  (get entries (str key)))
 
 (defn- resolve-refs
   "Expand `${key}` references in `v` against `conn`.
@@ -250,7 +197,7 @@
   referenced twice in one value must expand BOTH times (a diamond), while only a
   true cycle (a key inside its own ancestry) is refused. A shared 'visited' set
   silently treats the second reference as a cycle."
-  ^String [^Connection conn ^String v depth seen]
+  ^String [entries ^String v depth seen]
   (cond
     (nil? v) nil
     (or (zero? depth) (nil? (re-find ref-re v)))
@@ -261,36 +208,26 @@
         (str/replace ref-re
                      (fn [[whole k]]
                        (let [k (str/trim k)
-                             raw (when-not (contains? seen k) (raw-get conn k))]
+                             raw (when-not (contains? seen k) (raw-get entries k))]
                          (if (some? raw)
                            ;; thread the path DOWN; siblings keep the caller's set
-                           (resolve-refs conn raw (dec depth) (conj seen k))
+                           (resolve-refs entries raw (dec depth) (conj seen k))
                            whole))))
         (str/replace esc-sentinel "${"))))
 
 (defn assoc-get [key store]
-  (let [conn (connection (effective-store store))]
-    (locking lock
-      (or (resolve-refs conn (raw-get conn (str key)) max-ref-depth #{(str key)})
-          ""))))
+  (let [entries (kv/all-entries (store-file store))]
+    (or (resolve-refs entries (raw-get entries (str key)) max-ref-depth #{(str key)})
+        "")))
 
 (defn assoc-keys [store]
-  (let [conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn "SELECT key FROM assoc ORDER BY key")]
-        (with-open [rs (.executeQuery st)]
-          (let [acc (transient [])]
-            (while (.next rs)
-              (conj! acc (.getString rs 1)))
-            (pr-str (persistent! acc))))))))
+  (pr-str (vec (kv/list-keys (store-file store)))))
 
 (defn assoc-delete [key store]
-  (let [conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn "DELETE FROM assoc WHERE key=?")]
-        (.setString st 1 (str key))
-        (let [n (.executeUpdate st)]
-          (if (pos? n) "deleted" "absent"))))))
+  (let [f (store-file store)
+        present? (contains? (kv/all-entries f) (str key))]
+    (when present? (kv/delete! f (str key)))
+    (if present? "deleted" "absent")))
 
 ;; --- ordered spans over time-based keys -------------------------------------
 ;;
@@ -310,20 +247,6 @@
   (-> (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'")
       (.withZone (java.time.ZoneOffset/UTC))
       (.format (java.time.Instant/now))))
-
-(defn- span-bounds
-  "The `[lo hi]` key range a span describes.
-
-  `prefix` ALONE means the range of keys that start with it — `[prefix,
-  prefix+\\uffff]`, which is an index range scan and immune to LIKE wildcards
-  inside the prefix. `from`/`to` override either end."
-  [prefix from to]
-  (let [p (some-> prefix str str/trim not-empty)
-        lo (or (some-> from str str/trim not-empty) p "")
-        hi (or (some-> to str str/trim not-empty)
-               (when p (str p "\uffff"))
-               "\uffff")]
-    [lo hi]))
 
 (defn- parse-limit
   [v default]
@@ -351,28 +274,17 @@
   time token in the key: a rollup key is rewritten all day, so its key says when
   the day started and its `updated_at` says when it was last touched."
   [opts store]
-  (let [[lo hi] (span-bounds (:prefix opts) (:from opts) (:to opts))
-        n (parse-limit (:limit opts) 50)
-        desc? (= "desc" (str/lower-case (str (or (:order opts) "asc"))))
-        values? (truthy-arg? (:values opts))
-        sql (str "SELECT key,updated_at" (when values? ",value")
-                 " FROM assoc WHERE key>=? AND key<=? ORDER BY key "
-                 (if desc? "DESC" "ASC") " LIMIT ?")
-        conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn sql)]
-        (.setString st 1 lo)
-        (.setString st 2 hi)
-        (.setInt st 3 (int n))
-        (with-open [rs (.executeQuery st)]
-          (let [acc (transient [])]
-            (while (.next rs)
-              (conj! acc (if values?
-                           {"key" (.getString rs 1)
-                            "updated_at" (.getString rs 2)
-                            "value" (.getString rs 3)}
-                           (.getString rs 1))))
-            (pr-str (persistent! acc))))))))
+  (let [rows (kv/span (store-file store)
+                     {:prefix (:prefix opts) :from (:from opts) :to (:to opts)
+                      :limit (parse-limit (:limit opts) 50)
+                      :order (:order opts)
+                      :values? (truthy-arg? (:values opts))})]
+    (pr-str (if (and (seq rows) (map? (first rows)))
+              (mapv (fn [r] {"key" (:key r)
+                             "updated_at" (:at r)
+                             "value" (:value r)})
+                    rows)
+              rows))))
 
 (defn assoc-append
   "Append a timestamped entry under `namespace` and return the key written.
@@ -385,46 +297,27 @@
   (let [ns (some-> namespace str str/trim not-empty)]
     (when-not ns (throw (ex-info "assoc_append needs a `namespace`" {})))
     (let [base (str ns "_" (utc-stamp))
-          conn (connection (effective-store store))]
-      (locking lock
-        (loop [k base n 0]
-          (cond
-            (nil? (raw-get conn k)) (do (assoc-store k (str value) store) k)
-            (> n 99) (throw (ex-info "assoc_append: 100 appends in one second" {:base base}))
-            :else (recur (str base "-" (format "%02d" (inc n))) (inc n))))))))
+          f (store-file store)
+          entries (kv/load-entries f)]
+      (loop [k base n 0]
+        (cond
+          (not (contains? entries (str k))) (do (assoc-store k (str value) store) k)
+          (> n 99) (throw (ex-info "assoc_append: 100 appends in one second" {:base base}))
+          :else (recur (str base "-" (format "%02d" (inc n))) (inc n)))))))
 
 (defn assoc-count
   "How many entries live under `prefix` (whole store when blank)."
   [prefix store]
-  (let [[lo hi] (span-bounds prefix nil nil)
-        conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn
-                                        "SELECT COUNT(*) FROM assoc WHERE key>=? AND key<=?")]
-        (.setString st 1 lo)
-        (.setString st 2 hi)
-        (with-open [rs (.executeQuery st)]
-          (if (.next rs) (str (.getInt rs 1)) "0"))))))
+  (str (kv/count-prefix (store-file store) prefix)))
 
 (defn assoc-prune
   "Keep the NEWEST `keep` entries under `prefix`, delete the rest — so a log can
   live forever without growing forever. `keep` 0 empties the prefix. Returns a
   one-line report."
   [prefix keep store]
-  (let [[lo hi] (span-bounds prefix nil nil)
-        n (max 0 (long (or (try (Long/parseLong (str keep)) (catch Throwable _ nil)) 0)))
-        conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn
-                                        (str "DELETE FROM assoc WHERE key>=? AND key<=? AND key NOT IN"
-                                             " (SELECT key FROM assoc WHERE key>=? AND key<=? ORDER BY key DESC LIMIT ?)"))]
-        (.setString st 1 lo)
-        (.setString st 2 hi)
-        (.setString st 3 lo)
-        (.setString st 4 hi)
-        (.setInt st 5 (int n))
-        (let [d (.executeUpdate st)]
-          (str "deleted " d (if (zero? d) " (nothing to prune)" "")))))))
+  (let [n (max 0 (long (or (try (Long/parseLong (str keep)) (catch Throwable _ nil)) 0)))
+        {:keys [deleted]} (kv/prune! (store-file store) prefix n)]
+    (str "deleted " deleted (if (zero? (long deleted)) " (nothing to prune)" ""))))
 
 (defn- coerce-seq
   "MCP args arrive as JSON text, an already-parsed Clojure collection, or — in
@@ -475,38 +368,9 @@
                   (coerce-seq deletes))]
     (when (and (empty? pairs) (empty? dks))
       (throw (ex-info "assoc_write needs `entries` and/or `delete`" {})))
-    (let [conn (connection (effective-store store))
-          iso (now-iso)]
-      (locking lock
-        (let [auto (.getAutoCommit conn)]
-          (try
-            (.setAutoCommit conn false)
-            (when (seq pairs)
-              (with-open [st (.prepareStatement
-                              ^Connection conn
-                              (str "INSERT INTO assoc(key,value,updated_at) VALUES(?,?,?) "
-                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"))]
-                (doseq [[k v] pairs]
-                  (.setString st 1 ^String k)
-                  (.setString st 2 ^String v)
-                  (.setString st 3 ^String iso)
-                  (.addBatch st))
-                (.executeBatch st)))
-            (let [dn (if (seq dks)
-                       (with-open [st (.prepareStatement ^Connection conn "DELETE FROM assoc WHERE key=?")]
-                         (doseq [k dks] (.setString st 1 ^String k) (.addBatch st))
-                         ;; bind the batch result ONCE - calling executeBatch twice
-                         ;; would run the whole batch a second time
-                         (let [^ints res (.executeBatch st)]
-                           (areduce res i acc 0 (+ acc (aget res i)))))
-                       0)]
-              (.commit conn)
-              (str "wrote " (count pairs) ", deleted " dn (when (seq dks) (str " of " (count dks) " requested"))))
-            (catch Throwable e
-              (try (.rollback conn) (catch Throwable _ nil))
-              (throw e))
-            (finally
-              (try (.setAutoCommit conn auto) (catch Throwable _ nil)))))))))
+    (let [{:keys [wrote deleted]} (kv/put-entries! (store-file store) pairs dks)]
+      (str "wrote " wrote ", deleted " deleted
+           (when (seq dks) (str " of " (count dks) " requested"))))))
 
 (defn assoc-rename
   "Move the value at `from` to `to`.
@@ -520,8 +384,8 @@
   (let [f (some-> from str str/trim not-empty)
         t (some-> to str str/trim not-empty)]
     (when-not (and f t) (throw (ex-info "assoc_rename needs `from` and `to`" {})))
-    (let [conn (connection (effective-store store))
-          v (locking lock (raw-get conn f))]
+    (let [entries (kv/all-entries (store-file store))
+          v (get entries f)]
       (when (nil? v) (throw (ex-info (str "assoc_rename: no such key: " f) {})))
       (let [redirect? (truthy-arg? redirect)]
         (assoc-write (cond-> [{"key" t "value" v}]
@@ -538,36 +402,17 @@
   records when it was last touched. Sorted by `updated_at` (newest first by
   default), because that is the order a changed-set is interesting in."
   [opts store]
-  (let [since (some-> (:since opts) str str/trim not-empty)
-        until (some-> (:until opts) str str/trim not-empty)
-        [plo phi] (span-bounds (:prefix opts) nil nil)
-        n (parse-limit (:limit opts) 50)
-        desc? (= "desc" (str/lower-case (str (or (:order opts) "desc"))))
-        values? (truthy-arg? (:values opts))
-        sql (str "SELECT key,updated_at" (when values? ",value")
-                 " FROM assoc WHERE key>=? AND key<=?"
-                 (when since " AND updated_at>=?")
-                 (when until " AND updated_at<=?")
-                 " ORDER BY updated_at " (if desc? "DESC" "ASC") " LIMIT ?")
-        conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn sql)]
-        (let [idx (atom 0)
-              put! (fn [s] (swap! idx inc) (.setString st (int @idx) (str s)))]
-          (put! plo)
-          (put! phi)
-          (when since (put! since))
-          (when until (put! until))
-          (.setInt st (int (inc @idx)) (int n)))
-        (with-open [rs (.executeQuery st)]
-          (let [acc (transient [])]
-            (while (.next rs)
-              (conj! acc (if values?
-                           {"key" (.getString rs 1)
-                            "updated_at" (.getString rs 2)
-                            "value" (.getString rs 3)}
-                           (.getString rs 1))))
-            (pr-str (persistent! acc))))))))
+  (let [rows (kv/changed (store-file store)
+                         {:prefix (:prefix opts) :since (:since opts) :until (:until opts)
+                          :limit (parse-limit (:limit opts) 50)
+                          :order (:order opts)
+                          :values? (truthy-arg? (:values opts))})]
+    (pr-str (if (seq rows)
+              (mapv (fn [r] {"key" (:key r)
+                             "updated_at" (:at r)
+                             "value" (:value r)})
+                    rows)
+              []))))
 
 (defn assoc-namespaces
   "The distinct dotted prefixes in the store (up to `depth` segments, default 1)
@@ -576,35 +421,12 @@
   Scans at most 20000 keys under `prefix`; treat the counts as \"at least\", which
   for deciding how to file something is all you need."
   [depth prefix store]
-  (let [d (max 1 (min 4 (parse-limit depth 1)))
-        [lo hi] (span-bounds prefix nil nil)
-        conn (connection (effective-store store))]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn
-                                        (str "SELECT key FROM assoc WHERE key>=? AND key<=? "
-                                             "ORDER BY key LIMIT 20000"))]
-        (.setString st 1 lo)
-        (.setString st 2 hi)
-        (with-open [rs (.executeQuery st)]
-          (let [acc (transient {})]
-            (while (.next rs)
-              (let [k (.getString rs 1)
-                    p (str/join "." (take d (str/split k #"\.")))]
-                (assoc! acc p (inc (get acc p 0)))))
-            (pr-str (into (sorted-map) (persistent! acc)))))))))
+  (pr-str (kv/namespaces (store-file store)
+                         (max 1 (min 4 (parse-limit depth 1)))
+                         prefix)))
 
 (defn assoc-search [substring store]
-  (let [conn (connection (effective-store store))
-        like (str "%" substring "%")]
-    (locking lock
-      (with-open [st (.prepareStatement ^Connection conn "SELECT key,value FROM assoc WHERE key LIKE ? OR value LIKE ? ORDER BY key")]
-        (.setString st 1 like)
-        (.setString st 2 like)
-        (with-open [rs (.executeQuery st)]
-          (let [acc (transient {})]
-            (while (.next rs)
-              (assoc! acc (.getString rs 1) (.getString rs 2)))
-            (pr-str (persistent! acc))))))))
+  (pr-str (kv/search-entries (store-file store) (str substring))))
 
 ;; ---------------------------------------------------------------------------
 ;; Args normalization (MCP passes java.util.Map with string keys; normalize to kw map)

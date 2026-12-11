@@ -276,12 +276,48 @@
      :messages msgs
      :loaded-tools (vec (or loaded-tools []))}))
 
+(defn blank?
+  "True for a record of a session that never spoke: no turns, no messages, no
+  pending ask, nothing of the user's anywhere in it.
+
+  SUCH A RECORD IS NOT A CONVERSATION, and it must never be a ROW. It is what
+  `open` used to write the moment a session existed, and on this machine that
+  left 59 of 260 records: each one said only its project's name, `parked` and
+  `0 msg`, which reads as a duplicate of the project rather than as a second
+  conversation. Measured by project: `startup-art-test` 12 of 12,
+  `model-repro` 6 of 6, `bank-watched` 17 of 17 — one blank per (project,
+  process), i.e. one per `open` that minted instead of resuming.
+
+  IT IS STILL WRITTEN, though, and that is not an oversight. A record is what
+  makes a session's id findable after it has been unloaded: `ensure-live!`
+  revives a parked tab BY RECORD, so a session with no record at all is one a
+  prompt can no longer wake (`grog.client.loop: unknown session` — the bug
+  `revive-parked-test.clj` exists for). So a blank record is a TICKET, not a
+  conversation: the list hides it (see `visible?`), and `current-record`
+  skips it, but parking one keeps the id alive.
+
+  `:pending` is EXCLUDED ON PURPOSE. A record written at the moment a turn
+  STOPPED to ask something carries `:needs-input` and no completed turn — and
+  that ask is the one state a user must not lose to a tidy-up."
+  [rec]
+  (and (map? rec)
+       (zero? (long (or (:turns rec) 0)))
+       (not (seq (:messages rec)))
+       (not= "needs-input" (str (:status rec)))
+       (nil? (:pending rec))))
+
 (defn save!
   "Persist `rec`. Returns the record (with its file path under `:file`).
 
   A record for a project that was DELETED in this process is dropped instead of
   written: `write-atomic!` creates the directory, so writing one back would
-  resurrect the project the user just removed (see `forget-writes!`)."
+  resurrect the project the user just removed (see `forget-writes!`).
+
+  A BLANK record IS written (see `blank?`), because a park is only reversible
+  if the id can be found afterwards — but it is not LISTED, and `open` does not
+  resume it. What is gone is the eager write: `open` used to persist a session
+  the instant it existed, which left one empty record per (project, process)
+  whether or not it was ever parked."
   [rec]
   (when-not (writes-refused? (:project rec))
     (let [f (file-for (:project rec) (:id rec))]
@@ -324,6 +360,42 @@
        (sort-by :updated-at)
        reverse
        vec))
+
+(defn visible?
+  "True when `rec` should be a row in the sessions list: it holds a conversation,
+  a turn, an ask, or anything else of the user's.
+
+  The complement of `blank?`, as a separate name because it is read at a
+  different place for a different reason: `blank?` is asked when DECIDING what
+  to resume (`current-record`), and this is asked when deciding what to SHOW."
+  [rec]
+  (not (blank? rec)))
+
+(defn current-record
+  "The record `project` was last USING — the one an `open` on it should resume,
+  or nil when the project has never spoken.
+
+  WHY THIS EXISTS. `open` on a project whose session had been auto-parked (or
+  whose tried-and-dropped session left no residue in memory) minted a BRAND-NEW
+  session: nothing in the spine's registry matched, so `make-session!` ran and
+  the tab came back empty. Measured with a probe project that held one parked
+  record with two messages: `open` returned a DIFFERENT id with no messages at
+  all, and the second `open` re-used that new blank one — so the conversation
+  was reachable only by finding its row in the sessions dialog and pressing
+  `resume`. That is what clicking a background project and getting an empty
+  tab looks like from the outside: the project opens, the conversation does
+  not.
+
+  A BLANK RECORD IS NOT A CONVERSATION (see `blank?`), so a ticket cannot
+  shadow the real conversation for a project that HAS one — and every project
+  that has never spoken has one, because `open` writes it at birth.
+
+  Newest WINS, because `list-records` is already newest-first and a project
+  that has spoken several times should come back to the last of them."
+  [project]
+  (->> (list-records project)
+       (remove blank?)
+       first))
 
 (defn delete!
   "Remove the record for `id` in `project`. True when something was there."

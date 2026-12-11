@@ -70,13 +70,17 @@ workspace-root containment layer; tool paths are taken **as given**.
 
 ## Memory
 
-`grog-memory` is a **Clojure/SQLite (JVM)** associative `assoc_*` store, served
-by the `grog-mcp` bundle (`--server grog-memory`). The default store's path comes
+`grog-memory` is a **Clojure** associative `assoc_*` store, served by the
+`grog-mcp` bundle (`--server grog-memory`). Its durable form is a **text
+snapshot** (`mem.edn`, see `src/grog/kv_store.clj`) — human-readable, diffable,
+mergeable, git-friendly — NOT a SQLite binary. The default store's path comes
 from the **file config**, not env; grog writes that file to point at the
-**active project's** store, giving per-project isolation. The store is
-byte-compatible with the Python twin in `grog-memory/` (same SQLite schema, same
-`memory.edn` `:db`), so existing `mem.db` files work as-is. The Clojure server
-exposes **16** `assoc_*` tools; the Python twin still exposes the original 7.
+**active project's** store, giving per-project isolation. On first use a legacy
+`state/mem.db` is exported into that snapshot, verified, then renamed
+`mem.db.deprecated` — never deleted. The CLI (`src/grog/assoc_memory.clj`) and
+the bundle (`grog_mcp/src/grog_mcp/memory.clj`) share the SAME `grog.kv-store`
+through `:local/root`, so one snapshot, one format. The server exposes **16**
+`assoc_*` tools. The Python `grog-memory/` server has been removed.
 
 ## Language split
 

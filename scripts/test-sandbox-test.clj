@@ -37,6 +37,8 @@
          '[grog.procedures :as procs]
          '[grog.test-sandbox :as sandbox])
 
+(require '[grog.kv-store :as kv])
+
 (def failures (atom 0))
 
 (defn- check! [label expected actual]
@@ -49,17 +51,20 @@
 (defn- check-true! [label actual] (check! label true (boolean actual)))
 
 (defn- count-runs-in
-  "How many procedure run keys a store file holds, read straight from sqlite."
+  "How many procedure run keys a store file holds, read from the TEXT snapshot."
   [db-path]
-  (let [f (io/file (str db-path))]
-    (if-not (.exists f)
-      0
-      (try
-        (let [conn (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" (.getPath f)))]
-          (with-open [ps (.prepareStatement
-                          conn (str "select count(*) from assoc where key like 'procedure.%'"))]
-            (with-open [rs (.executeQuery ps)] (.next rs) (.getLong rs 1))))
-        (catch Throwable _ 0)))))
+  (let [f (io/file (str db-path))
+        snapshot (clojure.java.io/file (.getParentFile f)
+                                       (str (.getName f) (.getName f) ""))]
+    (let [snap (str (.getParentFile f) "/" (.getName f) "")]
+      (let [snap-file (clojure.java.io/file (.getParentFile f)
+                                            (str (subs (.getName f) 0 (- (count (.getName f)) 3)) ".edn"))]
+        (if-not (.exists snap-file)
+          0
+          (try
+            (let [entries (kv/all-entries f)]
+              (count (filter (fn [[k _]] (str/starts-with? k "procedure.")) entries)))
+            (catch Throwable _ 0)))))))
 
 ;; ---------------------------------------------------------------------------
 (println "=== 1. sandbox! is under the temp dir, and it EXISTS ===")

@@ -35,6 +35,7 @@
 (require '[clojure.edn :as edn]
          '[clojure.java.io :as io]
          '[clojure.string :as str]
+         '[grog.kv-store :as kv]
          '[grog.teach :as teach]
          '[grog.teach.draft :as draft]
          '[grog.procedures :as procs])
@@ -57,22 +58,19 @@
 (defn- read-store
   "The project's real store entries, when the project exists on this machine. When it
   does not, the test still runs — a missing store is exactly the case the TODO is
-  for, and it must not make the suite fail on another machine."
+  for, and it must not make the suite fail on another machine.
+
+  Read through `grog.kv-store` (a text release, `mem.edn`), NOT JDBC: grog links
+  no SQLite library, and a legacy `mem.db` is migrated by `kv-store` itself."
   []
-  (let [p (str (System/getProperty "user.home")
-               "/grog-projects/engage-box/state/mem.db")]
-    (if-not (.exists (io/file p))
+  (let [db (io/file (str (System/getProperty "user.home")
+                         "/grog-projects/engage-box/state/mem.db"))]
+    (if-not (.exists db)
       []
       (try
-        (let [conn (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" p))]
-          (with-open [ps (.prepareStatement conn "select key,value from assoc")]
-            (with-open [rs (.executeQuery ps)]
-              (loop [acc []]
-                (if (.next rs)
-                  (let [v (slurp (.getBinaryStream rs 2))]
-                    (recur (conj acc {:key (.getString rs 1)
-                                      :text (str/lower-case v) :value v})))
-                  acc)))))
+        (->> (kv/all-entries db)
+             (map (fn [[k v]] {:key k :text (str/lower-case v) :value v}))
+             vec)
         (catch Throwable _ [])))))
 
 (def entries (read-store))

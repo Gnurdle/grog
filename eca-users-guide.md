@@ -25,7 +25,7 @@ agent) so its model can use your Odoo, imaging, office and memory tools.
 | `grog-odoo` | `odoo_list_instances`, `odoo_authenticate`, `odoo_search_read`, `odoo_get_fields`, `odoo_execute_sql` | Records are read-only; SQL runs through the `select_o_matic` addon over the API (no database connection). With **more than one instance configured, every call must name one**. Writes only on instances marked `:allow-write true`. |
 | `grog-imaging` | `read_pdf_document`, `ocr_pdf_document`, `analyze_pdf_line_drawings`, `read_office_document`, … | PDF/OCR/imaging (needs Tesseract). |
 | `grog-office` | `import_document`, `list_blocks`, `get_text`, `find_text`, `replace_text`, `render`, `save`, … | docx manipulation + rendering (needs LibreOffice). |
-| `grog-memory` | `assoc_store`, `assoc_get`, `assoc_keys`, `assoc_delete`, `assoc_search` | Simple key/value memory. |
+| `grog-memory` | `assoc_store`, `assoc_get`, `assoc_keys`, `assoc_delete`, `assoc_search`, `assoc_span`, `assoc_changed`, … (16) | Key/value memory backed by a text snapshot (`mem.edn`); a legacy `mem.db` is migrated and renamed `.deprecated`. |
 
 *(Usually you only care about `grog-odoo` — the others are optional.)*
 

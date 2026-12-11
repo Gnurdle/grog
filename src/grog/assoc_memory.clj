@@ -1,13 +1,14 @@
 (ns grog.assoc-memory
-  "LLM tools implementing **associative memory** backed by a SQLite database file in the repo.
+  "LLM tools implementing **associative memory** backed by a text snapshot file.
 
   Think of it as a persistent key -> blob map the model can write to and read back across turns/sessions.
-  A single table `memory(key TEXT PRIMARY KEY, value BLOB)` is used; blobs are stored as UTF-8 bytes so
-  plain text and JSON strings round-trip cleanly.
+  The durable store is a single EDN text file (`mem.edn` beside the legacy `mem.db`) — human-readable,
+  diffable, mergeable, reviewable and git-friendly. The legacy SQLite file is a disposable artifact:
+  it is exported to the text snapshot and renamed `.deprecated` on first use.
 
-  The DB file lives at `<repo>/grog-assoc-memory/assoc.sqlite` by default, but every tool accepts an
+  The store lives at `<repo>/grog-assoc-memory/assoc.edn` by default, but every tool accepts an
   optional `:db_path` (any relative path, absolute or repo-root-relative) to select a different
-  SQLite file, so an ad-hoc database can be created anywhere.
+  store, so an ad-hoc store can be created anywhere.
 
   Exposed tools:
     - assoc_store   store a blob value for a key (create/overwrite)
@@ -18,15 +19,12 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [grog.config :as cfg]
+            [grog.kv-store :as kv]
             [grog.projects :as projects])
-  (:import [java.sql Connection DriverManager ResultSet]
-           [java.util.regex Pattern]))
+  (:import [java.util.regex Pattern]))
 
 (def ^:private default-store-name "assoc")
 (def ^:private default-db-rel (str default-store-name ".db"))
-
-(def ^:private create-sql
-  "CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
 
 (defn- parse-args [arguments]
   (cond (map? arguments) arguments
@@ -119,30 +117,6 @@
   (let [x (pick m :limit :Limit)]
     (cond (number? x) (max 1 (long x))
           :else nil)))
-
-(defn- open-connection
-  "Open (creating parent dirs and the DB if needed) and ensure the schema exists."
-  ^Connection [^java.io.File f]
-  (let [^java.io.File parent (.getParentFile f)]
-    (when parent (.mkdirs parent)))
-  (try
-    (Class/forName "org.sqlite.JDBC")
-    (catch ClassNotFoundException _))
-  (let [^Connection conn (DriverManager/getConnection (str "jdbc:sqlite:" (.getAbsolutePath f)))]
-    (try
-      (with-open [st (.createStatement conn)]
-        (.execute st create-sql))
-      conn
-      (catch Throwable e
-        (try (.close conn) (catch Throwable _))
-        (throw e)))))
-
-(defn- resultset-keys-lazy
-  "Lazy seq of `key` strings from `rs` (consume inside the `with-open` scope)."
-  ^clojure.lang.ISeq [^ResultSet rs]
-  (lazy-seq
-   (when (.next rs)
-     (cons (.getString rs 1) (resultset-keys-lazy rs)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tool specs
@@ -240,14 +214,8 @@
           v (if (string? raw) raw (json/generate-string raw))
           bytes (.getBytes v "UTF-8")
           db (db-file m)]
-      (with-open [conn (open-connection db)]
-        (with-open [ps (.prepareStatement conn
-                        (str "INSERT INTO memory(key,value) VALUES(?,?) "
-                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value"))]
-          (.setString ps 1 k)
-          (.setBytes ps 2 bytes)
-          (.executeUpdate ps)))
-      (json/generate-string {:ok true :key k :bytes (count bytes) :db (.getPath db)}))
+      (kv/set! db k v)
+      (json/generate-string {:ok true :key k :bytes (count bytes) :db (str (kv/snapshot-file db))}))
     (catch Exception e
       (json/generate-string {:error (.getMessage e)}))))
 
@@ -257,17 +225,10 @@
     (let [m (parse-args arguments)
           k (required-key m)
           db (db-file m)]
-      (with-open [conn (open-connection db)]
-        (with-open [ps (.prepareStatement conn "SELECT value FROM memory WHERE key=?")]
-          (.setString ps 1 k)
-          (with-open [rs (.executeQuery ps)]
-            (if (.next rs)
-              (let [^bytes bytes (.getBytes rs 1)]
-                (json/generate-string {:found true
-                                       :key k
-                                       :bytes (count bytes)
-                                       :value (String. bytes "UTF-8")}))
-              (json/generate-string {:found false :key k :db (.getPath db)}))))))
+      (let [v (kv/get-entry db k)]
+        (if v
+          (json/generate-string {:found true :key k :bytes (count v) :value v})
+          (json/generate-string {:found false :key k :db (str (kv/snapshot-file db))}))))
     (catch Exception e
       (json/generate-string {:error (.getMessage e)}))))
 
@@ -277,16 +238,13 @@
     (let [m (parse-args arguments)
           lim (opt-limit m)
           db (db-file m)]
-      (with-open [conn (open-connection db)]
-        (with-open [ps (.prepareStatement conn "SELECT key FROM memory ORDER BY key")]
-          (with-open [rs (.executeQuery ps)]
-            (let [keys (vec (resultset-keys-lazy rs))
-                  out (vec (if lim (take lim keys) keys))]
-              (json/generate-string {:db (.getPath db)
-                                     :total (count keys)
-                                     :limit lim
-                                     :count (count out)
-                                     :keys out}))))))
+      (let [all (kv/list-keys db)
+            out (vec (if lim (take lim all) all))]
+        (json/generate-string {:db (str (kv/snapshot-file db))
+                              :total (count all)
+                              :limit lim
+                              :count (count out)
+                              :keys out})))
     (catch Exception e
       (json/generate-string {:error (.getMessage e)}))))
 
@@ -298,17 +256,14 @@
           pat (Pattern/compile rx)
           lim (opt-limit m)
           db (db-file m)]
-      (with-open [conn (open-connection db)]
-        (with-open [ps (.prepareStatement conn "SELECT key FROM memory ORDER BY key")]
-          (with-open [rs (.executeQuery ps)]
-            (let [all (vec (resultset-keys-lazy rs))
-                  matches (filter #(re-find pat ^String %) all)
-                  out (vec (if lim (take lim matches) matches))]
-              (json/generate-string {:db (.getPath db)
-                                     :regex rx
-                                     :total_matches (count (filter #(re-find pat ^String %) all))
-                                     :limit lim
-                                     :count (count out)
-                                     :keys out}))))))
+      (let [all (kv/list-keys db)
+            matches (vec (filter #(re-find pat ^String %) all))
+            out (vec (if lim (take lim matches) matches))]
+        (json/generate-string {:db (str (kv/snapshot-file db))
+                             :regex rx
+                             :total_matches (count matches)
+                             :limit lim
+                             :count (count out)
+                             :keys out})))
     (catch Exception e
       (json/generate-string {:error (.getMessage e)}))))
