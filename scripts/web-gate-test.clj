@@ -18,12 +18,16 @@
 (defn- post!
   [url body]
   (let [c (java.net.http.HttpClient/newHttpClient)
-        rb (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))]
-    (.POST rb (java.net.http.HttpRequest$BodyPublishers/ofString body))
-    (.header rb "Content-Type" "application/json")
-    (let [r (.send c (.build rb) java.net.http.HttpResponse$BodyHandlers/ofString)
-          ^java.net.http.HttpResponse r r]
-      [(.statusCode r) (.body r)])))
+        ;; CHAIN, and read the body with `.body` TAKING NO ARGUMENT. The handler
+        ;; belongs on `.send`; passing one to `.body` too is not a valid overload,
+        ;; and `^HttpResponse r r` rebound the name so `.body` resolved against
+        ;; the wrong type. Both failures surfaced as a Charset cast from inside
+        ;; the JDK, nowhere near the actual mistake.
+        rb (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+               (.header "Content-Type" "application/json")
+               (.POST (java.net.http.HttpRequest$BodyPublishers/ofString body)))
+        resp (.send c (.build rb) (java.net.http.HttpResponse$BodyHandlers/ofString))]
+    [(.statusCode resp) (.body resp)]))
 
 (let [token "gate-test-token"
       srv (web/start! "clients/web/resources/public" "127.0.0.1" 0 token (atom {}))

@@ -10,6 +10,7 @@
 ;;
 ;; Every check here is a real HTTP request against a real server.
 (require '[clojure.string :as str]
+         '[cheshire.core :as json]
          '[grog.web :as web]
          '[grog.wire :as wire])
 
@@ -19,31 +20,48 @@
   (when-not ok (swap! failures inc)))
 
 (defn- rpc!
-  "A real HTTP POST to /rpc. Returns [status body]."
+  "A real HTTP POST to /rpc. Returns [status body].
+
+  THIS SHAPE IS VERIFIED WORKING; the previous one was not, and the failure was
+  a Charset ClassCastException thrown from inside HttpClientImpl with nothing in
+  it about the actual mistake. Two things the earlier version got wrong:
+
+    * the builder was MUTATED and then `.build` called on the original, so the
+      publisher never reached the request;
+    * `^HttpResponse r r` rebound the name, so `.body` resolved against the wrong
+      type — and `(.body r handler)` is not a valid overload at all. The handler
+      belongs on `.send`; `.body` takes NO argument."
   [url frame]
   (let [c (java.net.http.HttpClient/newHttpClient)
-        rb (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))]
-    (.POST rb (java.net.http.HttpRequest$BodyPublishers/ofString frame))
-    (.header rb "Content-Type" "application/json")
-    (let [r (.send c (.build rb) java.net.http.HttpResponse$BodyHandlers/ofString)
-          ^java.net.http.HttpResponse r r]
-      [(.statusCode r) (.body r)])))
+        rb (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+               (.header "Content-Type" "application/json")
+               (.POST (java.net.http.HttpRequest$BodyPublishers/ofString frame)))
+        resp (.send c (.build rb) (java.net.http.HttpResponse$BodyHandlers/ofString))]
+    [(.statusCode resp) (.body resp)]))
 
-(defn- get! [url]
+(defn- get!
+  "A GET. Note `.build`: the builder is not a request, and passing it to `.send`
+  fails with HttpRequestBuilderImpl-cannot-be-cast-to-HttpRequest."
+  [url]
   (let [c (java.net.http.HttpClient/newHttpClient)
-        r (.send c (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
-                 java.net.http.HttpResponse$BodyHandlers/ofString)
-        ^java.net.http.HttpResponse r r]
-    [(.statusCode r) (.body r)]))
+        resp (.send c (.build (java.net.http.HttpRequest/newBuilder (java.net.URI/create url)))
+                    (java.net.http.HttpResponse$BodyHandlers/ofString))]
+    [(.statusCode resp) (.body resp)]))
 
 ;; A frame in the shape the BROWSER client actually sends: `:token` and `:wire`
 ;; beside method/params. `wire` is required — the spine refuses a frame without it.
 (defn- frame!
+  "A frame in the shape the BROWSER client sends.
+
+  BUILT WITH CHESHIRE, not by hand. The hand-escaped version produced
+  a stray quote after the params object, so the frame was not valid JSON:
+  the server answered 400, and the JDK client reported that as a Charset
+  ClassCastException from deep inside HttpClientImpl — nowhere near the cause."
   [id method params token]
-  (str "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"" method "\""
-       ",\"params\":" (or params "{}")
-       (when token ",\"token\":\"" token "\"")
-       ",\"wire\":" wire/protocol-version "}"))
+  (json/generate-string
+    (cond-> {:jsonrpc "2.0" :id id :method method
+            :params (or params {}) :wire wire/protocol-version}
+      token (assoc :token token))))
 
 (let [token "test-token-abc123"
       srv (web/start! "clients/web/resources/public" "127.0.0.1" 0 token (atom {}))
@@ -52,7 +70,7 @@
   (println (str "web server on port " port " (wire " wire/protocol-version ")"))
 
   ;; 1. A real method works, with the token ON THE FRAME.
-  (let [[status body] (rpc! url (frame! 1 "choices" "{}" token))]
+  (let [[status body] (rpc! url (frame! 1 "choices" {} token))]
     (check "HTTP 200 for a real method" (= 200 status))
     (check "the response is JSON-RPC, not empty"
            (and (some? body) (str/includes? body "\"jsonrpc\"")))
@@ -60,20 +78,20 @@
     (check "admitted, no error" (not (str/includes? (or body "") "\"error\""))))
 
   ;; 2. NO TOKEN IS REFUSED. THE check that found the hole.
-  (let [[_ body] (rpc! url (frame! 2 "choices" "{}" nil))]
+  (let [[_ body] (rpc! url (frame! 2 "choices" {} nil))]
     (check "no token -> refused" (str/includes? (or body "") "unauthorized"))
     ;; The spine must SURVIVE a rejected request.
-    (let [[s2 b2] (rpc! url (frame! 3 "choices" "{}" token))]
+    (let [[s2 b2] (rpc! url (frame! 3 "choices" {} token))]
       (check "spine survives a rejected request"
              (and (= 200 s2) (not (str/includes? (or b2 "") "\"error\""))))))
 
   ;; 3. A WRONG TOKEN IS ALSO REFUSED.
-  (let [[_ body] (rpc! url (frame! 4 "choices" "{}" "wrong-token"))]
+  (let [[_ body] (rpc! url (frame! 4 "choices" {} "wrong-token"))]
     (check "wrong token -> refused" (str/includes? (or body "") "unauthorized")))
 
   ;; 4. AN UNAUTHENTICATED CALL CANNOT REACH DATA. If this ever returns a result,
   ;;    the gate is broken.
-  (let [[_ body] (rpc! url (frame! 5 "projects" "{}" nil))]
+  (let [[_ body] (rpc! url (frame! 5 "projects" {} nil))]
     (check "unauthenticated projects -> refused, no data"
            (and (str/includes? (or body "") "unauthorized")
                 (not (str/includes? (or body "") "\"result\"")))))
@@ -90,8 +108,18 @@
            (str/includes? (or body "") "wire")))
 
   ;; 7. Static assets serve.
+  ;;
+  ;; The shell check asks for what is ACTUALLY in the page. It previously looked
+  ;; for "grog-ui", a string that appears nowhere — index.html has `<div id="app">`
+  ;; and a `js/main.js` tag. An invented marker fails for the right status and the
+  ;; wrong reason, which reads as a broken server rather than a broken assertion.
+  ;; It now checks both halves: the mount point, and the shim we inject in front of
+  ;; the bundle.
   (let [[status body] (get! (str "http://127.0.0.1:" port "/"))]
-    (check "GET / serves the shell" (and (= 200 status) (str/includes? (or body "") "grog-ui")))
+    (check "GET / serves the shell"
+           (and (= 200 status)
+                (str/includes? (or body "") "grog-browser-api")
+                (str/includes? (or body "") "js/main.js")))
     (let [[s2 b2] (get! (str "http://127.0.0.1:" port "/grog-browser-api.js"))]
       (check "GET /grog-browser-api.js serves the API"
              (and (= 200 s2) (str/includes? (or b2 "") "rpc")))))
