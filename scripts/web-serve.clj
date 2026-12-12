@@ -34,7 +34,65 @@
 (alter-var-root #'*out* (constantly *err*))
 (client/set-impl! (loop-client/->LoopClient))
 
-(let [host (or (arg "host") "127.0.0.1")
+;; ISOLATION — CHECKED HERE, NOT CLAIMED HERE.
+;;
+;; This header documented GROG_CONFIG_HOME / GROG_SERVER_SOCKET / GROG_SERVER_NO_TCP
+;; as the thing keeping a test spine away from the operator's running one. THE CODE
+;; NEVER SET THEM. The comment was the only guard, and a comment is not a guard —
+;; it made the isolation look implemented, so nobody checked. So a test spine ran
+;; with the operator's config home, published to their rendezvous file, and fought
+;; their TCP port. That is how one of these took down a live session.
+;;
+;; THEY CANNOT BE SET FROM INSIDE THIS PROCESS. There is no public JVM API for it
+;; (the environment is fixed at launch) and every reader here — `endpoint/config-home`,
+;; `endpoint/default-socket-path`, `server.clj`'s no-tcp? — calls `System/getenv`
+;; directly. An earlier attempt at this fix wrote `(.setenv this k v)`, which does
+;; not compile; the tool that wrote it refused the edit over the unbalanced bracket.
+;;
+;; So this script VERIFIES and REFUSES instead of silently defaulting. Use the
+;; wrapper, which sets the environment where it can actually be set — the launcher:
+;;
+;;     clojure -M scripts/web-serve-isolated.clj --port 8124
+;;
+;; or by hand:
+;;
+;;     GROG_CONFIG_HOME=$HOME/.grog-web-serve \
+;;     GROG_SERVER_SOCKET=$HOME/.grog-web-serve/grog.sock \
+;;     GROG_SERVER_NO_TCP=1 \
+;;       clojure -M scripts/web-serve.clj --port 8124
+;;
+;; Refusing beats defaulting. A spine that quietly picked a private config home would
+;; come up healthy and be invisible to the operator's client — a quieter failure than
+;; the collision this replaces.
+(let [missing (keep (fn [k] (when (str/blank? (System/getenv k)) k))
+                     ["GROG_CONFIG_HOME" "GROG_SERVER_SOCKET" "GROG_SERVER_NO_TCP"])
+      ;; The operator's real config home, derived the same way `endpoint/config-home`
+      ;; derives it, so the message names what they would actually have damaged.
+      real-home (or (some-> (System/getenv "XDG_CONFIG_HOME") str/trim not-empty
+                            (str "/grog"))
+                    (str (System/getProperty "user.home") "/.config/grog"))]
+  (when (seq missing)
+    (binding [*out* *err*]
+      (println "[grog-web] REFUSING TO START: this spine is NOT isolated.")
+      (println "[grog-web] missing:" (str/join ", " missing))
+      (println "[grog-web] it would read and write" real-home
+           "- the operator's live config home.")
+      (println "[grog-web] where it could publish over that spine's rendezvous file,")
+      (println "[grog-web] un-publish it, or fight it for the default TCP port.")
+      (println "[grog-web] use scripts/web-serve-isolated.clj, or set them:")
+      (println "[grog-web]   GROG_CONFIG_HOME=$HOME/.grog-web-serve")
+      (println "[grog-web]   GROG_SERVER_SOCKET=$HOME/.grog-web-serve/grog.sock")
+      (println "[grog-web]   GROG_SERVER_NO_TCP=1")
+      (println "[grog-web]   clojure -M scripts/web-serve.clj ...")
+      (flush))
+    (System/exit 3))
+  ;; Say where this spine actually lives. Nobody should have to infer it.
+  (println (str "[grog-web] config home  " (System/getenv "GROG_CONFIG_HOME")))
+  (println (str "[grog-web] socket       " (System/getenv "GROG_SERVER_SOCKET")))
+  (println (str "[grog-web] tcp listener "
+                (if (= "1" (System/getenv "GROG_SERVER_NO_TCP"))
+                  "off (HTTP is the only surface)"
+                  "ON — will fight a running spine for the port"))))(let [host (or (arg "host") "127.0.0.1")
       root (or (arg "root") "clients/web/resources/public")
       port (some-> (arg "port") str str/trim)
       port (if (str/blank? port) 0 (Integer/parseInt port))

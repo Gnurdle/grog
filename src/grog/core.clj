@@ -1504,9 +1504,53 @@
     true))
 
 (defn- handle-chron-command! [line]
-  (when (re-matches #"(?i)^/chron$" (str/trim line))
-    (println (chron/status-line))
-    true))
+  ;; `list|add|rm|off|on` — the human half of the chron surface. The AGENT half is
+  ;; the `chron` tool; both write the same per-project store, so a task a session
+  ;; schedules is visible here and vice versa.
+  (when-let [[_ rest] (re-matches #"(?i)^/chron(?:\s+(.*))?$" (str/trim line))]
+    (let [r (str/trim (or rest ""))]
+      (cond
+        (str/blank? r)
+        (do (println (chron/status-line))
+            (let [p (config/active-project-name)]
+              (println (str "Tasks for " (or p "<no active project>") ":"))
+              (doseq [t (chron/tasks-for-project p)]
+                (println " " (pr-str (:id t)) "every"
+                         (str (or (:interval-seconds t)
+                                  (* 60 (or (:every-minutes t) 0))) "s")
+                         (when-let [lr (chron/last-run (:id t))]
+                           (str " last-run " lr)))))
+            (println "/chron add <id> <every-minutes> <instruction…> — schedule for THIS project")
+            (println "/chron rm <id> | /chron off <id> — stop one")
+            (println "/chron all — every task, every project"))
+
+        (re-matches #"(?i)^all$" r)
+        (doseq [t (chron/all-tasks)]
+          (println " " (:project t) (pr-str (:id t)) (str (:instruction t))))
+
+        ;; /chron add <id> <minutes> <instruction...>
+        (re-find #"(?i)^add\s+" r)
+        (if-let [p (config/active-project-name)]
+          (when-let [[_ id mins instr]
+                     (re-matches #"(?i)^add\s+(\S+)\s+(\d+)\s+(.+)$" r)]
+            (chron/add-task! {:id id
+                              :project p
+                              :every-minutes (Long/parseLong mins)
+                              :instruction (str/trim instr)})
+            (println (str "Scheduled " id " for project " p))
+            ;; A new task is in the store but the RUNNING scheduler only sees what
+            ;; it read at start!; say so rather than implying it fires now.
+            (println "(restart chat, or it takes effect on next start)"))
+          (println "Set a project first: /project <name>"))
+
+        (re-find #"(?i)^(rm|off)\s+" r)
+        (when-let [[_ id] (re-matches #"(?i)^(?:rm|off)\s+(\S+)$" r)]
+          (if (chron/remove-task! id)
+            (println (str "Removed " id))
+            (println (str "No stored task " id " (config tasks come from grog.edn)"))))
+
+        :else
+        (println "Usage: /chron | /chron all | /chron add <id> <minutes> <text> | /chron rm <id>")))))
 
 (defn- mcp-print-mutation-summary! []
   (println "MCP updated —"

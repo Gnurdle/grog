@@ -862,13 +862,24 @@
         ;; PROCEDURES live under the ACTIVE PROJECT (`<proj>/procedures/`), and the
         ;; tool exists only when there is a project to read them from — a tool that
         ;; can only explain its own absence is a lie (`grog.agent.tools` header).
-        procedure-dir (when-let [d (projects/project-dir-for-active)]
-                        (procedures/procedures-dir (str d)))
+        ;;
+        ;; RESOLVED PER CALL, NOT CAPTURED HERE. This used to be a `File` computed
+        ;; once and closed over for the life of the session, so a session kept the
+        ;; directory of whichever project was active AT CREATION TIME. `/project`
+        ;; changed the global atom without re-resolving it, and on a spine serving
+        ;; several projects at once the atom is shared — so the tool read a stale,
+        ;; possibly other-project's `procedures/`. A file present and valid in the
+        ;; conversation's own project was reported absent. Resolve at call time and
+        ;; the staleness and the bleed both go away.
+        procedure-dir-fn
+        (fn []
+          (when-let [d (projects/project-dir (config/active-project-name))]
+            (procedures/procedures-dir (str d))))
         st (tools/session-tools {:ask-user! ask-user!
                                  :load-skill! load-skill!
                                  :spawn-agent! spawn-agent!
                                  :view-image! view-image!
-                                 :procedure-dir procedure-dir
+                                 :procedure-dir procedure-dir-fn
                                  :!procedure-run procedures/run-procedure
                                  :!tasks !tasks})
         connect-fn!

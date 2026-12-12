@@ -807,18 +807,55 @@
 
 (defonce ^:private !active-project (atom nil))
 
+;; THE PER-SESSION OVERRIDE, and why a global atom cannot be the whole story.
+;;
+;; `!active-project` is ONE atom for the whole process. On a spine serving several
+;; projects at once it is shared by every session, so "the active project" means
+;; whichever client set it LAST. That is not a corner case: two defects came from
+;; it — `procedure` reading another project's `procedures/`, and a `chron` task
+;; running against whatever project the last human interaction left behind.
+;;
+;; Fixing each call site was necessary but not sufficient; the atom is the root
+;; cause. This adds a DYNAMIC binding so a session can state its own project for
+;; the duration of its turn, with the atom as the fallback for callers that have no
+;; session (a REPL, a script, a test).
+;;
+;; Dynamic, not threaded through: 32 call sites read `active-project-name` and most
+;; of them have no session in scope. A dynamic var is the same mechanism
+;; `server/*conn-token*` already uses, so the shape is familiar here.
+(def ^:dynamic *session-project*
+  "This turn's project, or nil to fall back to the process-global atom. Bound by
+  `grog.chat/chat-worker!` around each turn from the session's own `:project`."
+  nil)
+
 (defn active-project-name
-  "Current session project for memory + dialog, or nil (not read from grog.edn)."
+  "Current session project for memory + dialog, or nil (not read from grog.edn).
+
+  Prefers the SESSION binding (`*session-project*`) when one is set, so a session
+  never inherits another session's project; falls back to the process-global atom
+  for callers with no session."
   []
-  @!active-project)
+  (or (some-> *session-project* str str/trim not-empty)
+      @!active-project))
 
 (defn set-active-project!
   "Set session project to a non-blank string, or `nil` to leave project mode."
   [name-or-nil]
-  (reset! !active-project
-          (when name-or-nil
-            (let [s (str/trim (str name-or-nil))]
-              (when-not (str/blank? s) s)))))
+  (let [cleaned (when name-or-nil
+                  (let [s (str/trim (str name-or-nil))]
+                    (when-not (str/blank? s) s)))]
+    (reset! !active-project cleaned)
+    cleaned))
+
+;; WHY `/project` CANNOT REBIND A RUNNING TURN.
+;;
+;; `binding` creates a NEW binding for the duration of its body; `set!` changes the
+;; ROOT binding, which a nested `binding` does not see. So there is no way for
+;; `set-active-project!` to reach into an enclosing session's scope — which is fine,
+;; because the two now agree by construction: a session's binding is set from its
+;; own `:project` at the top of every turn, so a mid-turn `/project` takes effect on
+;; the NEXT turn rather than being silently ignored. The atom is still updated
+;; immediately, so callers with no session see it at once.
 
 (defn active-project-status-line
   []
@@ -905,7 +942,13 @@
          (seq (:tasks c)))))
 
 (defn chron-tasks
-  "Task maps: `:id` (string), `:instruction` (string), and either `:every-minutes` (number) or `:interval-seconds` (number)."
+  "Task maps: `:id` (string), `:instruction` (string), either `:every-minutes` (number) or
+  `:interval-seconds` (number), and optionally `:project` (string).
+
+  `:project` PINS which project the task runs against. Without it the task follows
+  `active-project-name` — one global atom, set by whichever client last switched
+  projects — so on a spine where clients come and go, an unpinned task's target is
+  decided by whoever touched the spine last. Pin it."
   []
   (vec (filter map? (:tasks (chron-cfg)))))
 

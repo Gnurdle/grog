@@ -392,7 +392,14 @@
       The format says `:required` is 'prompt on stdin when not given'; a caller with
       no way to prompt must SAY SO rather than substitute a blank."
   [proc supplied]
-  (let [declared (set (map (fn [i] (name (:id i))) (:inputs proc)))
+  ;; NORMALISE BOTH SIDES. `declared` was already strings via `name`, and the return
+  ;; value below already coerced with `name` — but `unknown` and `missing` compared
+  ;; the RAW supplied keys, so a caller passing keyword keys (which is what JSON
+  ;; produces, and what the `procedure` tool passed) was told those names were
+  ;; unknown while the message printed the same names as declared. Normalising here
+  ;; means any caller, not just the tool, is safe against that shape.
+  (let [supplied (into {} (map (fn [[k v]] [(name k) v]) supplied))
+        declared (set (map (fn [i] (name (:id i))) (:inputs proc)))
         unknown (remove declared (keys supplied))
         missing (->> (:inputs proc)
                      (filter #(and (:required (:attrs %))

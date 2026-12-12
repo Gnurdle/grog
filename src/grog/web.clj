@@ -151,7 +151,13 @@
       [(str/join "\n" acc) hit?]
       (let [l (first ls)]
         (if (and (not hit?) (bundle-tag? l))
-          (recur (next ls) (conj acc shim-tag) true)
+          ;; EMIT THE SHIM **AND** THE LINE IT MATCHED. An earlier version emitted
+          ;; only the shim and dropped `l`, which deleted the bundle tag: the page
+          ;; came back with `<div id="app">` and nothing to mount into, so React
+          ;; threw error #200 ("Target container is not a DOM element") and the
+          ;; boot card stayed on screen forever. That is exactly what it looked
+          ;; like from the outside — the Indian-head test pattern and nothing else.
+          (recur (next ls) (conj acc shim-tag l) true)
           (recur (next ls) (conj acc l) hit?))))))
 
 (defn- serve-index!

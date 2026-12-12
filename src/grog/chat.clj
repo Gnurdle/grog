@@ -400,7 +400,20 @@
            ;; which tab asked. The log pane filters on exactly this prefix.
            (tagged! state "worker take:" (pr-str (secrets/redact-secret-command (str text))))
            (try
-             (reset! (:history state) (handle-turn! state hooks text contexts))
+             ;; BIND THIS SESSION'S OWN PROJECT for the turn.
+             ;;
+             ;; Without it every reader of `config/active-project-name` sees the
+             ;; process-global atom — one value shared by every session on this
+             ;; spine, holding whichever project the last client set. Two shipped
+             ;; defects came from exactly that: `procedure` listed another project's
+             ;; `procedures/`, and a `chron` task ran against the wrong project.
+             ;; Binding here means the whole turn — tools, memory, dialog, MCP store
+             ;; — resolves against THIS session's project.
+             ;;
+             ;; `:project` nil leaves the fallback in place rather than forcing nil,
+             ;; so a session with no project behaves as it did before.
+             (binding [config/*session-project* (:project state)]
+               (reset! (:history state) (handle-turn! state hooks text contexts)))
              (catch Throwable e
                (binding [*out* *err*]
                  (println "worker turn error:" (.getMessage e))

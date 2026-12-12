@@ -54,13 +54,17 @@
   name)
 
 (defn- tool
-  "The procedure handler, wired exactly as client/loop.clj wires it."
+  "The procedure handler, wired exactly as client/loop.clj wires it.
+
+  :procedure-dir is a THUNK, not a File: the directory is resolved per call so a
+  session follows its own project instead of keeping whichever was active at session
+  creation. The handler CALLS it (`!x` reads as `(x)`), so a File here would throw a ClassCastException."
   []
   (let [st (tools/session-tools {:ask-user! (fn [_] "no")
                                  :load-skill! (fn [_] "no skills")
                                  :spawn-agent! (fn [_] "no")
                                  :view-image! (fn [_] nil)
-                                 :procedure-dir dir
+                                 :procedure-dir (fn [] dir)
                                  :!procedure-run procedures/run-procedure})]
     (get-in st [:handlers "procedure"])))
 
@@ -166,14 +170,25 @@
 (let [r (call :op "run" :name "needsinput" :inputs {"tag" "given"})]
   (check! "the declared input works" false (:error? r)))
 
-(println "\n=== 7. the tool is ABSENT with no project dir ===")
+(println "\n=== 7. NO PROJECT BOUND — the tool still exists and says so ===")
+;; This section asserted the OLD contract: no captured directory meant the tool was
+;; absent from the schema entirely. That is no longer true and should not be: the
+;; directory is resolved per call, so "is there a directory?" is not knowable when
+;; the tools are built. A call with no project bound now gets an error that NAMES
+;; that condition, which is more useful than the tool silently not existing.
 (let [st (tools/session-tools {:ask-user! (fn [_] "no")
                                :load-skill! (fn [_] "no")
                                :spawn-agent! (fn [_] "no")
-                               :view-image! (fn [_] nil)})]
-  (check! "no procedure schema is offered" nil (get-in st [:handlers "procedure"]))
-  (check! "…and no schema either" false
-          (boolean (some #(= "procedure" (:name %)) (:tools st)))))
+                               :view-image! (fn [_] nil)
+                               :procedure-dir (fn [] nil)})
+      h (get-in st [:handlers "procedure"])]
+  (check! "the tool IS offered" true (fn? h))
+  (check-true! "and its schema is listed"
+               (boolean (some #(= "procedure" (:name %)) (:tools st))))
+  (let [r (h {:op "list"})]
+    (check! "calling it reports the missing project, not an empty one" true (:error? r))
+    (check-true! "…naming the project condition"
+                 (str/includes? (:text r) "no project is bound"))))
 
 (println "\n=== 8. unknown op ===")
 (let [r (call :op "frobnicate" :name "good")]

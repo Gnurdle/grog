@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><title>probe</title></head><body>
+<div id="out">probing…</div>
+<script>
+// Catch everything the page throws and put it in the DOM, so `--dump-dom` shows it.
+var lines = [];
+function rec(s){ lines.push(s); document.getElementById('out').textContent = lines.join(' || '); }
+window.addEventListener('error', function(e){ rec('ERROR: ' + (e.message||'?') + ' @ ' + (e.filename||'?') + ':' + (e.lineno||'?')); });
+window.addEventListener('unhandledrejection', function(e){ rec('REJECTION: ' + (e.reason && e.reason.message || e.reason)); });
+fetch('/grog-browser-api.js').then(function(r){ rec('shim fetch ' + r.status); return r.text(); })
+  .then(function(t){ rec('shim bytes ' + t.length); })
+  .catch(function(e){ rec('shim fetch FAILED ' + e); });
+</script>
+<script src="/grog-browser-api.js"></script>
+<script>
+rec('grogAPI present? ' + (typeof window.grogAPI));
+if (window.grogAPI) {
+  rec('keys: ' + Object.keys(window.grogAPI).join(','));
+  window.grogAPI.call('projects', {}).then(function(r){ rec('projects OK: ' + JSON.stringify(r).slice(0,80)); })
+    .catch(function(e){ rec('projects FAILED: ' + e); });
+}
+</script>
+<script src="/js/main.js"></script>
+<script>rec('after main.js: grogAPI=' + (typeof window.grogAPI) + ' appChildren=' + (document.getElementById('app') ? document.getElementById('app').children.length : 'no #app'));</script>
+</body></html>

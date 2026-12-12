@@ -29,7 +29,12 @@
             ;; with no model at all (a headless run, a chron job), so it cannot
             ;; depend on this belt.
             [grog.procedures :as procedures]
-            [grog.procedure-history :as history])
+            [grog.procedure-history :as history]
+            ;; chron is required here because the `chron` tool schedules from the
+            ;; agent. `config` for the bound-project fallback. Neither pulls this
+            ;; namespace back in, so there is no require cycle.
+            [grog.chron :as chron]
+            [grog.config :as config])
   (:import (java.nio ByteBuffer CharBuffer)
            (java.nio.charset CharacterCodingException CodingErrorAction StandardCharsets)
            (java.nio.file FileSystems LinkOption Path Paths)
@@ -1145,6 +1150,88 @@
          (bad (str "unknown task op " (pr-str op)
                    " — use read|plan|add|update|start|complete|delete|clear")))))})
 
+(defn chron-tool-spec
+  "The `chron` tool's schema — list/add/remove over DURABLE, per-project tasks.
+
+  This is the agent half of scheduling: a session can arrange its own follow-up
+  instead of waiting for a human to type `/chron add`. Tasks live in the edn store
+  keyed by id and carry `:project`, so they survive a restart — unlike anything the
+  scheduler read at boot."
+  []
+  {:name "chron"
+   :description (str "Scheduled follow-up tasks, per project, DURABLE across restarts. "
+                     "list: tasks for the bound project (all if none is set). "
+                     "add: needs yes=true — you are writing durable state, so only when "
+                     "the user asked for a schedule. "
+                     "remove: delete a stored task by id (grog.edn tasks cannot be removed this way). "
+                     "A task's :project is the pin; without it the task follows whatever "
+                     "project was last active, which is why pinning matters.")
+   :parameters {:type "object"
+                :properties {:op {:type "string"
+                                  :description "list | add | remove"}
+                             :id {:type "string"
+                                  :description "task id (add/remove)"}
+                             :project {:type "string"
+                                       :description "override the bound project (rare)"}
+                             :every-minutes {:type "integer"
+                                             :description "interval for add"}
+                             :instruction {:type "string"
+                                           :description "what to run on each tick (add)"}
+                             :yes {:type "boolean"
+                                   :description "true only when the user asked for this schedule"}}
+                :required ["op"]}})
+
+(defn chron-handler
+  "Handler for the `chron` tool. `project-thunk` supplies the bound project at call
+  time — resolved per call, not captured at session creation, for the same reason
+  the procedure tool takes a thunk: a task must be pinned to the project it belongs
+  to, not to whichever one happened to be active when this tool was built."
+  [project-thunk]
+  (fn [{:keys [op id project every-minutes instruction yes]}]
+    (try
+      (let [op (or (not-empty (str op)) "list")
+            p (or (not-empty (str project)) (project-thunk))]
+        (case op
+          "list"
+          (ok (let [rows (if p (chron/tasks-for-project p) (chron/all-tasks))]
+                (if (empty? rows)
+                  (str "no tasks" (when p (str " for project " p)))
+                  (str/join "\n"
+                            (map (fn [t]
+                                   (str (:id t) " [" (or (:project t) "-") "] every "
+                                        (str (or (:interval-seconds t)
+                                                 (* 60 (or (:every-minutes t) 0))) "s")
+                                        (when-let [lr (chron/last-run (:id t))]
+                                          (str " last-run " lr))
+                                        (when (str/blank? (:instruction t))
+                                          " — NO INSTRUCTION, would be skipped")))
+                                  rows)))))
+          "add"
+          (cond
+            ;; The gate. A schedule is durable state that outlives this turn, so the
+            ;; model must not invent one — same posture as procedure's `yes`.
+            (not (true? yes)) (bad "chron op=add needs yes=true — you are writing durable scheduled state; only when the user asked for it")
+            (str/blank? (str id)) (bad "add needs an id")
+            (str/blank? (str instruction)) (bad "add needs an instruction — what should run?")
+            (not (pos? (or every-minutes 0))) (bad "add needs a positive every-minutes")
+            :else
+            (let [t (chron/add-task! {:id id
+                                      :project p
+                                      :every-minutes (long every-minutes)
+                                      :instruction (str/trim instruction)})
+                  lr (chron/last-run (:id t))]
+              (ok (str "scheduled " (:id t) " for project "
+                       (or (:project t) "<global fallback>") " every "
+                       every-minutes "m" (when lr (str "; last ran " lr))))))
+          "remove"
+          (if (str/blank? (str id))
+            (bad "remove needs an id")
+            (if (chron/remove-task! id)
+              (ok (str "removed " id))
+              (bad (str "no stored task " id " — grog.edn tasks come from config"))))
+          (bad (str "unknown op " (pr-str op) " — use list, add, remove"))))
+      (catch Throwable e (bad (.getMessage e))))))
+
 (defn procedure-tool-spec
   "The `procedure` meta-tool's schema — one tool, four ops, like `skill` and `task`.
 
@@ -1219,8 +1306,9 @@
   and it must BLOCK until a human answers — the same contract ECA's
   `chat/askQuestion` had."
   [{:keys [ask-user! load-skill! spawn-agent! view-image! !tasks
-           procedure-dir !procedure-run]
-    :or {!tasks (atom [])}}]
+           procedure-dir !procedure-run project-thunk]
+    :or {!tasks (atom [])
+         project-thunk (fn [] (config/active-project-name))}}]
   (let [schemas-base
         [{:name "ask_user"
           :description (str "Ask the human a question and WAIT for the answer. Use when a "
@@ -1272,14 +1360,18 @@
          ;; a sequence of shell commands a RUNNER executes with no model at all.
          ]
 
-        ;; the procedure tool only exists when the loop supplies a directory to run
-        ;; procedures from — a tool that can only explain its own absence is a lie.
-        schemas (if procedure-dir
-                  (conj (vec schemas-base) (procedure-tool-spec))
-                  (vec schemas-base))
+        ;; THE PROCEDURE TOOL IS ALWAYS PRESENT NOW.
+        ;;
+        ;; It used to be gated on a captured directory: no active project at session
+        ;; creation meant no tool at all. Resolution is per call, so "is there a
+        ;; directory?" is not knowable here and the question is moot — a call with no
+        ;; project bound gets a clear error naming that fact, which is more useful
+        ;; than the tool silently not existing. (A tool that can only explain its own
+        ;; absence is still a lie; this one explains a real condition instead.)
+        schemas (into [(procedure-tool-spec) (chron-tool-spec)] (vec schemas-base))
 
         handlers
-        (cond-> (task-handlers !tasks)
+        (cond-> (assoc (task-handlers !tasks) "chron" (chron-handler project-thunk))
           ;; WRAPPED IN `ok`, like every other handler: returning the raw string
           ;; meant `dispatch!` got a String, read `:text` as nil, and called
           ;; `(assoc "…" :text …)` — the ClassCastException that killed a live
@@ -1305,8 +1397,20 @@
           (assoc "procedure"
                  (fn [{:keys [op name inputs yes from only]}]
                    (try
-                     (let [dir procedure-dir
+                     ;; Resolve NOW, per call. The directory of whichever project is
+                     ;; active at THIS moment — not one captured when the session was
+                     ;; created, which is how a valid procedure in the conversation's
+                     ;; own project came back as "no procedures".
+                     ;;
+                     ;; `procedure-dir` is supplied as a THUNK, matching the
+                     ;; `!procedure-run` convention already used here: `!x` reads as
+                     ;; `(x)`, so the binding is CALLED, not dereferenced. A File
+                     ;; passed for this key would be invoked and throw a ClassCastException.
+                     (let [dir (procedure-dir)
                            op (or (not-empty (str op)) "list")]
+                       (when-not dir
+                         (throw (ex-info "no project is bound, so there is no procedures/ directory"
+                                         {})))
                        (case op
                          "list"
                          (ok (let [rows (procedures/list-procedures dir)]
@@ -1349,8 +1453,27 @@
                                  ;; the model sees the SAME log a human would.
                                  (let [log (atom [])
                                        res (!procedure-run
-                                            proc {:inputs (into {} (map (fn [[k v]] [(str k) (str v)])
-                                                                       (or inputs {})))
+                                            proc {:inputs ;; THE INPUT KEYS, and why `name` and not `str`. `inputs` arrives as JSON, so a
+                               ;; key written "repo" lands here as the KEYWORD :repo.
+                               ;; `(str :repo)` is ":repo" — colon and all — while
+                               ;; `merge-inputs` compares against `(name (:id i))`,
+                               ;; plain strings. Nothing ever matched: every procedure
+                               ;; declaring an input was rejected with "unknown
+                               ;; input(s): :repo; this procedure declares: repo",
+                               ;; showing one name on both sides of the mismatch.
+                               ;; `name` strips the colon for a keyword and is a no-op
+                               ;; for a string, so both shapes work.
+                               ;;
+                               ;; QUALIFIED AS `clojure.core/name` ON PURPOSE: this fn
+                               ;; destructures `{:keys [op name inputs yes from only]}`,
+                               ;; so `name` here is the PROCEDURE NAME — a String. A bare
+                               ;; `(name k)` therefore CALLS that String and throws
+                               ;; "String cannot be cast to IFn", which the surrounding
+                               ;; `(catch Throwable e (bad …))` reports as a mysterious
+                               ;; failure. The shadow is easy to miss because `name`
+                               ;; reads like a core function.
+                               (into {} (map (fn [[k v]] [(clojure.core/name k) (str v)])
+                                             (or inputs {})))
                                                   :yes? (true? yes)
                                                   :from from
                                                   :only only
@@ -1371,7 +1494,13 @@
 
                          (bad (str "unknown op " (pr-str op) " — use list, check or run"))))
                      (catch Throwable e (bad (.getMessage e)))))))]
-    {:tools (if (seq handlers) schemas [])
+    ;; `schemas` IS A VALUE, NOT A FUNCTION. `(if (seq handlers) schemas [])` parsed
+    ;; as a call of `schemas` with no arguments, so it threw
+    ;; "String cannot be cast to IFn" — and the enclosing `(catch Throwable e (bad …))`
+    ;; turned that into an error string, which is why every procedure op looked
+    ;; broken rather than why the map was malformed. It was pre-existing; the
+    ;; procedure-tool test caught it only once the handler stopped failing earlier.
+    {:tools schemas
      :handlers handlers}))
 
 (def tools
