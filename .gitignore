@@ -67,3 +67,6 @@ dist/
 # The legacy reader is built from resources/bin/sqread.go — the binary is not
 # committed (8 MB, and it differs per platform).
 resources/bin/sqread
+
+# Local edn-store root (runtime state: jobs, chron tasks, memory) — never commit
+edn-store/
