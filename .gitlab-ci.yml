@@ -125,7 +125,11 @@ default:
     files:
       - deps.edn
       - grog_mcp/deps.edn
-      - clients/web/deps.edn
+      # clients/web/deps.edn is NOT here: GitLab allows at most 2 files per
+      # cache:key:files. The web deps are pinned by clients/web/package-lock.json
+      # (the .web-cache key) and grog_mcp/deps.edn covers the MCP bundle; a change
+      # to clients/web/deps.edn alone will reuse this cache, which is safe — the
+      # jars it caches are resolved from the OTHER two lockfiles.
   paths:
     - .m2/repository/
     - .gitlibs/
