@@ -61,14 +61,28 @@
 
 stages: [test, dist]
 
-# Start on a stock beam: no custom registry image is needed to get going.
-image: ubuntu:24.04
+# THE WARM CI IMAGE — built by ci/Dockerfile, hand-moved to the runner (docker
+# load), NOT pulled from a registry. It bakes JDK 21, Clojure CLI, babashka,
+# Node 24, Wine, xvfb, libfuse2 AND the dependency caches (Maven ~/.m2, npm
+# /opt/web/node_modules + ~/.npm/_cacache, incl. the Electron binary), so a job
+# downloads NOTHING. See ci/Dockerfile for what is baked and why.
+#
+# The runner is registered with --docker-image grog-ci:1 and
+# --docker-pull-policy if-not-present, so this `image:` must name the SAME tag
+# or the job falls back to a cold pull. If you rename the image on the runner,
+# change this line to match.
+image:
+  name: grog-ci:1
+  entrypoint: [""]
 
 # ---------------------------------------------------------------------------
-# The toolchain, installed per-job. This is exactly what ci/Dockerfile bakes in.
+# NO per-job toolchain install. The image already carries JDK, Clojure, bb,
+# Node, Wine, xvfb and libfuse2, and the dependency caches are baked in too.
 #
-# ONCE YOU PUSH THE PREBUILT IMAGE, switch to it like this — it removes all the
-# install time from every job:
+# The old apt-install block is kept BELOW as a commented fallback ONLY — if the
+# image is ever unavailable on a runner, uncomment it and drop the `image:`
+# above back to `ubuntu:24.04`. It is exactly what ci/Dockerfile installs.
+# ---------------------------------------------------------------------------
 #
 #   image:
 #     name: registry.gitlab.gnurdle.com/gnurdle/grog/ci:1
@@ -79,31 +93,31 @@ image: ubuntu:24.04
 # them, so you can drop those too). Everything after the apt lines below is
 # already in the image.
 # ---------------------------------------------------------------------------
-.setup-toolchain: &setup-toolchain
-  - apt-get update
-  - apt-get install -y --no-install-recommends ca-certificates curl git openssh-client unzip zip xz-utils
-  # --- Wine (32-bit) + Xvfb + FUSE: ONLY needed by the dist job's packaging
-  #     step. Harmless in test, but if you want test leaner, drop these three
-  #     lines and the xvfb lines from the test job's install list. The i386
-  #     architecture + wine32 are needed because the NSIS installer is 32-bit;
-  #     Xvfb supplies the $DISPLAY Wine wants on a headless box; libfuse2t64 is
-  #     what electron-builder's AppImage step needs on noble.
-  - dpkg --add-architecture i386 && apt-get update
-  - apt-get install -y wine wine32 wine64 xvfb xauth
-  - apt-get install -y libfuse2t64 || apt-get install -y libfuse2
-  # --- JDK 21 (the Debian/Ubuntu package on noble is JDK 21)
-  - apt-get install -y openjdk-21-jdk-headless
-  # --- Clojure CLI
-  - curl -fsSL -o /tmp/linux-install.sh https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
-  - chmod +x /tmp/linux-install.sh && /tmp/linux-install.sh
-  # --- babashka (bb dist + several tests)
-  - curl -fsSL -o /tmp/bb-install https://raw.githubusercontent.com/babashka/babashka/master/install
-  - chmod +x /tmp/bb-install && /tmp/bb-install --dir /usr/local/bin
-  # --- Node 24 (renderer: shadow-cljs + Tailwind; packaging: electron + electron-builder)
-  - curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
-  - bash /tmp/nodesource_setup.sh && apt-get install -y nodejs
-  - git config --system --add safe.directory '*'
-  - java -version && node --version && clojure --version && bb --version
+# .setup-toolchain: &setup-toolchain
+#   - apt-get update
+#   - apt-get install -y --no-install-recommends ca-certificates curl git openssh-client unzip zip xz-utils
+#   # --- Wine (32-bit) + Xvfb + FUSE: ONLY needed by the dist job's packaging
+#   #     step. Harmless in test, but if you want test leaner, drop these three
+#   #     lines and the xvfb lines from the test job's install list. The i386
+#   #     architecture + wine32 are needed because the NSIS installer is 32-bit;
+#   #     Xvfb supplies the $DISPLAY Wine wants on a headless box; libfuse2t64 is
+#   #     what electron-builder's AppImage step needs on noble.
+#   - dpkg --add-architecture i386 && apt-get update
+#   - apt-get install -y wine wine32 wine64 xvfb xauth
+#   - apt-get install -y libfuse2t64 || apt-get install -y libfuse2
+#   # --- JDK 21 (the Debian/Ubuntu package on noble is JDK 21)
+#   - apt-get install -y openjdk-21-jdk-headless
+#   # --- Clojure CLI
+#   - curl -fsSL -o /tmp/linux-install.sh https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+#   - chmod +x /tmp/linux-install.sh && /tmp/linux-install.sh
+#   # --- babashka (bb dist + several tests)
+#   - curl -fsSL -o /tmp/bb-install https://raw.githubusercontent.com/babashka/babashka/master/install
+#   - chmod +x /tmp/bb-install && /tmp/bb-install --dir /usr/local/bin
+#   # --- Node 24 (renderer: shadow-cljs + Tailwind; packaging: electron + electron-builder)
+#   - curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
+#   - bash /tmp/nodesource_setup.sh && apt-get install -y nodejs
+#   - git config --system --add safe.directory '*'
+#   - java -version && node --version && clojure --version && bb --version
 
 variables:
   # Do NOT set NODE_ENV=production: npm skips devDependencies (electron,
@@ -111,10 +125,9 @@ variables:
   # the installers both need those.
   GIT_DEPTH: "20"         # shallow clone; the ECA build does its own depth-1 fetch
 
-default:
-  # NB: the alias IS the sequence here — no leading `-`, or YAML would nest the
-  # list one level and GitLab would see an array of arrays.
-  before_script: *setup-toolchain
+# NO default:before_script — the warm image carries the whole toolchain and the
+# dependency caches, so there is nothing to install per job. (The anchor it used
+# to reference, .setup-toolchain, is commented out above as the fallback.)
 
 # --- caches ----------------------------------------------------------------
 # The Maven repo, gitlibs, npm cache and the electron-builder download caches are
@@ -154,6 +167,16 @@ test:
     - *clj-cache
     - *web-cache
   script:
+    # The warm image bakes the renderer's node_modules (incl. Electron) at
+    # /opt/web/node_modules. Link it in HERE, before anything that needs it —
+    # the eval fixture `broken-workflow` copies clients/web/node_modules/js-yaml
+    # and failed in CI (job 186) because the link used to happen AFTER the
+    # evals, at the renderer step.
+    - |
+      if [ ! -d clients/web/node_modules ] && [ -d /opt/web/node_modules ]; then
+        ln -s /opt/web/node_modules clients/web/node_modules
+      fi
+
     # --- offline JS tests (no node_modules needed)
     - node scripts/log-test.js
     - node scripts/config-seed-test.js
@@ -291,8 +314,9 @@ test:
     - (cd grog_mcp && clojure -M:test)           # inputSchema must be a JSON object
 
     # --- renderer compiles and its event tests pass
+    # node_modules is already linked at the top of this script (the eval fixture
+    # needs it too — see the comment there).
     - cd clients/web
-    - ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
     - npx shadow-cljs compile app
     - npm run test:renderer
   rules:
@@ -316,24 +340,13 @@ dist:
   # to commit is a FAILURE, not a silent skip — see the header). Set
   # GROG_GIT_PUSH_TOKEN as a masked, protected CI/CD variable; see the runner
   # prerequisites at the top of this file for what it must be allowed to do.
-  # NB: the alias is INLINE (`- *setup-toolchain` would make this an ARRAY OF
-  # ARRAYS — GitLab then runs a single nonsensical command, which is exactly the
-  # footgun the `default:` block below warns about; verified with a YAML load).
+  #
+  # ONLY the identity + credential remain: the warm image (grog-ci:1) carries
+  # the whole toolchain AND the dependency caches, so there is no apt-get /
+  # toolchain install here anymore. The Electron binary is baked into
+  # /opt/web/node_modules by ci/Dockerfile, so the packaging step does not
+  # re-download it.
   before_script:
-    - apt-get update
-    - apt-get install -y --no-install-recommends ca-certificates curl git openssh-client unzip zip xz-utils
-    - dpkg --add-architecture i386 && apt-get update
-    - apt-get install -y wine wine32 wine64 xvfb xauth
-    - apt-get install -y libfuse2t64 || apt-get install -y libfuse2
-    - apt-get install -y openjdk-21-jdk-headless
-    - curl -fsSL -o /tmp/linux-install.sh https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
-    - chmod +x /tmp/linux-install.sh && /tmp/linux-install.sh
-    - curl -fsSL -o /tmp/bb-install https://raw.githubusercontent.com/babashka/babashka/master/install
-    - chmod +x /tmp/bb-install && /tmp/bb-install --dir /usr/local/bin
-    - curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
-    - bash /tmp/nodesource_setup.sh && apt-get install -y nodejs
-    - git config --system --add safe.directory '*'
-    - java -version && node --version && clojure --version && bb --version
     - git config user.name  "${GITLAB_USER_NAME:-grog ci}"
     - git config user.email "${GITLAB_USER_EMAIL:-ci@${CI_SERVER_HOST}}"
     - |
@@ -341,8 +354,9 @@ dist:
         git remote set-url origin "https://oauth2:${GROG_GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
       fi
   script:
-    # npm ci here DOES download the Electron binary (needed to package).
-    - cd clients/web && npm ci && cd ../..
+    # The warm image bakes node_modules (incl. Electron) at /opt/web. Link it
+    # in rather than `npm ci`, which re-downloads the Electron binary.
+    - cd clients/web && if [ ! -d node_modules ]; then ln -s /opt/web/node_modules node_modules; fi && cd ../..
     # xvfb-run gives Wine a display for the NSIS uninstaller pass. WINEDLLOVERRIDES
     # is set by build_dist.clj itself for the cross-build (it stops Wine's
     # interactive "install Wine Mono?" dialog from hanging a headless build).

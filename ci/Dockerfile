@@ -91,20 +91,35 @@ RUN curl -fsSL -o /tmp/bb-install \
 # runner user); allow it so `scripts/eca-jar.sh` and friends can work.
 RUN git config --system --add safe.directory '*'
 
-# --- OPTIONAL: pre-warm the dependency caches into the image ---------------
-# Uncomment to bake Maven + gitlibs + npm (incl. the Electron binary) into the
-# image. It makes the first CI job much faster and removes a lot of per-job
-# network, at the cost of a big image and a rebuild whenever a deps.edn or
-# package-lock.json changes (COPY invalidates the layer).
+# --- PRE-BAKE THE DEPENDENCY CACHES ----------------------------------------
+# Maven + gitlibs + npm (incl. the Electron binary) are baked INTO the image,
+# so a CI job starts with every dependency present and downloads nothing. This
+# is the whole point of the hand-moved image: the pipeline installs the
+# TOOLCHAIN per job (see .gitlab-ci.yml), but the DEPS live here.
 #
-#   COPY . /warm
-#   RUN cd /warm \
-#    && clojure -P \
-#    && (cd grog_mcp && clojure -P -M:mcp -M:test -T:build) \
-#    && (cd clients/web && npm ci)
-#
-# A .dockerignore excluding .git, node_modules, target/, dist/, .cpcache and
-# .shadow-cljs keeps that COPY from pulling in megabytes of local build output.
+# WHERE THINGS LAND (and why /warm is NOT the trick):
+#   - Maven  -> ~/.m2/repository   (clojure -P writes here; persists)
+#   - gitlibs-> ~/.gitlibs         (git-sourced deps; persists)
+#   - npm    -> /opt/web/node_modules + ~/.npm/_cacache
+# The warm checkout is REMOVED after warming, so node_modules must be built in
+# a directory that SURVIVES the rm. /opt/web is that directory for the renderer.
+# ELECTRON is deliberately downloaded (no ELECTRON_SKIP_BINARY_DOWNLOAD): the
+# packaging step needs the real binary, and baking it here is exactly what
+# saves the per-job ~100MB download. npm 11 gates install scripts behind
+# `npm install-scripts approve`, so electron's postinstall is approved
+# explicitly — without it the binary is silently absent (measured 2026-12-13).
+COPY . /warm
+RUN set -e; \
+    cd /warm; \
+    clojure -P; \
+    (cd grog_mcp && clojure -P -M:mcp -M:test -T:build); \
+    mkdir -p /opt/web; \
+    cp -a clients/web/package.json clients/web/package-lock.json /opt/web/; \
+    cd /opt/web; \
+    npm install-scripts approve electron electron-winstaller 2>/dev/null || true; \
+    ELECTRON_SKIP_BINARY_DOWNLOAD= npm ci; \
+    npm cache verify >/dev/null 2>&1 || true; \
+    cd /; rm -rf /warm
 
 # Smoke-check that every tool is on PATH at image build time, so a broken image
 # fails here rather than 10 minutes into a pipeline.
