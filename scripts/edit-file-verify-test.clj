@@ -143,9 +143,16 @@
       table (tools/handlers (System/getProperty "java.io.tmpdir"))]
   (try
     (spit f "draft\n" :encoding "UTF-8")
-    (let [writable? (.setWritable f false false)]
-      (if-not writable?
-        (println "  SKIP  cannot make the file read-only here (running as root?)")
+    ;; `setWritable` returning true does NOT mean the file became unwritable to
+    ;; THIS process: root ignores the permission bits, so the chmod "succeeds"
+    ;; and the edit still lands — the check fails for a reason unrelated to the
+    ;; verifier (measured in CI 2026-12-13, job 184). Skip on root, and on a
+    ;; chmod that did not take; a silently-green or silently-red check is worse
+    ;; than a reported skip.
+    (let [root? (= "root" (System/getProperty "user.name"))
+          writable? (.setWritable f false false)]
+      (if (or root? (not writable?))
+        (println "  SKIP  cannot make the file read-only here" (when root? "(running as root)"))
         (let [r (tools/call table "edit_file" {:path (.getAbsolutePath f)
                                                :original_content "draft"
                                                :new_content "draft\nverified"})
