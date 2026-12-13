@@ -4,7 +4,14 @@
 # to build the full release (both jars + renderer + Windows NSIS installer +
 # Linux AppImage) from a Linux container.
 #
-#   docker build -f ci/Dockerfile -t registry.gitlab.gnurdle.com/gnurdle/grog/ci:1 .
+#   docker build -f ci/Dockerfile -t grog-ci:1 .
+#   docker save grog-ci:1 -o grog-ci-image.tar   # then hand it to the runner
+#
+# THERE IS NO REGISTRY. This image is moved to the build box by hand (docker
+# load + docker tag), not pulled. So .gitlab-ci.yml does NOT reference it: the
+# pipeline installs the toolchain per job (ubuntu:24.04 + apt), and THIS Docker
+# file is the reference recipe the install mirrors — same tools, same versions,
+# same reasons. Keep the two in step or they drift silently.
 #
 # Base: Ubuntu 24.04 ("noble") — deliberately the same OS the GitHub workflow
 # uses (ubuntu-24.04). That matters: the AppImage packaging step needs libfuse2,
