@@ -71,3 +71,6 @@ resources/bin/sqread
 
 # Local edn-store root (runtime state: jobs, chron tasks, memory) — never commit
 edn-store/
+
+# Local CI image tar (hand-moved to the runner, never committed)
+grog-ci-image.tar
