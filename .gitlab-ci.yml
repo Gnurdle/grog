@@ -63,16 +63,21 @@ stages: [test, dist]
 
 # THE WARM CI IMAGE — built by ci/Dockerfile, hand-moved to the runner (docker
 # load), NOT pulled from a registry. It bakes JDK 21, Clojure CLI, babashka,
-# Node 24, Wine, xvfb, libfuse2 AND the dependency caches (Maven ~/.m2, npm
-# /opt/web/node_modules + ~/.npm/_cacache, incl. the Electron binary), so a job
-# downloads NOTHING. See ci/Dockerfile for what is baked and why.
+# Node 24, Wine, xvfb, libfuse2 AND every dependency a job needs — see
+# ci/Dockerfile for what and why. A job downloads NOTHING: verified by running
+# the whole `test` job and both `dist` jar builds with `--network none`.
 #
-# The runner is registered with --docker-image grog-ci:1 and
-# --docker-pull-policy if-not-present, so this `image:` must name the SAME tag
-# or the job falls back to a cold pull. If you rename the image on the runner,
-# change this line to match.
+# `grog-ci:2` is the tag with the COMPLETE bake. `grog-ci:1` predates it and
+# still resolves three things from the network (`grog_mcp -T:build`, the
+# clients/web shadow-cljs classpath, and both electron-builder archives), so
+# do not point this back at 1 to "roll back" — it will download.
+#
+# The runner is registered with --docker-image and --docker-pull-policy
+# if-not-present, so this `image:` must name a tag that EXISTS on the runner
+# or the job falls back to a cold pull. If you rename the image there, change
+# this line to match.
 image:
-  name: grog-ci:1
+  name: grog-ci:2
   entrypoint: [""]
 
 # ---------------------------------------------------------------------------
