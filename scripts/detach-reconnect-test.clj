@@ -62,6 +62,50 @@
 (def ^:private run (str site "/run"))
 (def ^:private projects-home (str site "/projects"))
 
+(defn- link-warm-caches!
+  "Link the REAL `~/.m2` and `~/.gitlibs` into `home`, which the child JVM is
+  pointed at with `-Duser.home`. Those two are where the Clojure CLI reads its
+  jars from, so an empty temp home means the child re-resolves every dependency
+  from the network — even in an image where they are all baked. A jar cache is
+  not config: linking it in keeps this test's isolation (the child still cannot
+  read the developer's `~/.config/grog/grog.edn`) and stops the re-download.
+
+  Best effort — a dev machine has both of these already, and a miss just means
+  the child resolves what it needs the slow way, as it did before."
+  [home]
+  (let [real-home (System/getProperty "user.home")]
+    (when (and real-home (not= real-home home))
+      (doseq [d [".m2" ".gitlibs"]]
+        (let [src (io/file real-home d)
+              dst (io/file home d)]
+          (when (and (.isDirectory src) (not (.exists dst)))
+            (try
+              (java.nio.file.Files/createSymbolicLink
+               (.toPath dst) (.toPath src) (make-array java.nio.file.attribute.FileAttribute 0))
+              (catch Throwable _ nil))))))))
+
+(defn- delete-tree!
+  "Recursively delete `f`, REMOVING A SYMLINK WITHOUT FOLLOWING IT.
+
+  `file-seq` + `delete-file` cannot do this. `file-seq` descends through a
+  symlinked directory (it lists the target's children), so a cleanup over a
+  site containing `~/.m2 -> <real>` deleted every jar in the REAL cache — 259
+  of them, measured 2026-12-14, which then broke every later test in the same
+  job. A link is a file: unlink it and stop.
+
+  Best effort; an undeletable file is not worth failing a test over."
+  [f]
+  (let [f (io/file f)]
+    (cond
+      (java.nio.file.Files/isSymbolicLink (.toPath f))
+      (try (io/delete-file f true) (catch Throwable _ nil))
+
+      (.isDirectory f)
+      (do (doseq [c (.listFiles f)] (delete-tree! c))
+          (try (io/delete-file f true) (catch Throwable _ nil)))
+
+      :else (try (io/delete-file f true) (catch Throwable _ nil)))))
+
 ;; ===========================================================================
 ;; THE PARENT: set up, spawn the child in a hermetic environment, relay output.
 ;; ===========================================================================
@@ -86,13 +130,22 @@
     (.put e "GROG_MCP_HTTP" "0")
     ;; the JVM's OWN home, so `grog.config` cannot merge the developer's real
     ;; `~/.config/grog/grog.edn` (its `~` comes from user.home, not $HOME)
+    ;;
+    ;; …BUT user.home ALSO DECIDES WHERE THE CLOJURE CLI LOOKS FOR JARS.
+    ;; `~/.m2/repository` and `~/.gitlibs` are resolved from user.home, so
+    ;; pointing it at an empty temp dir sends the CHILD back to Clojars for
+    ;; every dependency — the parent resolved them, the child re-downloads
+    ;; (measured 2026-12-14: this test hit repo1.maven.org in a CI where the
+    ;; image had every jar baked). LINK the real caches into the temp home so
+    ;; the child reuses them, and the isolation this needs — no developer
+    ;; config — is unaffected: those are jar caches, not config.
     (.put e "JAVA_TOOL_OPTIONS" (str "-Duser.home=" site))
+    (link-warm-caches! site)
     (let [pr (.start pb) code (.waitFor pr)]
       (with-open [r (io/reader (io/file site "out.log"))]
         (doseq [line (line-seq r)] (println line)))
       (when (zero? code)
-        (doseq [f (reverse (file-seq (io/file site)))]
-          (try (io/delete-file f true) (catch Throwable _ nil))))
+        (delete-tree! site))
       (System/exit code))))
 ;; NO bare `(System/exit 0)` HERE. This file runs in BOTH modes, and an
 ;; unconditional exit after the parent's branch also ends the CHILD before it
@@ -250,6 +303,11 @@
               "GROG_SERVER_BIND" "127.0.0.1"
               "JAVA_TOOL_OPTIONS" (str "-Duser.home=" site)
               "HOME" site})
+  ;; This spine is launched with `HOME` AND `user.home` both pointed at the
+  ;; site, so the Clojure CLI looks for jars in `<site>/.m2` and finds an
+  ;; empty directory — the spine then re-resolves every dependency from the
+  ;; network. Link the real caches in; see link-warm-caches!.
+  (link-warm-caches! site)
   (def spine (.start pb)))
 
 (def rdv-file (io/file cfg "endpoints" "default.json"))

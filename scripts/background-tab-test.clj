@@ -32,6 +32,52 @@
 
 (def ^:private tmp (str (System/getProperty "java.io.tmpdir")
                         "/grog-bg-tab-test-" (System/currentTimeMillis)))
+
+(defn- link-warm-caches!
+  "Link the REAL `~/.m2` and `~/.gitlibs` into `home`, which the child JVM is
+  pointed at with `-Duser.home`. Those two are where the Clojure CLI reads its
+  jars from, so an empty temp home means the child re-resolves every
+  dependency from the network — even in an image where they are all baked. A
+  jar cache is not config: linking it in keeps this test's isolation (the
+  child still cannot read the developer's `~/.config/grog/grog.edn`) and stops
+  the re-download.
+
+  Best effort — a dev machine has both of these already, and a miss just means
+  the child resolves what it needs the slow way, as it did before."
+  [home]
+  (let [real-home (System/getProperty "user.home")]
+    (when (and real-home (not= real-home home))
+      (doseq [d [".m2" ".gitlibs"]]
+        (let [src (io/file real-home d)
+              dst (io/file home d)]
+          (when (and (.isDirectory src) (not (.exists dst)))
+            (try
+              (java.nio.file.Files/createSymbolicLink
+               (.toPath dst) (.toPath src) (make-array java.nio.file.attribute.FileAttribute 0))
+              (catch Throwable _ nil))))))))
+
+(defn- delete-tree!
+  "Recursively delete `f`, REMOVING A SYMLINK WITHOUT FOLLOWING IT.
+
+  `file-seq` + `delete-file` cannot do this. `file-seq` descends through a
+  symlinked directory (it lists the target's children), so a cleanup over a
+  home containing `~/.m2 -> <real>` deleted every jar in the REAL cache —
+  259 of them, measured 2026-12-14, which then broke every later test in the
+  same job. A link is a file: unlink it and stop.
+
+  Best effort; an undeletable file is not worth failing a test over."
+  [f]
+  (let [f (io/file f)]
+    (cond
+      (java.nio.file.Files/isSymbolicLink (.toPath f))
+      (try (io/delete-file f true) (catch Throwable _ nil))
+
+      (.isDirectory f)
+      (do (doseq [c (.listFiles f)] (delete-tree! c))
+          (try (io/delete-file f true) (catch Throwable _ nil)))
+
+      :else (try (io/delete-file f true) (catch Throwable _ nil)))))
+
 (when-not (= "1" (System/getenv "GROG_BG_TAB_TEST_CHILD"))
   (.mkdirs (io/file tmp "config"))
   (.mkdirs (io/file tmp "projects"))
@@ -50,11 +96,11 @@
     ;; 11-key config (the log line above proves it) and opened a session against
     ;; their own projects home.
     (.put (.environment pb) "JAVA_TOOL_OPTIONS" (str "-Duser.home=" tmp))
+    (link-warm-caches! tmp)
     (let [pr (.start pb)]
       (with-open [r (io/reader (.getInputStream pr))]
         (doseq [line (line-seq r)] (println line)))
-      (doseq [f (reverse (file-seq (io/file tmp)))]
-        (try (io/delete-file f true) (catch Throwable _ nil)))
+      (delete-tree! tmp)
       (System/exit (.waitFor pr))))
   (System/exit 0))
 

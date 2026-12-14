@@ -143,8 +143,24 @@ variables:
       # (the .web-cache key) and grog_mcp/deps.edn covers the MCP bundle; a change
       # to clients/web/deps.edn alone will reuse this cache, which is safe — the
       # jars it caches are resolved from the OTHER two lockfiles.
+  #
+  # GITLAB REQUIRES RELATIVE CACHE PATHS. `cache:paths` is resolved against
+  # $CI_PROJECT_DIR and cannot link outside it (docs.gitlab.com/ci/yaml), so
+  # the real location ($HOME/.m2) cannot be named here and an absolute path
+  # is silently ignored.
+  #
+  # SO THE IMAGE IS THE CACHE. The Clojure CLI writes to $HOME/.m2, which the
+  # runner never mounts anything over — a cache volume at `.m2/` lands in the
+  # checkout, not on /root/.m2 — so the baked tree in the image is what the
+  # job actually uses. The paths below are a best-effort SECOND copy: if the
+  # image is ever cold, an empty archive here costs nothing.
+  #
+  # They used to be `- .m2/repository/`, a directory nothing ever writes to
+  # (the CLI writes $HOME/.m2/repository), so that entry was a no-op on every
+  # job since it was written. Kept relative and harmless rather than
+  # pretending it is a cache that works.
   paths:
-    - .m2/repository/
+    - .m2/
     - .gitlibs/
     - .npm/
 
@@ -153,6 +169,8 @@ variables:
     files:
       - clients/web/package-lock.json
   paths:
+    # This one IS real: the test job links clients/web/node_modules to
+    # /opt/web/node_modules, inside the checkout, so the cache can archive it.
     - clients/web/node_modules/
     - .npm/
     - .cache/electron/
