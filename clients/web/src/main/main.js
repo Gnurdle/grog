@@ -248,9 +248,12 @@ function connect() {
 
   if (FORCE_ATTACH) { mode = "tcp"; attachTcp({ host: ATTACH_HOST, port: ATTACH_PORT, token: process.env.GROG_SERVER_TOKEN }); return; }
 
-  // 1. the published local endpoint
+  // 1. the published local endpoint. The socket must still EXIST — a rendezvous
+  //    file can outlive the socket it points at, and attaching to a path that is
+  //    not there loops (attachSocket unlinks it, we re-read the file, attach
+  //    again). Checking existence here lets the ladder fall through to spawn.
   const ep = readRendezvous();
-  if (ep && ep.socket) { mode = "socket"; attachSocket(ep.socket); return; }
+  if (ep && ep.socket && socketExists(ep.socket)) { mode = "socket"; attachSocket(ep.socket); return; }
 
   // 2. the well-known socket path (a spine that has not published yet, or whose
   //    file we cannot read)
@@ -493,10 +496,39 @@ function attachSocket(socketPath) {
   connecting = true;
   const s = net.connect(socketPath);
   sock = s;
+  let settled = false;                 // an error is followed by a close: act once
   s.on("connect", () => onReady(`unix ${socketPath}`));
   pump(s);
   const lost = (err) => {
+    if (settled) return;
+    settled = true;
     if (connected || err) console.log(`[grog-client] disconnected: ${err ? err.message : "closed"}`);
+    // A socket FILE with nothing listening (ECONNREFUSED) — or one already gone
+    // (ENOENT) — is a leftover from a spine that was killed before it could unlink
+    // its socket. `shutdown` SIGKILLs a slow spine after 2.5s, which is exactly
+    // enough to strand one. Attaching to that file can never succeed, so the
+    // reconnect ladder retries a dead path forever and the app reads as "won't
+    // start" (nothing is spawned, the window just says the spine is unreachable).
+    //
+    // Reclaim the dead file and re-run the ladder: it now finds nothing listening
+    // and SPAWNS our own spine. Removing a stale file is safe — the spine reclaims
+    // a stale socket on bind anyway (grog.server/bind-unix!), and we never touch a
+    // LIVE spine (that would have connected, so `connected` would be true).
+    if (!connected && !ownSpine && err
+        && (err.code === "ECONNREFUSED" || err.code === "ENOENT")) {
+      try { fs.unlinkSync(socketPath); } catch { /* already gone */ }
+      if (socketExists(socketPath)) {          // could not reclaim: retry, don't loop
+        down(`grog spine not reachable at ${socketPath} (stale socket, not removable)`);
+        scheduleRetry();
+        return;
+      }
+      sock = null;
+      connecting = false;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      down(`stale socket at ${socketPath} (no spine listening) — reclaimed`);
+      connect();
+      return;
+    }
     down(`grog spine not reachable at ${socketPath}`);
     scheduleRetry();
   };
