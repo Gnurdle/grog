@@ -168,14 +168,32 @@ test:
     - *web-cache
   script:
     # The warm image bakes the renderer's node_modules (incl. Electron) at
-    # /opt/web/node_modules. Link it in HERE, before anything that needs it —
-    # the eval fixture `broken-workflow` copies clients/web/node_modules/js-yaml
-    # and failed in CI (job 186) because the link used to happen AFTER the
-    # evals, at the renderer step.
+    # /opt/web/node_modules. Link it in HERE, before anything that needs it:
+    # the eval case `broken-workflow` has a `:copy-from
+    # clients/web/node_modules/js-yaml` fixture, and `materialize!` THROWS when
+    # that source is missing — so the link has to exist before the evals, not
+    # at the renderer step where it used to be.
+    #
+    # Fail LOUDLY when neither tree exists. The old form silently skipped the
+    # link when /opt/web was absent, and the first symptom was an eval error
+    # reading "fixture :copy-from missing" — which looks like an eval bug, not
+    # a cold image. `npm ci` is the fallback because a cold image is a valid
+    # (slow) state, not an error.
     - |
-      if [ ! -d clients/web/node_modules ] && [ -d /opt/web/node_modules ]; then
-        ln -s /opt/web/node_modules clients/web/node_modules
+      if [ ! -d clients/web/node_modules ]; then
+        if [ -d /opt/web/node_modules ]; then
+          ln -s /opt/web/node_modules clients/web/node_modules
+          echo "linked clients/web/node_modules -> /opt/web/node_modules (baked)"
+        else
+          echo "no baked node_modules at /opt/web/node_modules — running npm ci (slow path)"
+          (cd clients/web && npm ci --no-audit --no-fund)
+        fi
+      else
+        echo "node_modules already present"
       fi
+      test -d clients/web/node_modules/js-yaml \
+        || { echo "FATAL: clients/web/node_modules/js-yaml is missing —" \
+                  "the eval case broken-workflow cannot build its fixture." >&2; exit 1; }
 
     # --- offline JS tests (no node_modules needed)
     - node scripts/log-test.js
@@ -320,8 +338,14 @@ test:
     - npx shadow-cljs compile app
     - npm run test:renderer
   rules:
+    # The header says "every MR and branch push" — but `$CI_COMMIT_BRANCH` is set
+    # for a push to ANY branch, default or not, so the plain branch rule is its
+    # own line. Without it a push to a feature branch (myloop) starts NO
+    # pipeline at all, and the only runs came from `merge_request_event` or a
+    # manual web trigger. `$CI_COMMIT_BRANCH` is unset on a tag/MR/web run, so
+    # these rules cannot shadow each other.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH          # ANY branch push, default or feature
     - if: $CI_COMMIT_TAG
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "schedule"
