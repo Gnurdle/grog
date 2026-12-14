@@ -67,10 +67,10 @@ stages: [test, dist]
 # ci/Dockerfile for what and why. A job downloads NOTHING: verified by running
 # the whole `test` job and both `dist` jar builds with `--network none`.
 #
-# `grog-ci:2` is the tag with the COMPLETE bake. `grog-ci:1` predates it and
-# still resolves three things from the network (`grog_mcp -T:build`, the
-# clients/web shadow-cljs classpath, and both electron-builder archives), so
-# do not point this back at 1 to "roll back" — it will download.
+# `grog-ci:2` is the tag with the COMPLETE bake. There is no older tag on the
+# runner to fall back to: it is REBUILT and re-pushed by hand (the exact
+# commands are in ci/Dockerfile), so a machine that has lost the image must
+# build it again rather than pull a previous one.
 #
 # The runner is registered with --docker-image and --docker-pull-policy
 # if-not-present, so this `image:` must name a tag that EXISTS on the runner
@@ -388,8 +388,8 @@ dist:
   # GROG_GIT_PUSH_TOKEN as a masked, protected CI/CD variable; see the runner
   # prerequisites at the top of this file for what it must be allowed to do.
   #
-  # ONLY the identity + credential remain: the warm image (grog-ci:1) carries
-  # the whole toolchain AND the dependency caches, so there is no apt-get /
+  # ONLY the identity + credential remain: the warm image (grog-ci:2) carries
+  # the whole toolchain AND every dependency, so there is no apt-get /
   # toolchain install here anymore. The Electron binary is baked into
   # /opt/web/node_modules by ci/Dockerfile, so the packaging step does not
   # re-download it.

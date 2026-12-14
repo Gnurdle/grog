@@ -4,14 +4,20 @@
 # to build the full release (both jars + renderer + Windows NSIS installer +
 # Linux AppImage) from a Linux container.
 #
-#   docker build -f ci/Dockerfile -t grog-ci:1 .
-#   docker save grog-ci:1 -o grog-ci-image.tar   # hand the tar to the runner
+#   docker build -f ci/Dockerfile -t grog-ci:2 .
+#   docker save grog-ci:2 | gzip | ssh <runner> 'gunzip | docker load'
 #
-# THERE IS NO REGISTRY. The image is built and moved by hand (docker load on
-# the runner, no docker push anywhere), so .gitlab-ci.yml does NOT reference
-# it: the pipeline installs the toolchain per job (ubuntu:24.04 + apt), and
-# THIS Docker file is the reference recipe the install mirrors — same tools,
-# same versions, same reasons. Keep the two in step or they drift silently.
+# THERE IS NO REGISTRY. The image is built and moved by hand: `docker save` |
+# `ssh` | `docker load` onto the runner, with no `docker push` anywhere. So
+# .gitlab-ci.yml names it directly (`image: grog-ci:2`) and NOTHING here is
+# reproducible from git alone — if the runner loses the image, the job falls
+# back to a cold pull and starts downloading, and it must be rebuilt with the
+# two commands above.
+#
+# BUILD IT ANYWHERE, BUT RUN IT WHERE THE KERNEL CAN EXEC 32-BIT. The smoke
+# check at the bottom no longer execs wine, so a build on a kernel that
+# refuses a 32-bit ELF (7.3.x) is fine. Only the RUN needs such a kernel,
+# and that is the runner (6.1.x).
 #
 # Base: Ubuntu 24.04 ("noble") — deliberately the same OS the GitHub workflow
 # uses (ubuntu-24.04). That matters: the AppImage packaging step needs libfuse2,
