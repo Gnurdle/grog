@@ -89,6 +89,19 @@
                                         model id off the running server, and the
                                         name defaults to the endpoint (port
                                         suffix when it is not the default port).
+    clone-choice    {:name .. :as ..}                   -> {:choice .. :choices [..]}
+                                        COPY an existing choice under a new name:
+                                        same endpoint, same model id, the new name
+                                        written to `:llm :choices`. Nothing switches
+                                        — the live choice is untouched — so the new
+                                        name appears in the list with a NEW button
+                                        rather than a Start. Refuses (server error,
+                                        whose message is the sentence to show) when
+                                        the name is not usable, is taken, or names
+                                        no existing choice. A per-endpoint API key
+                                        is deliberately not copied: keys come from
+                                        the OS keyring, so the copy authenticates
+                                        identically without one.
     remove-choice   {:name ..}                          -> {:choices [..]}
     choice-probe    {:name ..}                          -> {:reachable? .. :models [..]
                                                             :context-window ..}
@@ -1013,6 +1026,13 @@
               "seed-choice" (let [r (models/seed-choice! (:template params) (:name params))]
                               (reload-config!)
                               (assoc r :choices (models/choices-info)))
+              ;; A COPY is inert: it adds a name standing on an endpoint another
+              ;; name already stands on, and switches nothing. So — unlike
+              ;; `save-choice` and `remove-choice`, which both change what the
+              ;; live tabs' label says — there is no `refresh-model-labels!` here.
+              "clone-choice" (let [r (models/clone-choice! (:name params) (:as params))]
+                               (reload-config!)
+                               (assoc r :choices (models/choices-info)))
               "remove-choice" (do (models/remove-choice! (:name params))
                                   (reload-config!)
                                   ;; removing a name UNNAMES the sessions that

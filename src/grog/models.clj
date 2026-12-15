@@ -1362,6 +1362,68 @@
     (reload-config!)
     {:choice row :choices (get-in written [:llm :choices]) :renamed-from was}))
 
+(defn clone-choice!
+  "A COPY of the choice named `name` under a new name — the same URL and the same
+  model id, so it is two names standing on one endpoint rather than a re-typed row.
+
+  This exists because of the report it came with: *\"the model has a copy\"*. A user
+  with one endpoint serving several models, or one model reachable two ways, has
+  had no way to say so. Before this, the only route was to open the form, retype
+  the url character for character and hope — and a url is exactly the field that
+  fails silently when a single character is off (a wrong port is a connection
+  refusal, a wrong path is a 404, a `#fragment` is a 401 that blames the key).
+  Copying removes the typing, which removes the class of mistake.
+
+  WHAT IS COPIED, and what deliberately is not:
+
+    - the URL and the model id: yes, verbatim. They are the whole decision, and
+      they are the two fields a retyped url gets wrong silently.
+    - `:provider`: NOT copied. It is DERIVED from the url, so it is not a fact the
+      user chose; `normalize-choice` recomputes it on the way in, and a url that
+      has drifted off a catalogue kind simply has none.
+    - `:legacy` / `:source`: NOT copied. Those say which config key a row came
+      from, and a clone is written to `:llm :choices` whatever its parent was.
+    - `:api-key`: NOT copied, and NOT read. A choice's own key is a dead field
+      here: `config/llm-api-key` documents that grog.edn carries no inline key at
+      all and that the key comes from the OS keyring (`LLM_API_KEY`), and nothing
+      in the request path consults a choice's `:api-key`. `config/named-models`
+      still passes it through, so copying it would only write a secret into grog.edn
+      — a file this codebase deliberately keeps key-free — and change no behaviour.
+      Two clones of one endpoint therefore authenticate identically: the same
+      keyring account.
+
+  The name is validated the SAME way every other write validates it —
+  `save-choice!` → `choice-name` — so a clone can never be a name `/model` cannot
+  type, and a clone over an existing name is an error rather than a silent
+  overwrite. (`save-choice!` is deliberately an upsert so the form's save can
+  replace the row it was opened on; a copy must not do that, or \"copy\" would be
+  the one control that destroys a model.)
+
+  Returns the stored row, like `save-choice!`. It does NOT switch anything: a copy
+  is inert until picked, exactly like a saved row.
+  "
+  [name new-name]
+  (let [src (find-choice name)
+        _ (when (nil? src)
+            (throw (ex-info (str "no model choice named " (pr-str name)
+                                 " — the choices are: "
+                                 (str/join ", " (map :name (choices))))
+                            {:name name :reason :unknown})))
+        n (choice-name new-name)
+        _ (when (nil? n)
+            (throw (ex-info (str "not a usable name — a letter, then letters, digits, - _ . "
+                                 "(\"/model " (or new-name "…") " \" has to be typable)")
+                            {:name new-name :reason :name})))
+        _ (when (= n (:name src))
+            (throw (ex-info (str "\"" (:name src) "\" already exists — a copy needs a different name")
+                            {:name n :reason :exists})))]
+    ;; the parent's own url and model id, nothing else. `:url` may be nil (a row
+    ;; that means "this model on the transport I am already on"), and that meaning
+    ;; survives the copy: the clone inherits it rather than being pinned to
+    ;; whatever the live transport happens to be right now.
+    (save-choice! {:name n :model (:model src)
+                   :url (:url src)})))
+
 (defn remove-choice!
   "Delete the choice named `name`. A row that also exists in the legacy
   `:profiles` map clears that key in the same write — the user clicked remove,
