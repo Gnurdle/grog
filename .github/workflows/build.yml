@@ -91,6 +91,13 @@ jobs:
       - name: Provider catalogue test
         run: bb scripts/providers-test.clj
 
+      # The MCP server catalog is GENERATED from the live source trees by
+      # scripts/refresh-docs. Checking it means a server whose tools changed
+      # cannot ship with a stale catalog: the generated file is compared against
+      # what is committed, so drift fails the build instead of silently rotting.
+      - name: MCP catalog (generated, must match what is committed)
+        run: bash scripts/refresh-docs --check
+
       # What a MODEL PICK actually writes. The Models dialog sends a NAMED choice
       # (`pick-choice` -> the spine resolves NAME -> `[url model]`) or a recents
       # row's own `[url model]`, and the server turns that into `:llm :url` +
