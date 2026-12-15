@@ -1,0 +1,15 @@
+[book]
+title = "grog — the reference"
+authors = ["grog"]
+description = "The rationalized, self-consistent documentation for the grog agent runtime."
+src = "src"
+
+[build]
+build-dir = "../dist"
+
+[output.html]
+git-repository-url = "https://github.com/grog/grog"
+
+[output.linkcheck]
+follow-web-links = false
+optional = true
