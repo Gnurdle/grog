@@ -723,7 +723,22 @@
       ;; session`. This runs BEFORE the case so every session method benefits,
       ;; including ones added later that are listed in `session-methods`.
       (ensure-live! broadcast! questions method params)
-      (let [result
+      ;; PERF: the SPINE'S half of a switch. The renderer measures its own side
+      ;; (grog-web.perf: the resume round trip, the history reply, the render),
+      ;; and a 300 ms `resume` says only that the wait was 300 ms. This says
+      ;; WHICH work it was: `session-reply` reads the project's records off disk
+      ;; for a message count, `find-record` reads them again to find the one
+      ;; file, and a history reply is the conversation serialised to JSON.
+      ;;
+      ;; THE TIMING GOES TO STDERR -> the client's log file, the same file the
+      ;; renderer's `[perf]` lines land in, so the two halves of one switch are
+      ;; read side by side. Only the three methods a SWITCH actually calls are
+      ;; measured — the others are not on this path and would be noise.
+      ;;
+      ;; NOT a change to what any method answers: `respond!` is called exactly
+      ;; as it was.
+      (let [t0 (System/nanoTime)
+            result
             (case method
               "open" (open-reply! broadcast! questions (:project params))
               ;; Which project the client should OPEN at launch, resolved by the
@@ -1059,8 +1074,27 @@
                   nil)
               "debug/jni" (jni-selftest)
               (throw (ex-info (str "unknown method: " method) {:method method})))]
-        ;; JSON-RPC: a null result is still a result — always respond
-        (respond! (if (nil? result) nil result) nil))
+        ;; JSON-RPC: a null result is still a result — always respond.
+        ;;
+        ;; PERF: see the `t0` above. The RESPONSE is timed separately because
+        ;; encoding it is work of its own: `respond!` builds the frame and
+        ;; `cheshire` serialises it, and for a `history` answer that is the
+        ;; conversation as JSON — which can be megabytes and is a candidate all
+        ;; by itself. Printed only for the methods a tab switch calls, so the
+        ;; log stays a log of switches and not of every RPC.
+        (let [t1 (System/nanoTime)]
+          (respond! (if (nil? result) nil result) nil)
+          (when (contains? #{"open" "resume" "history" "session"} method)
+            (log! "[grog-server] [perf]" method
+                  (or (:id params) (:project params) "")
+                  (str "server-ms=" (format "%.1f" (/ (- t1 t0) 1e6)))
+                  (str "write-ms=" (format "%.1f" (/ (- (System/nanoTime) t1) 1e6)))
+                  ;; HOW MUCH was answered, for `history` — "the RPC took 400
+                  ;; ms" is only actionable if you know whether that was 40 KB
+                  ;; or 3 MB.
+                  (if (= "history" method)
+                    (str "n=" (if (sequential? result) (count result) 0))
+                    "")))))
       (catch Throwable e
         (respond! nil {:code -32603
                        :message (or (.getMessage e) (str (class e)))

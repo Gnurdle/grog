@@ -2287,6 +2287,45 @@ a 'background' row is opened, not resumed:")
                (check! "the launch sets the title with NO tab open"
                        "grog 0.4.15" (last @titles))))
 
+      ;; THE STREAMING WIDGET'S PARSE IS MEMOISED. While a turn streams, the
+      ;; transcript re-renders on every delta, and a switch remounts it — so the
+      ;; same hundreds of segments used to be re-parsed from Markdown on every
+      ;; frame. `identical?` on a second call is the proof it was not parsed
+      ;; again: a re-parse would return an EQUAL vector, never the same object.
+      (.then (fn [_]
+               (println "\nthe markdown parse is not repeated for the same text:")
+               (let [a "## heading\n\nsome **bold** text and http://example.com/x\n"
+                     h1 (core/md->hiccup a)
+                     h2 (core/md->hiccup a)
+                     l1 (core/md-linkify a)
+                     l2 (core/md-linkify a)]
+                 (check! "md->hiccup returns the IDENTICAL vector on a second call"
+                         true (identical? h1 h2))
+                 (check! "…and it is the real parse (not nil)"
+                         true (boolean (and (vector? h1) (seq h1))))
+                 (check! "md-linkify returns the IDENTICAL seq on a second call"
+                         true (identical? l1 l2))
+                 ;; A DIFFERENT text is a different parse — the cache is keyed on
+                 ;; the text, not on the call site.
+                 (check! "a different text is parsed, not the cached one"
+                         false (identical? h1 (core/md->hiccup (str a "more")))))))
+
+      ;; THE CACHE IS BOUNDED AND STILL CORRECT AFTER EVICTION. 2100 distinct
+      ;; texts is past the cap (2048), so entries have been dropped — and a text
+      ;; that was evicted must come back as the SAME value, only as a new
+      ;; object: a cache that returned a stale entry, or a wrong one, would
+      ;; corrupt a transcript rather than cost a re-parse.
+      (.then (fn [_]
+               (println "\nthe cache is bounded, and an evicted text is still correct:")
+               (let [first-text "evict me: **one**"
+                     want (core/md->hiccup first-text)]
+                 (dotimes [i 2100] (core/md->hiccup (str "filler " i)))
+                 (let [again (core/md->hiccup first-text)]
+                   (check! "an evicted text still parses to the same value"
+                           want again)
+                   (check! "…as a NEW object (it really was evicted and re-parsed)"
+                           false (identical? want again))))))
+
       (.then (fn [_]
                (println)
                (if (seq @failures)

@@ -11,7 +11,8 @@
             [re-frame.core :as rf]
             [grog-web.voice :as voice]
             [grog-web.export :as export]
-            [grog-web.md :as md]))
+            [grog-web.md :as md]
+            [grog-web.perf :as perf]))
 
 ;; --- helpers ---------------------------------------------------------------
 
@@ -744,16 +745,32 @@
 
 (rf/reg-event-fx :history-load
   (fn [{:keys [db]} [_ id]]
-    (-> (.call js/window.grogAPI "history" (clj->js {:id id}))
-        (.then (fn [msgs]
-                 (rf/dispatch [:history-loaded id
-                               (js->clj (or msgs #js []) :keywordize-keys true)])))
-        (.catch (fn [_] nil)))
+    ;; PERF: the replay a resumed/poked tab waits on. The spine sends the RAW
+    ;; stored messages — tool results and tool_calls included, which
+    ;; `history->segments` then drops — so this span and the `history-js->clj`
+    ;; one beside it are where "the history is 3 MB" shows up as time.
+    (let [t0 (perf/now)]
+      (perf/ensure! :history id)
+      (perf/mark! "history-sent")
+      (perf/waiting-for! :history)
+      (-> (.call js/window.grogAPI "history" (clj->js {:id id}))
+          (.then (fn [msgs]
+                   (perf/mark! "history-reply" (- (perf/now) t0))
+                   (perf/got! :history)
+                   (let [t1 (perf/now)
+                         m (js->clj (or msgs #js []) :keywordize-keys true)]
+                     (perf/mark! "history-js->clj" (- (perf/now) t1))
+                     (rf/dispatch [:history-loaded id m]))))
+          (.catch (fn [_] (perf/got! :history) nil))))
     {:db db}))
 
 (rf/reg-event-db :history-loaded
   (fn [db [_ id msgs]]
-    (let [segs (history->segments msgs)
+    ;; PERF: the projection off the wire into segments — the point where the
+    ;; tool results and tool_calls the spine sent are thrown away.
+    (let [t0 (perf/now)
+          segs (history->segments msgs)
+          _ (perf/mark! (str "history->segments n=" (count segs)) (- (perf/now) t0))
           ;; A SNARK BANNER IS NOT OUTPUT. A fresh tab is seeded with the startup
           ;; greeting, so "transcript is non-empty" cannot be the test for "this
           ;; tab already has something to lose" — it would block the replay on
@@ -773,6 +790,7 @@
 
 (rf/reg-event-fx :open-ok
   (fn [{:keys [db]} [_ snap]]
+    (perf/mark! "open-ok")
     (let [id (:id snap)
           ;; the picker's sources ride along on every open (config-derived), so
           ;; keep the last good list if this snapshot somehow lacks one; same for
@@ -925,6 +943,28 @@
     ;; real, so nothing is lost by staying quiet here.
     (let [prev (:active db)
           asleep? #(get-in db [:sessions % :asleep?])]
+      ;; PERF TRACE: a switch OPENS a trace (see grog-web.perf). A switch to an
+      ;; AWAKE tab is the render-only case; an ASLEEP tab also waits on the
+      ;; spine's `resume`, so it is named apart.
+      ;;
+      ;; A TURN RUNNING IN EITHER TAB MAKES THE SAMPLE A DIFFERENT EXPERIMENT.
+      ;; A streaming turn re-renders the transcript on every delta, so this
+      ;; switch shares the main thread with the widget trying to keep up — and
+      ;; a number taken then is not the cost of a quiet switch. `streaming?`
+      ;; goes into the trace so the printed line says `STREAMING`, which is
+      ;; what keeps a contaminated sample from being read as the plain price.
+      ;; Both tabs count: the one being LEFT is still streaming into its own
+      ;; transcript's state, and the one being ENTERED is the one that will
+      ;; paint the turn.
+      (perf/begin! (if (and id (asleep? id)) :switch/asleep :switch/awake)
+                   (str (or prev "none") " -> " (or id "none"))
+                   (boolean (or (get-in db [:sessions prev :running?])
+                                (get-in db [:sessions id :running?]))))
+      (perf/mark! "select-tab")
+      ;; AN ASLEEP TAB HAS NOTHING TO PAINT YET. Claimed BEFORE the `:reopen`
+      ;; dispatch below, because the empty transcript renders first and would
+      ;; otherwise close the trace on a paint that is not the switch's end.
+      (when (and id (asleep? id)) (perf/waiting-for! :resume))
       (when (and prev (not= prev id) (get-in db [:sessions prev]) (not (asleep? prev)))
         (-> (.call js/window.grogAPI "unwatch" (clj->js {:id prev})) (.catch (fn [_] nil))))
       (when (and id (get-in db [:sessions id]) (not (asleep? id)))
@@ -2735,14 +2775,45 @@
 (rf/reg-event-fx :reopen
   (fn [{:keys [db]} [_ id]]
     (when-not (contains? (:sessions db) id)
-      (-> (.call js/window.grogAPI "resume" (clj->js {:id id}))
-          (.then (fn [snap] (rf/dispatch [:open-ok (js->clj snap :keywordize-keys true)])))
-          ;; the session is GONE (destroyed elsewhere, or its record pruned): say
-          ;; so once rather than retrying a dead id on every reconnect
-          (.catch (fn [e]
-                    (rf/dispatch [:status-line
-                                  nil
-                                  (str "[grog] could not re-open that tab: " (.-message e))])))))
+      ;; PERF: an asleep tab's switch waits on this `resume` round trip — the
+      ;; spine reads and parses the record, and `session-reply` reads it AGAIN
+      ;; for the message count. Both halves are on the wire, so the span is what
+      ;; says which one the wait was. `ensure!` because a resume from the
+      ;; sessions dialog has no `:select-tab`.
+      (let [t0 (perf/now)]
+        ;; `ensure!`, NOT `begin!`: a switch to an asleep tab has ALREADY opened
+        ;; its trace in `:select-tab`, and opening a second one here would
+        ;; preempt it — losing the switch's own marks and printing the first
+        ;; trace as `preempted`. A resume from the sessions dialog has no
+        ;; switch trace, so this opens one.
+        (perf/ensure! :resume id)
+        (perf/mark! "reopen")
+        (perf/waiting-for! :resume)
+        (-> (.call js/window.grogAPI "resume" (clj->js {:id id}))
+            (.then (fn [snap]
+                     (perf/mark! "resume-reply" (- (perf/now) t0))
+                     (perf/got! :resume)
+                     (let [t1 (perf/now)
+                           m (js->clj snap :keywordize-keys true)]
+                       (perf/mark! "resume-js->clj" (- (perf/now) t1))
+                       ;; AND THE REPLAY IS STILL TO COME: `:open-ok` will
+                       ;; dispatch `:history-load` (same test: a non-zero
+                       ;; message count), so `:history` is claimed HERE, in the
+                       ;; same tick as `:resume` was released. Left to
+                       ;; `:history-load` it would be claimed a dispatch too
+                       ;; late — the empty transcript in between would paint and
+                       ;; close the trace on a switch that is half done.
+                       (when (pos? (long (or (:messages-count m) 0)))
+                         (perf/waiting-for! :history))
+                       (rf/dispatch [:open-ok m]))))
+            ;; the session is GONE (destroyed elsewhere, or its record pruned): say
+            ;; so once rather than retrying a dead id on every reconnect
+            (.catch (fn [e]
+                      (perf/mark! "resume-error" (- (perf/now) t0))
+                      (perf/got! :resume)
+                      (rf/dispatch [:status-line
+                                    nil
+                                    (str "[grog] could not re-open that tab: " (.-message e))]))))))
     {}))
 
 ;; --- subs ------------------------------------------------------------------
@@ -2826,6 +2897,93 @@
   (case kind :answer "answer" :thinking "think" :tool "tool"
         :user "user" :usage "usage" :rate "rate" "·"))
 
+;; THE MARKDOWN PARSE IS MEMOISED, AND THAT IS THE ANSWER TO "THE WIDGET KEEPS
+;; UP WHILE YOU ARE BUILDING TEXT".
+;;
+;; The transcript is ONE FLAT VECTOR of segments, rebuilt from the top on every
+;; re-render: a tab switch remounts it, and a streaming turn re-renders it on
+;; every delta (one per animation frame, because reagent batches). So the SAME
+;; hundreds of completed segments were re-parsed by `md/->hiccup`/`md/linkify`
+;; on each frame, for a text that had not changed a byte — measured at ~3.5 ms
+;; per 3 KB answer, so a 700-segment transcript paid that hundreds of times to
+;; produce the identical hiccup.
+;;
+;; Memoising by the text makes the unchanged segments a map hit and leaves the
+;; ONE segment that is actually growing as the only parse per frame — which is
+;; the honest cost of showing text as it arrives. It also makes a switch cost
+;; the parse only of segments this window has never painted, instead of all of
+;; them.
+;;
+;; BOUNDED ON PURPOSE. The key is the segment's whole text, so an unbounded
+;; cache would hold every answer ever displayed (that is the transcript's own
+;; memory, twice). The value is a pure function of the key — the parses read no
+;; other input (styles are applied in `segment-view`, NOT inside them) — so
+;; evicting an entry can only cost a re-parse, never a wrong answer. Oldest out
+;; is enough: a conversation paints its recent segments and a switch reads the
+;; ones in the tab being opened.
+;;
+;; THE TREE-SHAKE WARNING THIS INVITES: hiccup vectors are shared by every
+;; paint. That is safe because they are VALUES — nothing mutates them, and
+;; reagent only reads them — and it is the same sharing a `:key`ed child
+;; already relies on.
+(def ^:private md-cache-max 2048)
+
+(defonce ^:private !md-cache (atom {}))
+
+(defn- memo-parse
+  "`(f text)` memoised in `!md-cache` under `[tag text]`, bounded to
+  `md-cache-max`.
+
+  A HIT RETURNS THE VERY VECTOR LAST PAINTED, so nothing is re-parsed for a
+  text that has not changed. On overflow HALF THE MAP GOES in one step, then
+  `k` is put back: a cache that evicted one entry per insert would scan the
+  whole map on every frame at the cap, which is the cost it exists to remove,
+  and re-inserting `k` keeps the entry just parsed — the one segment that IS
+  streaming — from being the one evicted.
+
+  WHICH half goes is arbitrary, and that is stated rather than implied: a
+  ClojureScript map has no insertion order (and `rseq` would THROW on it —
+  `IReversible` is vectors and sorted maps only), so there is no oldest to
+  evict. The only cost of evicting an entry is one re-parse the next time that
+  text is painted, never a wrong answer, because the parse is a pure function
+  of the key.
+
+  `perf` (optional) is the accumulator key: on a MISS the parse is timed into
+  the open trace under it. A HIT is not timed — it costs no parse, and timing
+  one would put the cache's own speed into a number that is supposed to be the
+  cost of parsing. `perf/active?` is checked before reading the clock, so a
+  delta with no trace open pays one nil check."
+  ([tag f text] (memo-parse tag f text nil))
+  ([tag f text perf]
+   (let [k [tag text]
+         hit (get @!md-cache k ::miss)]
+     (if-not (= hit ::miss)
+       hit
+       (let [t0 (when (and perf (perf/active?)) (perf/now))
+             r (f text)]
+         (when t0 (perf/add! perf (- (perf/now) t0)))
+         (swap! !md-cache
+                (fn [m]
+                  (let [m (assoc m k r)]
+                    (if (> (count m) md-cache-max)
+                      (assoc (into {} (take (quot md-cache-max 2) (seq m))) k r)
+                      m))))
+         r)))))
+
+(defn md->hiccup
+  "PUBLIC so the MEMOISATION can be proved rather than believed: the second call
+  for the same text returns the IDENTICAL vector (no parse), which a test can
+  assert with `identical?` — a claim about the effect, not about the code. See
+  `grog-web.renderer-test`."
+  [text]
+  (memo-parse ::hiccup md/->hiccup text :md->hiccup))
+
+(defn md-linkify
+  "PUBLIC for the same reason as `md->hiccup`: `identical?` on a second call is
+  the proof that the text was not parsed again."
+  [text]
+  (memo-parse ::linkify md/linkify text :md-linkify))
+
 (defn- segment-view
   "One transcript segment."
   [sid {:keys [kind text media_type base64]}]
@@ -2853,7 +3011,7 @@
      [:span {:class "flex-none pt-0.5 text-[0.7rem] role-think"} (role-label kind)]
      [:div {:class "flex-1 min-w-0 seg-think text-[0.8rem]"
             :style (merge {:white-space "pre-wrap"} (seg-style-css styles :thinking))}
-      (md/linkify text)]]
+      (md-linkify text)]]
 
     ;; assistant answer / reasoning render as Markdown — real <table>s and
     ;; monospace <pre>/<code>.
@@ -2866,7 +3024,7 @@
      (into [:div {:class (str "flex-1 min-w-0 md "
                               (if (= :thinking kind) "seg-think" "seg-answer"))
                     :style st}]
-           (md/->hiccup text))]
+           (md->hiccup text))]
 
     ;; an assistant image: shown SMALL inline (a preview — it must not swallow
     ;; the transcript), captioned with the copy the SPINE writes into the
@@ -2903,7 +3061,7 @@
       (role-label kind)]
      [:span {:class (case kind :user "seg-user" :tool "seg-tool" "seg-answer")
              :style (merge {:white-space "pre-wrap"} st)}
-      (md/linkify text)]])))
+      (md-linkify text)]])))
 
 (defonce ^:private !scroll-el (atom nil))
 
@@ -3206,6 +3364,19 @@
       (r/after-render scroll-end!)
       (let [s @(rf/subscribe [:sess sid])
             segs (:transcript s)]
+        ;; PERF: the WHOLE transcript is rebuilt on a switch (the shell keys it
+        ;; on the active id), so this mark is WHEN the render began and `n=` is
+        ;; how many segments it has to build. The Markdown half is accumulated
+        ;; by `md->hiccup`/`md-linkify` (see `segment-view`), and `rendered!`
+        ;; closes the trace after the browser has had the frame — so the total
+        ;; includes React's commit, layout and paint, which are not in ANY span
+        ;; measured here.
+        ;; `active?` FIRST on both: this render runs on every streamed delta,
+        ;; and an instrumentation that allocated a string and queued a callback
+        ;; on every delta would be measuring its own overhead.
+        (when (perf/active?)
+          (perf/mark! (str "transcript-render n=" (count segs)))
+          (r/after-render perf/rendered!))
         [:div {:class "relative flex-1 min-h-0"}
          [:div {:ref (fn [el] (reset! !scroll-el el))
                 :on-scroll on-scroll!

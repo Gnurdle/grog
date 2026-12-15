@@ -34,7 +34,13 @@
 (def run  (io/file site "run"))
 (def rdv-file (io/file cfg "endpoints" "default.json"))
 (def port 9740)
-(def mport 9699)
+;; The fake model's port is EPHEMERAL, not fixed: a fixed 9699 collides with
+;; whatever else holds it (or silently fails to bind), and then the spine dials a
+;; stranger — which reads as "the provider accepted the request and sent
+;; nothing", i.e. exactly the failure this script exists to disprove. The port is
+;; handed to the spine in its own environment instead, so there is nothing to
+;; collide with and nothing to keep in sync.
+(def mport (int (doto (java.net.ServerSocket. 0) (.getLocalPort))))
 
 (def failures (atom 0))
 (defn- check! [label expected actual]
@@ -42,7 +48,26 @@
     (println (str "  PASS  " label))
     (do (println (str "  FAIL  " label "  (expected " (pr-str expected) ", got " (pr-str actual) ")"))
         (swap! failures inc))))
-(defn- check-true! [label v] (check! label true v))
+;; An assertion that stops the script where it stands. A check that only counts
+;; leaves the rest running against a fixture that never came up — which is how
+;; the `open` failure below turned into an `IllegalArgumentException` three lines
+;; later, and a reader had to reconstruct which of the two was the real fault.
+(defn- check-true! [label v]
+  (when-not v
+    (println (str "  FAIL  " label "  — stopping here; the rest needs a working "
+                  "fixture, and running it would only report the same broken thing again"))
+    ;; Everything below this point is `def` in a script, so there is no binding
+    ;; to touch before the fixture exists — and a nil `.stop!` is a crash that
+    ;; would hide the failure this line is reporting. Only close what is there.
+    (try (when (fn? (:stop! model)) ((:stop! model))) (catch Throwable _ nil))
+    ;; The spine is a CHILD of this script, so killing the script orphans it: a
+    ;; failing run would leave a daemon holding the port and the config home, and
+    ;; the next run would fail for a different reason. Take it down either way.
+    (try (when (number? spine-pid)
+           (.destroyForcibly (ProcessHandle/of ^long spine-pid)))
+         (catch Throwable _ nil))
+    (Thread/sleep 300)
+    (System/exit 1)))
 
 ;; ---------------------------------------------------------------- fixtures ----
 ;; An OpenAI-compatible SSE stream with a real gap between chunks: that gap IS
@@ -70,14 +95,25 @@
     (catch Throwable _ nil)))
 
 (defn- start-model! []
-  (let [ss (java.net.ServerSocket. 0) p (.getLocalPort ss) stop (atom false)]
+  ;; Re-bind the port the spine was told about, after releasing the pre-bound
+  ;; socket. The gap is the whole point: the fake model is NOT listening while
+  ;; the turn is being queued, so a spine that reached for a stranger would say
+  ;; so out loud instead of hanging.
+  (try (.close model-socket) (catch Throwable _ nil))
+  (let [ss (java.net.ServerSocket. mport) stop (atom false)]
     (doto (Thread.
            (fn []
              (while (not @stop)
                (when-let [s (try (.accept ss) (catch Throwable _ nil))]
                  (doto (Thread. #(handle-one! s)) (.setDaemon true) (.start))))))
       (.setDaemon true) (.start))
-    {:port p :stop! (fn [] (reset! stop true) (try (.close ss) (catch Throwable _ nil)))}))
+    {:port mport :stop! (fn [] (reset! stop true) (try (.close ss) (catch Throwable _ nil)))}))
+
+;; The port has to be BOUND before the spine is launched, and the spine must not
+;; lose the race against the server socket closing — so it stays open here and is
+;; only handed on. The fake model re-binds it in `start-model!` below.
+(def model-socket (java.net.ServerSocket. mport))
+(.setReuseAddress model-socket true)
 
 ;; ------------------------------------------------------- the TCP-only client --
 ;; NOTE: no unix socket anywhere in this ns, and it cannot spawn — there is no
@@ -138,6 +174,11 @@
   (.putAll e {"GROG_CONFIG_HOME" (str cfg) "XDG_RUNTIME_DIR" (str run)
               "GROG_SERVER_DAEMON" "1" "GROG_MCP_ENABLED" "0" "GROG_MCP_HTTP" "0"
               "GROG_SERVER_PORT" (str port) "GROG_SERVER_BIND" "127.0.0.1"
+              ;; The fake model's port is PASSED, not assumed: the spine reads it
+              ;; from its own environment, so there is no second place for it to
+              ;; disagree with grog.edn. (A fixed port here is how this script
+              ;; used to dial a stranger and read the silence as a stall.)
+              "GROG_LLM_PORT" (str mport)
               "GROG_DOCS_DIR" (str (System/getProperty "user.dir"))})
   (def spine-pid-before nil)
   (def spine (.start pb)))
