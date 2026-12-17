@@ -90,7 +90,7 @@
                                         name defaults to the endpoint (port
                                         suffix when it is not the default port).
     clone-choice    {:name .. :as ..}                   -> {:choice .. :choices [..]}
-                                        COPY an existing choice under a new name:
+                                        CLONE an existing choice under a new name:
                                         same endpoint, same model id, the new name
                                         written to `:llm :choices`. Nothing switches
                                         — the live choice is untouched — so the new
@@ -99,8 +99,8 @@
                                         whose message is the sentence to show) when
                                         the name is not usable, is taken, or names
                                         no existing choice. A per-endpoint API key
-                                        is deliberately not copied: keys come from
-                                        the OS keyring, so the copy authenticates
+                                        is deliberately not cloned: keys come from
+                                        the OS keyring, so the clone authenticates
                                         identically without one.
     remove-choice   {:name ..}                          -> {:choices [..]}
     choice-probe    {:name ..}                          -> {:reachable? .. :models [..]

@@ -741,7 +741,7 @@
        [["two" dead "m1"]]
        (mapv (juxt :name :url :model) (:choices (result-of "choices" {})))))
 
-;; --- 12. COPYING a model: the same endpoint under a second name -------------
+;; --- 12. CLONING a model: the same endpoint under a second name -------------
 ;;
 ;; The report: "the model has a copy."
 ;;
@@ -749,17 +749,17 @@
 ;; ways, had no way to say so — the only route was to retype the url, and a url
 ;; is the one field that fails SILENTLY when a character is off (a wrong port is
 ;; a refusal, a wrong path a 404, a `#fragment` a 401 that blames the key). A
-;; copy removes the typing, so it removes that class of mistake.
+;; clone removes the typing, so it removes that class of mistake.
 ;;
 ;; Two things are asserted here that the retype route got wrong:
-;;   * the URL and the model id are copied VERBATIM — a copy is never a re-entry
+;;   * the URL and the model id are cloned VERBATIM — a clone is never a re-entry
 ;;     of the endpoint, so it cannot differ from the parent by a character;
-;;   * a copy never OVERWRITES. `save-choice` is an upsert (the form's Save
-;;     replaces the row it was opened on); a copy must not be, or "copy" would be
+;;   * a clone never OVERWRITES. `save-choice` is an upsert (the form's Save
+;;     replaces the row it was opened on); a clone must not be, or "clone" would be
 ;;     the one control that destroys a model.
 
 (println)
-(println "=== 12. a copy is the parent's endpoint under a second name ===")
+(println "=== 12. a clone is the parent's endpoint under a second name ===")
 
 (let [dead "http://127.0.0.1:59325/v1"]
   (write-config! {:llm {:url "https://openrouter.ai/api/v1" :model "aion-labs/aion-2.0"}})
@@ -771,7 +771,7 @@
     (eq! "…and its url is the parent's, verbatim (not retyped)"
          dead (get-in r [:choice :url]))
     (eq! "…under the new name" "copy-of-parent" (get-in r [:choice :name]))
-    (eq! "the PARENT is still there — a copy adds, it does not move"
+    (eq! "the PARENT is still there — a clone adds, it does not move"
          ["copy-of-parent" "parent"]
          (->> (:choices r) (map :name) sort))
     ;; the file, not just the answer: both rows, and the pair identical
@@ -788,30 +788,30 @@
     (check! "the clone is a name /model can type"
             (some? (config/resolve-model-choice "copy-of-parent"))))
 
-  ;; a copy onto a name that exists is an ERROR, not an overwrite
+  ;; a clone onto a name that exists is an ERROR, not an overwrite
   (let [e (:error (rpc "clone-choice" {:name "parent" :as "parent"}))]
-    (check! "copying onto an existing name is refused" (some? e))
+    (check! "cloning onto an existing name is refused" (some? e))
     (eq! "…and the parent is untouched"
          "shared-model" (:model (config/resolve-model-choice "parent"))))
 
   ;; an unknown source, and a name that cannot be typed
-  (check! "copying an unknown name is refused"
+  (check! "cloning an unknown name is refused"
           (some? (:error (rpc "clone-choice" {:name "no-such-row" :as "x"}))))
   (check! "a name /model cannot type is refused"
           (some? (:error (rpc "clone-choice" {:name "parent" :as "1 not typable"}))))
 
-  ;; (a) a copy of a row with NO url: the "this model on my current transport"
-  ;;     meaning must survive the copy rather than being pinned to whatever the
+  ;; (a) a clone of a row with NO url: the "this model on my current transport"
+  ;;     meaning must survive the clone rather than being pinned to whatever the
   ;;     live transport happens to be.
   (write-config! {:llm {:url "http://localhost:8080/v1" :model "x"}})
   (result-of "save-choice" {:name "bare" :url "" :model "some-model"})
-  (let [r (result-of "clone-choice" {:name "bare" :as "bare copy"})]
+  (let [r (result-of "clone-choice" {:name "bare" :as "bare clone"})]
     (check! "a parent with no url clones to a row with no url"
             (nil? (get-in r [:choice :url]))
             (str "url=" (pr-str (get-in r [:choice :url]))))
     (eq! "…and keeps the parent's model id" "some-model" (get-in r [:choice :model])))
 
-  ;; (b) a copy switches NOTHING. The live session keeps running what it ran.
+  ;; (b) a clone switches NOTHING. The live session keeps running what it ran.
   ;;     `open` runs in the server's temp HOME, so the row has to be saved there
   ;;     too — that is the same file the server reads, via `reload-config!`.
   (result-of "save-choice" {:name "parent" :url dead :model "shared-model"})
@@ -820,7 +820,7 @@
     (eq! "the session starts on the parent's name"
          "parent" (:choice (result-of "session" {:id sid})))
     (result-of "clone-choice" {:name "parent" :as "untouched"})
-    (eq! "a copy leaves the LIVE session on the name it was running"
+    (eq! "a clone leaves the LIVE session on the name it was running"
          "parent" (:choice (result-of "session" {:id sid})))))
 
 (println)

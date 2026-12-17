@@ -607,10 +607,10 @@
      ;; in the status line — a validation failure must appear beside the field
      ;; that caused it.
      :choice-msg nil :choice-busy? false
-     ;; what a row's `copy` button has asked for: a name awaiting confirmation.
-     ;; A copy is written under a NEW name, so the user gets to see and edit that
-     ;; name before it lands in grog.edn; nil means no copy is in flight.
-     :choice-copy nil
+     ;; what a row's `clone` button has asked for: a name awaiting confirmation.
+     ;; A clone is written under a NEW name, so the user gets to see and edit that
+     ;; name before it lands in grog.edn; nil means no clone is in flight.
+     :choice-clone nil
      ;; the composer draft and its attachments are PER SESSION
      ;; ([:sessions sid :input] / [:sessions sid :attachments]) so swapping
      ;; projects cannot leak one project's text or image into another — they are
@@ -1345,7 +1345,7 @@
       (assoc :db (assoc db :dialog :models
                            :choice-edit nil :choice-name "" :choice-url ""
                            :choice-model "" :choice-browse nil :choice-query ""
-                           :choice-msg nil :choice-busy? false :choice-copy nil
+                           :choice-msg nil :choice-busy? false :choice-clone nil
                            :choice-catalogue {})
              :dispatch-n [[:choices-load] [:recents-fetch]]))))
 
@@ -1664,7 +1664,7 @@
 (rf/reg-event-db :choice-cancel
   (fn [db _]
     (-> db (assoc :choice-edit nil :choice-msg nil :choice-busy? false
-                  :choice-query "" :choice-browse nil :choice-copy nil))))
+                  :choice-query "" :choice-browse nil :choice-clone nil))))
 
 (rf/reg-event-db :choice-field
   "One field of the form. `k` is :name / :url / :model."
@@ -1734,36 +1734,36 @@
                  (rf/dispatch [:status-line nil (str "[grog] removed model " name)])))
         (.catch (fn [e] (choices-load-failure e (str "remove-choice " name)))))
     {:db (cond-> db
-           (= name (:choice-edit db)) (assoc :choice-edit nil :choice-msg nil :choice-copy nil))}))
+           (= name (:choice-edit db)) (assoc :choice-edit nil :choice-msg nil :choice-clone nil))}))
 
 (defn- clone-of-name
-  "The name a COPY of `name` starts out as: `<name>-2`, normalized the SAME way the
+  "The name a CLONE of `name` starts out as: `<name>-2`, normalized the SAME way the
   spine normalizes a name it will accept.
 
   The spine (`models/choice-name`) trims, lower-cases, folds inner whitespace to
   `-`, and requires `[a-z][a-z0-9._-]{0,63}`. So a suggestion that is going to be
   edited by hand has to be a string the spine would accept on the way in — otherwise
-  the user copies, sees `work mac-2`, and the first thing they type is a fix for a
+  the user clones, sees `work mac-2`, and the first thing they type is a fix for a
   problem the pre-fill caused. This does the normalization here so the field opens
   already valid.
 
   The `-2` suffix is deliberate: it is the smallest change that is NOT the parent's
-  name (a copy over the parent's own name is a refusal, not an overwrite — see
-  `models/clone-choice!`), and it reads as the second of the two the copy is for.
+  name (a clone over the parent's own name is a refusal, not an overwrite — see
+  `models/clone-choice!`), and it reads as the second of the two the clone is for.
   It is a SUGGESTION, not a decision: the field is focused with the text selected so
-  the user can retype it, and nothing is written until they press copy. If `-2` is
+  the user can retype it, and nothing is written until they press clone. If `-2` is
   taken the spine says so and the field stays open to fix.
 
   Returns a string; never nil. An empty name (a row that arrived with no name) gets
-  the bare `copy-2` rather than a leading `-`, which the spine would reject."
+  the bare `clone-2` rather than a leading `-`, which the spine would reject."
   [name]
   (let [raw  (some-> name str str/trim)
         norm (when (and raw (not (str/blank? raw)))
                (-> raw str/lower-case (str/replace #"\s+" "-")))
         base (cond
-               ;; no usable base: a plain `copy` rather than `-2`
-               (nil? norm) "copy"
-               ;; already ends in -N (another copy of the same thing): next number
+               ;; no usable base: a plain `clone` rather than `-2`
+               (nil? norm) "clone"
+               ;; already ends in -N (another clone of the same thing): next number
                (re-find #"-[0-9]+$" norm) (str (str/replace norm #"-[0-9]+$" "") "-2")
                :else (str norm "-2"))]
     ;; the spine's own length cap: truncate rather than hand over something it will
@@ -1773,12 +1773,12 @@
       base)))
 
 (rf/reg-event-fx :choice-clone-start
-  "COPY a row under a new name — the row's `copy` button.
+  "CLONE a row under a new name — the row's `clone` button.
 
-  A copy is INERT, and that is the point: the new name stands on the endpoint and
+  A clone is INERT, and that is the point: the new name stands on the endpoint and
   the model id the parent already stands on, and NOTHING switches. The parent stays
   the model in force; the new name simply appears in the list with a `new` button
-  rather than being started for the user. (Copying is how one endpoint serves two
+  rather than being started for the user. (Cloning is how one endpoint serves two
   names — a fast and a slow alias of the same server, say — without the user
   retyping a URL and silently landing on a different endpoint.)
 
@@ -1787,45 +1787,54 @@
   a name would put a row in grog.edn under a name the user never chose, and then
   has to go looking for to remove."
   (fn [{:keys [db]} [_ name]]
-    {:db (assoc db :choice-copy {:name (str name) :as (clone-of-name name)}
+    {:db (assoc db :choice-clone {:name (str name) :as (clone-of-name name)}
                 ;; a fresh strip clears the previous failure, so an old "already
                 ;; exists" is not read as a verdict on THIS name
                 :choice-msg nil)}))
 
 (rf/reg-event-fx :choice-clone-confirm
-  "Do the copy the strip was showing. `:as` is the new name the user settled on."
+  "Do the clone the strip was showing. `:as` is the new name the user settled on."
   (fn [{:keys [db]} [_ name as]]
     (let [as (str (or as ""))]
       (if (str/blank? as)
         ;; shown in the strip itself, not the status line: the field to fix is there
-        {:db (assoc db :choice-msg "give the copy a NAME — that is what you pick it with (/model <name>)")}
+        {:db (assoc db :choice-msg "give the clone a NAME — that is what you pick it with (/model <name>)")}
         (do
           (-> (.call js/window.grogAPI "clone-choice" (clj->js {:name name :as as}))
               (.then (fn [_]
                        ;; landed: the strip closes, the list re-reads, and the status
                        ;; line says what happened WITHOUT implying it is running
-                       (rf/dispatch [:choice-copy-cancel])
+                       (rf/dispatch [:choice-clone-cancel])
                        (rf/dispatch [:choices-load])
                        (rf/dispatch [:status-line nil
-                                     (str "[grog] copied " name " to " (str/lower-case as)
+                                     (str "[grog] cloned " name " to " (str/lower-case as)
                                           " — same endpoint, same model id, not started")]))
               ;; a refusal (no such name / name taken / not a usable name) is the
               ;; spine's sentence, and it belongs beside the name field
               (.catch (fn [e] (rf/dispatch [:choice-msg (.-message e)]))))
-          {:db (assoc db :choice-copy {:name name :as as} :choice-busy? true)}))))))
+          {:db (assoc db :choice-clone {:name name :as as} :choice-busy? true)}))))))
 
-(rf/reg-event-db :choice-copy-cancel
-  (fn [db _] (assoc db :choice-copy nil :choice-msg nil :choice-busy? false)))
+(rf/reg-event-db :choice-clone-cancel
+  (fn [db _] (assoc db :choice-clone nil :choice-msg nil :choice-busy? false)))
 
 (rf/reg-event-db :choice-clone-as
   "The user is still typing the new name. Nothing is written; the strip only shows
-  what `copy` would do."
+  what `clone` would do."
   (fn [db [_ as]]
-    (update db :choice-copy assoc :as as)))
+    (update db :choice-clone assoc :as as)))
 
-(rf/reg-sub :choice-copy
-  "The pending copy (`{:name … :as …}`) or nil."
-  (fn [db _] (:choice-copy db)))
+;; The pending clone (`{:name … :as …}`) or nil.
+;;
+;; NB: a COMMENT, not a docstring. re-frame's `reg-sub` takes `[id fn]` or
+;; `[id :<- signals fn]` — it has no docstring slot. A string there is read as
+;; the `op` of a sugar pair, fails the `:->`/`:=>` case in `sugar`, and
+;; registers NO computation fn: the very first subscription deref throws
+;; "Cannot read properties of null (reading 'cljs$c…IFn$_invoke$arity$2')" and
+;; the whole Models dialog dies. (`reg-event-db`/`reg-event-fx` DO tolerate a
+;; docstring — they take it as an interceptor and only log an error — which is
+;; why every other handler here has one and this one did not show up sooner.)
+(rf/reg-sub :choice-clone
+  (fn [db _] (:choice-clone db)))
 ;; --- picking ---------------------------------------------------------------
 
 (rf/reg-event-fx :choice-pick
@@ -4688,11 +4697,11 @@
       [:button {:class "text-[0.64rem] text-slate-400 hover:text-slate-100 shrink-0"
                 :title "edit its URL / model id"
                 :on-click #(rf/dispatch [:choice-edit n])} "edit"]
-      ;; COPY: one endpoint under a second name. It writes a row, so it asks for
+      ;; CLONE: one endpoint under a second name. It writes a row, so it asks for
       ;; the new name rather than inventing one — see :choice-clone-start.
       [:button {:class "text-[0.64rem] text-slate-400 hover:text-sky-300 shrink-0"
-                :title "copy this endpoint and model id under another name (it does NOT switch)"
-                :on-click #(rf/dispatch [:choice-clone-start n])} "copy"]
+                :title "clone this endpoint and model id under another name (it does NOT switch)"
+                :on-click #(rf/dispatch [:choice-clone-start n])} "clone"]
       [:button {:class "text-[0.64rem] text-slate-500 hover:text-rose-300 shrink-0"
                 :title "remove it from grog.edn"
                 :on-click #(rf/dispatch [:choice-remove n])} "✕"]]
@@ -4740,27 +4749,27 @@
       "pre-fills the URL and the model id a running server answers to — then you edit it"]]))
 
 (defn- choice-clone-strip
-  "The COPY confirmation — a name field and two buttons, not a browser prompt.
+  "The CLONE confirmation — a name field and two buttons, not a browser prompt.
 
-  It sits where the editor form sits and says plainly what a copy is: the parent's
+  It sits where the editor form sits and says plainly what a clone is: the parent's
   endpoint and model id, under a new name, and NOT switched to. The name starts as
   `<parent>-2` because that is nearly always what is wanted, but it is EDITABLE and
   the field is focused, so the user picks the name the row will be picked by.
 
-  Escape and `cancel` both just close the strip: until `copy` is pressed nothing
+  Escape and `cancel` both just close the strip: until `clone` is pressed nothing
   has been written, so there is nothing to undo."
   []
-  (let [c     @(rf/subscribe [:choice-copy])
+  (let [c     @(rf/subscribe [:choice-clone])
         msg   @(rf/subscribe [:choice-msg])
         busy? @(rf/subscribe [:choice-busy?])
         nm    (:as c)]
     [:div {:class "rounded-lg border border-slate-600 bg-[#121212] p-3 space-y-2"}
      [:div {:class "flex items-center gap-2"}
       [:span {:class "text-[0.7rem] text-slate-200 font-medium"}
-       (str "copy: " (:name c))]
+       (str "clone: " (:name c))]
       [:button {:class "ml-auto text-[0.64rem] text-slate-400 hover:text-slate-100"
-                :title "don't copy (Escape)"
-                :on-click #(rf/dispatch [:choice-copy-cancel])} "close"]]
+                :title "don't clone (Escape)"
+                :on-click #(rf/dispatch [:choice-clone-cancel])} "close"]]
 
      [:div {:class "text-[0.66rem] text-slate-500"}
       "Same endpoint, same model id, under another name. The model in use does NOT change."]
@@ -4772,17 +4781,17 @@
                :on-change #(rf/dispatch [:choice-clone-as (.. % -target -value)])
                :on-key-down #(case (.-key %)
                                "Enter" (rf/dispatch [:choice-clone-confirm (:name c) nm])
-                               "Escape" (rf/dispatch [:choice-copy-cancel]))
+                               "Escape" (rf/dispatch [:choice-clone-cancel]))
                :class "flex-1 rounded-md bg-[#121212] border border-slate-700 px-2 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"}]
       [:span {:class "text-[0.62rem] text-slate-500 w-44 shrink-0"}
        (str "how you pick it - /model " (or (some-> nm str/lower-case) "<name>"))]]
 
      [:div {:class "flex items-center gap-2"}
       [:button {:class "px-2.5 py-1 rounded-md bg-sky-500/15 border border-sky-500/50 text-sky-200 text-[0.7rem]"
-                :title "write the copy"
+                :title "write the clone"
                 :disabled busy?
                 :on-click #(rf/dispatch [:choice-clone-confirm (:name c) nm])}
-       (if busy? "copying..." "copy")]
+       (if busy? "cloning..." "clone")]
       (when (seq msg)
         [:span {:class "text-[0.66rem] text-rose-300"} msg])]
     ]))
@@ -4927,7 +4936,7 @@
         recents @(rf/subscribe [:recents])
         info    (:model-info db)
         editing @(rf/subscribe [:choice-edit])
-        copying @(rf/subscribe [:choice-copy])
+        cloning @(rf/subscribe [:choice-clone])
         msg     @(rf/subscribe [:choice-msg])
         in-force (fn [c] (boolean (:current? c)))
         ;; a session can be running a model that differs from the saved default
@@ -4977,16 +4986,16 @@
       ;; the editor, when open
       (when editing [choice-form])
 
-      ;; the COPY strip, when a row's `copy` was pressed. It replaces the add/
+      ;; the CLONE strip, when a row's `clone` was pressed. It replaces the add/
       ;; template area for the moment: one question at a time, and the answer is
-      ;; a name beside the name it is copied from.
-      (when (and copying (not editing)) [choice-clone-strip])
+      ;; a name beside the name it is cloned from.
+      (when (and cloning (not editing)) [choice-clone-strip])
 
       ;; otherwise: how to ADD. YOUR OWN endpoint comes first, because that is the
       ;; case the shipped catalogue cannot cover — a gateway, a relay, a server on
       ;; a port nobody has heard of. The baked-in endpoints are the shortcut below
       ;; it, not the only door.
-      (when-not (or editing copying)
+      (when-not (or editing cloning)
         [:div {:class "border-t border-slate-700 pt-3 space-y-2"}
          [:div {:class "flex items-center gap-2"}
           [:button {:class "px-3 py-1.5 rounded-md bg-sky-500/15 border border-sky-500/50 text-sky-200 text-[0.7rem] font-medium"
