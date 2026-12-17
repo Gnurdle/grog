@@ -2287,6 +2287,46 @@ a 'background' row is opened, not resumed:")
                (check! "the launch sets the title with NO tab open"
                        "grog 0.4.15" (last @titles))))
 
+      ;; THE `/model` LISTING IS A TABLE, NOT A RAW SPEW. The spine publishes the
+      ;; listing as a `"modelList"` content event carrying GFM Markdown
+      ;; (`config/model-table-md`), and the renderer must render it as a real
+      ;; <table> — a `:line` (what it was) renders VERBATIM, so its pipes and
+      ;; dashes came out as literal text.
+      (.then (fn [_]
+               (println "\nthe /model listing is a TABLE, not a raw spew:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:home-project "grog" :active "s#1"
+                  :sessions {"s#1" {:id "s#1" :project "grog" :input "" :attachments []}}}])
+               (rf/dispatch-sync
+                [:ev {:sessionId "s#1" :type "content"
+                      :content {:type "modelList"
+                                :text (str "**recents**\n\n"
+                                           "| n | model | endpoint | in use |\n"
+                                           "| --- | --- | --- | --- |\n"
+                                           "| 1. | strata · qwen3 | http://localhost:8080/v1 | ▲ |\n")}}])
+               (settle)))
+      (.then (fn [_]
+               (let [segs (get-in (sub) [:sessions "s#1" :transcript])
+                     tbl (first (filter #(= :table (:kind %)) segs))
+                     hic (when tbl (core/md->hiccup (:text tbl)))]
+                 (check! "it lands as its OWN segment kind (not :answer/:line)"
+                         true (some? tbl))
+                 (check! "…and it is NOT coalesced into an answer block"
+                         false (boolean (some #(= :answer (:kind %)) segs)))
+                 ;; THE LINK FROM THE SEGMENT TO A <table>: `segment-view` parses
+                 ;; the segment's text with `md->hiccup`, so a :table node in the
+                 ;; hiccup IS the <table>. (The transcript component itself
+                 ;; needs a DOM — scroll refs, an after-render — which node has
+                 ;; no browser for; this is the same claim one layer down, on the
+                 ;; value the component is handed.)
+                 (check! "its markdown parses to a real :table hiccup node"
+                         true (boolean (some #(and (vector? %) (= :table (first %)))
+                                             (tree-seq coll? seq hic))))
+                 (check! "…with :tr rows and :td cells, not a wall of pipes"
+                         true (boolean (some #(and (vector? %) (= :td (first %)))
+                                             (tree-seq coll? seq hic)))))))
+
       ;; THE STREAMING WIDGET'S PARSE IS MEMOISED. While a turn streams, the
       ;; transcript re-renders on every delta, and a switch remounts it — so the
       ;; same hundreds of segments used to be re-parsed from Markdown on every

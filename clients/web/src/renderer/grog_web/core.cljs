@@ -318,6 +318,18 @@
       ;; segment, which is what supplies the newline above it (the transcript's
       ;; `space-y-3`) and the thinking colour below.
       "rate"            {:kind :rate     :text (str (or text ""))}
+      ;; THE `/model` LISTING — a GFM Markdown table from the spine
+      ;; (`config/model-table-md`), rendered as a REAL <table>.
+      ;;
+      ;; Its own kind (`:table`) rather than `:answer`, because it is not part of
+      ;; the conversation: it must not be coalesced into a streaming answer blob
+      ;; or painted as one. `:answer` would do both (`append-segment` merges
+      ;; consecutive `:answer` runs).
+      ;;
+      ;; A plain `:line` (what this used to be — the spine's `line!`d text) is
+      ;; rendered VERBATIM, so the table's pipes and dashes came out as exactly
+      ;; the raw spew this replaces. Only Markdown gets a <table>.
+      "modelList"       {:kind :table    :text (str (or text ""))}
       ;; "usage" is deliberately NOT a segment here. It arrives mid-stream, and a
       ;; segment landing between two :answer/:thinking chunks BREAKS the
       ;; consecutive-run coalescing in `append-segment` — the answer gets split in
@@ -377,7 +389,7 @@
    ;; short one because this table is what a user copies.
    ["/proc"    "list · check <id> · run <id> [k=v …] — a procedure runs with NO model; `check` before `run` is free"
     "—"]
-   ["/model"   "show the current model + recents, or switch: /model <n> / <name>" "the Models dialog (Ctrl+M) — and the status bar's model line"]
+   ["/model"   "show the current model + recents, or switch: /model <n> / <name>  (alias: /m)" "the Models dialog (Ctrl+M) — and the status bar's model line"]
    ["/provider"
     "list the transport catalogue, or set it: /provider <id> · add a port for a LOCAL server (/provider strata 8081 — a second launch)"
     "the Models dialog (Ctrl+M) — a model's URL holds its host and port"]
@@ -1239,11 +1251,12 @@
 ;; configuration — and applied as an inline override on top of the CSS classes,
 ;; so an unset field falls back to the stylesheet exactly as before.
 
-(def ^:private seg-kinds [:user :answer :thinking :tool :line :snark])
+(def ^:private seg-kinds [:user :answer :thinking :tool :line :snark :table])
 
 (def ^:private seg-kind-labels
   {:user "prompt (your message)" :answer "answer" :thinking "thinking"
-   :tool "tool output" :line "status line" :snark "startup snark"})
+   :tool "tool output" :line "status line" :snark "startup snark"
+   :table "listing / table"})
 
 (defn- seg-style-css
   "The inline style map for `kind`, from the user's overrides. Absent fields are
@@ -2507,7 +2520,7 @@
         ;; grog.edn write. Handled here only so the input clears and the reply
         ;; (the numbered list, or the confirmation) lands in the transcript
         ;; through the normal `:line` events.
-        (and id (empty? atts) (re-matches #"(?i)/model(?:\s+.*)?$" (str/trim txt)))
+        (and id (empty? atts) (re-matches #"(?i)/(?:model|m)(?:\s+.*)?$" (str/trim txt)))
         (do (reset! !follow? true)
             (-> (.call js/window.grogAPI "prompt"
                        (clj->js {:id id :text txt}))
@@ -2895,7 +2908,7 @@
 
 (defn- role-label [kind]
   (case kind :answer "answer" :thinking "think" :tool "tool"
-        :user "user" :usage "usage" :rate "rate" "·"))
+        :user "user" :usage "usage" :rate "rate" :table "" "·"))
 
 ;; THE MARKDOWN PARSE IS MEMOISED, AND THAT IS THE ANSWER TO "THE WIDGET KEEPS
 ;; UP WHILE YOU ARE BUILDING TEXT".
@@ -3012,6 +3025,18 @@
      [:div {:class "flex-1 min-w-0 seg-think text-[0.8rem]"
             :style (merge {:white-space "pre-wrap"} (seg-style-css styles :thinking))}
       (md-linkify text)]]
+
+    ;; A GENERATED TABLE (the `/model` listing): Markdown with real <table>s, and
+    ;; NO role label — it is a listing the user asked for, not a message from the
+    ;; model or from them. `md` gives the table the stylesheet's `.md table`
+    ;; rules (borders, header tint), which is why this is Markdown and not a
+    ;; `white-space: pre-wrap` line (that is what made it a raw spew).
+    (= :table kind)
+    ;; `into` the ONE div: `md->hiccup` returns a VECTOR OF BLOCKS, and handing
+    ;; that vector to the div as a single child would put it in as one opaque
+    ;; node — the same mistake `overlay` documents at the top of the dialogs.
+    (into [:div {:class "md text-sm seg-answer overflow-x-auto" :style st}]
+          (md->hiccup text))
 
     ;; assistant answer / reasoning render as Markdown — real <table>s and
     ;; monospace <pre>/<code>.
@@ -3195,7 +3220,7 @@
   "True once a real turn has happened (the splash logo retires then, like
   client 1's :splash?)."
   [segs]
-  (boolean (some #(contains? #{:user :answer :thinking :tool :image} (:kind %)) segs)))
+  (boolean (some #(contains? #{:user :answer :thinking :tool :image :table} (:kind %)) segs)))
 
 ;; --- matrix rain (splash background) ---------------------------------------
 ;;

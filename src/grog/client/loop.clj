@@ -1381,7 +1381,7 @@
         ;; (the same path a picker click takes, recents push included).
         model-command-fn
         (fn [line]
-          (let [m (re-matches #"(?i)^/model(?:\s+(.*))?$" (str/trim (str line)))
+          (let [m (re-matches #"(?i)^/(?:model|m)(?:\s+(.*))?$" (str/trim (str line)))
                 tail (str/trim (str (or (second m) "")))
                 toks (when-not (str/blank? tail) (str/split tail #"\s+"))
                 head (some-> (first toks) str str/lower-case)]
@@ -1439,29 +1439,29 @@
                   ;; a pick dies with "No matching clause: :choice" — the report
                   ;; that `/model <n>` lists but never switches.
                   :list
-                  (do (line! state (str "current: " (or @(:model-label state) @(:model state) "unset")))
-                      (let [choices (try (config/model-choices) (catch Throwable _ []))
-                            ;; `current?` from the list describes the CONFIG's
-                            ;; model. A session that has picked its own model
-                            ;; runs outside the config, so the tag is derived
-                            ;; from what THIS session runs — otherwise the row
-                            ;; it just left is labelled "(current)".
-                            cur? (fn [{:keys [url model]}]
-                                   (and (= (some-> url str str/trim) (some-> @(:url state) str str/trim))
-                                        (= (some-> model str str/trim) (some-> @(:model state) str str/trim))))]
-                        (if (seq choices)
-                          (line! state (str "  " (str/join "   "
-                                                           (map (fn [{:keys [n label] :as r}]
-                                                                  (str n ". " label (when (cur? r) " (current)")))
-                                                                choices))))
-                          (line! state "no recents yet — pick one in the Models dialog, or /model <name>")))
-                      (if-let [named (seq (config/named-models))]
-                        (line! state (str "named: "
-                                          (str/join "   "
-                                                    (map (fn [{:keys [name model]}]
-                                                           (str name (when (nil? model) " (NO MODEL ID)")))
-                                                         named))))
-                        (line! state "no named models — the Models dialog names them; /model new <endpoint> also works")))
+                  ;; THE LIST AS A TABLE, not a raw spew. `config/model-table-md`
+                  ;; is the SAME builder the CLI's `print-model-list!` renders, so
+                  ;; the console and this session cannot disagree about a row —
+                  ;; and the numbers/names in it are exactly what `/model <n>`
+                  ;; and `/model <name>` accept.
+                  ;;
+                  ;; Its own content type ("modelList"), NOT "text": that is
+                  ;; `:answer` here, which would paint a listing in the answer
+                  ;; colour and splice it into a streaming answer block.
+                  ;;
+                  ;; `current?` is derived from what THIS session runs
+                  ;; (`@(:url state)` / `@(:model state)`), not from the file:
+                  ;; a session that has picked its own model is not running the
+                  ;; file's, and the row it just left must not read `▲`.
+                  (chat/publish! state
+                                 {:type :content
+                                  :content {:type "modelList"
+                                            :text (try
+                                                    (config/model-table-md
+                                                     {:url @(:url state) :model @(:model state)})
+                                                    (catch Throwable e
+                                                      (str "could not build the model list: "
+                                                           (.getMessage e))))}})
 
                   :unknown
                   (line! state (str "no model numbered " (:n c) " — the list has " (:max c)

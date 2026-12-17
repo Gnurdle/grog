@@ -117,6 +117,57 @@
     (check! "…and ordinary text still reaches the model"
             :grog.core/llm (route "hello"))))
 
+(println "\n=== 7. /m is an accepted abbreviation for /model ===")
+;; `/m` is the short spelling of `/model` — every FORM works with either, and
+;; `/mcp` must not be shadowed by the abbreviation (it is matched FIRST in the
+;; router, and `/m` only matches the whole command word).
+(doseq [line ["/m" "/m 2" "/m workstation" "/m reset" "/m new strata" "/m rm x"
+              "/M" "/m\n" "  /m  "]]
+  (check! (pr-str line) :grog.core/handled (route line)))
+;; `/mcp` is a command of its own — the abbreviation must not STEAL it.
+;; (Routing `/mcp` at all says nothing about that; what matters is WHICH
+;; handler got it, so the model handler is replaced with a recorder.)
+(let [model-called (atom [])]
+  (with-redefs [grog.core/handle-model-command! (fn [l] (swap! model-called conj l) true)]
+    (doseq [line ["/mcp list" "/mcp"]]
+      (reset! model-called [])
+      (route line)
+      (check! (str (pr-str line) " does not reach the /model handler")
+              [] @model-called))))
+(doseq [line ["hello" "what does /m do?" "/tmp is full"]]
+  (check! (str (pr-str line) " is NOT a command") :grog.core/llm (route line)))
+;; the same aliasing holds in the handler itself: `/m` and `/model` are ONE
+;; command, so the handler's regex must accept both spellings.
+(let [m #"(?i)^/(?:model|m)(?:\s+(.*))?$"]
+  (check! "/m and /model both parse their argument the same way"
+          ["" "2" "workstation" "new strata"]
+          (mapv (fn [l] (or (second (re-matches m l)) ""))
+                ["/m" "/model 2" "/m workstation" "/model new strata"])))
+
+(println "\n=== 8. the /model listing is a TABLE (markdown), not a raw spew ===")
+;; Reported: the `/model` listing came out as a raw spew. It is now a GFM
+;; Markdown table — ONE builder (`config/model-table-md`) for both the console
+;; (md-render -> a box table) and a GUI session (its `:modelList` segment -> a
+;; real <table>) — and its rows are the numbers/names `/model` accepts.
+(let [md (config/model-table-md {:url "http://localhost:8080/v1" :model "some-model"})
+      lines (str/split-lines md)]
+  (check! "it is markdown: a pipe table header + delimiter row"
+          true (boolean (and (some #(str/starts-with? % "| n |") lines)
+                             (some #(re-matches #"\|\s*-+\s*\|.*" %) lines))))
+  (check! "…and the NAMED table too"
+          true (boolean (some #(str/starts-with? % "| name |") lines)))
+  (check! "the current model is stated up front"
+          true (boolean (re-find #"\*\*current\*\*" md)))
+  (check! "…and every recent row is numbered exactly as `/model <n>` accepts it"
+          true (boolean (some #(str/starts-with? (str/trim %) "| 1.") lines)))
+  (check! "every markdown table row has the SAME cell count (a table, not prose)"
+          true (boolean (every? (fn [l]
+                                  (let [cells (str/split (str/trim l) #"\|")]
+                                    (= 5 (count cells)))) ; leading+trailing empty + 4 cells
+                                (filter #(str/starts-with? (str/trim %) "|") lines))))
+  (check! "no ANSI escape in the markdown (the GUI renders the SAME string)"
+          false (boolean (re-find #"\u001B" md))))
+
 (sandbox/cleanup! sb)
 (println)
 (if (pos? @failures)

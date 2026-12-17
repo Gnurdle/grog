@@ -14,6 +14,7 @@
             [grog.jobs :as jobs]
             [grog.tasks :as tasks]
             [grog.edn-store :as edn-store]
+            [grog.md-render :as md-render]
             [grog.md-stream :as md-stream]
             [grog.mcp :as mcp]
             [grog.mcp-store :as mcp-store]
@@ -1209,7 +1210,7 @@
       (re-find #"(?i)^/reset(?:\s|$)" lct)    (do (handle-reset-command! line)    ::handled)
       (re-find #"(?i)^/soul(?:\s|$)" lct)     (do (handle-soul-command! line)     ::handled)
       (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) ::handled)
-      (re-find #"(?i)^/model(?:\s|$)" lct)    (do (handle-model-command! line)    ::handled)
+      (re-find #"(?i)^/(?:model|m)(?:\s|$)" lct) (do (handle-model-command! line) ::handled)
       (contains? #{"/clear" "/fresh"} lc) ::clear
 
       ;; A BARE `/word` THAT IS NOT A COMMAND IS ANSWERED HERE, NOT BY A MODEL.
@@ -1305,7 +1306,7 @@
     "  /reset — FACTORY RESET (airbag): /reset prints a plan and changes nothing; /reset --yes moves the config home + the getting-started project into a timestamped backup, removes the saved sessions, and deletes the credentials grog created (from the secret ledger). Your other projects are untouched. Restart after."
     "  /mcp — MCP in edn-store (/mcp help); add|remove|update|list|set|show|load|save|reload"
     "  /soul show|path|add <text>|reload — SOUL.md (reload re-reads grog.edn + SOUL path + MCP store file for active project); `## Startup snark` lines (optional) join a random pool for the final banner line each launch"
-    "  /model — the current model + the numbered recents list"
+    "  /model — the current model + the numbered recents list  (alias: /m)"
     "  /model <n> — switch to entry <n> of that list (1 = the current model)"
     "  /model reset — clear the session model override"
     "  /model <name> — switch to a model name for this session (e.g. qwen2.5-coder:7b-instruct)"
@@ -1825,58 +1826,16 @@
     true))
 
 (defn- print-model-list!
-  "Print the numbered model list (`/model` with no argument): the CURRENT model
-  as 1, then the recents LRU. The numbers are exactly what `/model <n>` accepts.
+  "Print the model list: the current model, the numbered recents and the named
+  models as TABLES (GFM Markdown through `md-render`), not a raw spew.
 
-  Below them, the NAMED models — the rows the Models dialog maintains (`:llm
-  :choices`, plus the legacy `:llm :profiles`) — printed by NAME, because a name
-  is what `/model <name>` takes and a number is not stable across an edit of the
-  list. A name with no model id is marked as such: it is a row to complete, not a
-  model to run."
+  The rows and the numbers come from `config/model-table-md` — the same builder
+  a GUI session publishes as its `:model-list` segment — so the console and the
+  Models dialog cannot drift on what a row says."
   []
-  (println "Current model:" (config/model-label {:url (try (config/llm-url) (catch Throwable _ nil))
-                                                 :model (try (config/llm-model) (catch Throwable _ nil))}))
-  (let [choices (config/model-choices)
-        recents (rest choices)
-        named (config/named-models)
-        ;; THE "(current)" MARK IS ABOUT WHAT IS RUNNING, and under a session
-        ;; override entry 1 of `model-choices` is the FILE's model, not the one
-        ;; this session runs — so it is compared against the effective model
-        ;; rather than trusted from the list.
-        eff (config/effective-llm-cfg)
-        cur-url (some-> (:url eff) str str/trim)
-        cur-model (some-> (:model eff) str str/trim)
-        current? (fn [{:keys [url model]}]
-                   (and (= (some-> url str str/trim) cur-url)
-                        (= (some-> model str str/trim) cur-model)))]
-    (if (seq recents)
-      (do
-        (println "Recents (newest first) — /model <n> to switch:")
-        (doseq [{:keys [n label] :as r} choices]
-          (println (format "  %d. %s%s" n label (if (current? r) "  (current)" "")))))
-      (do
-        (println "No recents yet — pick one in the Models dialog, or `/model <name>`.")
-        (println "  (a pick is remembered here, newest first)")))
-    ;; the named list, by NAME: `/model <name>` is how these are picked, and a
-    ;; number would not survive an edit of the list
-    (if (seq named)
-      (do
-        (println "Named models — /model <name> to switch:")
-        (doseq [{:keys [name url model]} named
-                :let [prov (try (models/provider-for-endpoint url) (catch Throwable _ nil))]]
-          ;; `format` renders a nil argument as the string "null", so every row
-          ;; used to end in "…null": the `when` returns nil when the model id IS
-          ;; present, and `%s` printed it. Only the rows that NEED the warning
-          ;; say it.
-          (println (format "  %-16s %s%s"
-                           name
-                           (config/model-label {:url url :provider prov :model model})
-                           (if (nil? model)
-                             "   <- NO MODEL ID (complete it in the Models dialog)"
-                             ""))))
-        (println (str "  add one in the Models dialog (or under :llm :choices in grog.edn); "
-                      "start from a baked-in endpoint with `/model new <endpoint>`")))
-      (println "No named models yet — the Models dialog names them; `/model <name>` picks one."))))
+  (print (md-render/render-to-ansi (config/model-table-md {:url (try (config/llm-url) (catch Throwable _ nil))
+                                                          :model (try (config/llm-model) (catch Throwable _ nil))})))
+  (flush))
 
 (defn- print-provider-list!
   "Print the shipped provider catalogue, marking the current transport, with a
@@ -1945,6 +1904,9 @@
 (defn- handle-model-command!
   "The `/model` command — show the current model, or switch to one.
 
+    `/m` is an accepted abbreviation for `/model` (every form below works with
+    either spelling: `/m`, `/m 2`, `/m workstation`, `/m new strata`, `/m rm x`).
+
     /model                 current model + the numbered recents + the named list
     /model <n>             switch to entry <n> of that list
     /model <name>          switch to a NAMED model (`:llm :choices`, or the legacy
@@ -1963,7 +1925,7 @@
   next to you. This handles the CLI and the `:model-command!` session hook; the
   GUI's `/model` goes through the session (see `grog.chat/handle-turn!`)."
   [line]
-  (when-let [[_ rest] (re-matches #"(?i)^/model(?:\s+(.*))?$" (str/trim line))]
+  (when-let [[_ rest] (re-matches #"(?i)^/(?:model|m)(?:\s+(.*))?$" (str/trim line))]
     (let [tail (str/trim (or rest ""))
           toks (when-not (str/blank? tail) (str/split tail #"\s+"))
           head (some-> (first toks) str str/lower-case)]
@@ -2180,7 +2142,7 @@
               (re-find #"(?i)^/doctor(?:\s|$)" lct) (do (handle-doctor-command! line) (recur history))
               (re-find #"(?i)^/soul(?:\s|$)" lct) (do (handle-soul-command! line) (recur history))
               (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) (recur history))
-              (re-find #"(?i)^/model(?:\s|$)" lct) (do (handle-model-command! line) (recur history))
+              (re-find #"(?i)^/(?:model|m)(?:\s|$)" lct) (do (handle-model-command! line) (recur history))
               (re-find #"(?i)^/reset(?:\s|$)" lct) (do (handle-reset-command! line) (recur history))
               ;; same rule as `route-slash-command!`: a bare typo is answered
               ;; here, so it costs no model turn. LAST, so nothing shadows it.

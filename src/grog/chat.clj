@@ -343,7 +343,7 @@
                   ;; runs. The `:model-command!` hook owns the resolution
                   ;; (number from the recents list, profile, or raw id) and the
                   ;; recents push; `grog.core`'s handler is the CLI's.
-                  (re-matches #"(?i)^/model(?:\s+.*)?$" (str/trim text))
+                  (re-matches #"(?i)^/(?:model|m)(?:\s+.*)?$" (str/trim text))
                   (do (when model-command! (model-command! (str/trim text)))
                       @(:history state))
 

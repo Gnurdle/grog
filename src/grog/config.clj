@@ -625,6 +625,71 @@
              :current? (zero? i)})
           rows))))
 
+(defn model-table-md
+  "The `/model` listing as GFM Markdown — the CURRENT model, the numbered
+  recents, and the named models, each as a table.
+
+  ONE builder for BOTH front ends: the console prints it (through `md-render`,
+  i.e. a box table) and a GUI session publishes it as its modelList content
+  event, which the renderer paints as a real <table>. Two builders is how the
+  console and the dialog drift on what a row says, which is the bug this
+  replaces.
+
+  The NUMBERS are exactly what `/model <n>` accepts (`model-choices`), and the
+  NAMES exactly what `/model <name>` accepts (`named-models`), so the thing the
+  user reads and the thing they type can never disagree. A name with no model id
+  is marked as such in its own cell — a row to complete, not a model to run.
+
+  `current?` is computed against what the caller says this SESSION runs
+  (`{:url .. :model ..}`), NOT against the file: a session that has picked its
+  own model is not running the file's."
+  ([] (model-table-md nil))
+  ([{:keys [url model]}]
+   (let [file (effective-llm-cfg)
+         cur {:url (or (non-blank url) (non-blank (:url file)))
+              :model (or (non-blank model) (non-blank (:model file)))}
+         cur? (fn [r]
+                (and (= (non-blank (:url r)) (:url cur))
+                     (= (non-blank (:model r)) (:model cur))))
+         choices (model-choices)
+         named (named-models)
+         cell (fn [x] (str/replace (str (or x "")) "|" "\\|"))
+         row (fn [& xs] (str "| " (str/join " | " (map cell xs)) " |\n"))]
+     (str
+      "**current** — "
+      (model-label {:url (:url cur) :model (:model cur)})
+      "  @" (or (:url cur) "(no endpoint)") "\n\n"
+      (if (seq choices)
+        (str "**recents** — `/model <n>` switches\n\n"
+             (row "n" "model" "endpoint" "in use")
+             (row "---" "-------" "--------" "------")
+             (apply str
+                    (for [{:keys [n url model label]} choices]
+                      (row (str n ".") label (or url "(configured)") (if (cur? {:url url :model model}) "▲" "")))))
+        (str "**recents** — none yet: pick one in the Models dialog, or `/model <name>`\n"
+             "  (a pick is remembered here, newest first)\n"))
+      "\n"
+      (if (seq named)
+        (str "**named** — `/model <name>` switches\n\n"
+             (row "name" "model" "endpoint" "in use")
+             (row "------" "-------" "--------" "------")
+             (apply str
+                    (for [{:keys [name url model]} named]
+                      (row name
+                           (if (nil? model)
+                             "— NO MODEL ID (complete it in the Models dialog)"
+                             ;; `model-label` derives the provider from the url
+                             ;; (config already requires `grog.providers`);
+                             ;; reaching into `grog.models` from here would be a
+                             ;; require cycle — models requires config.
+                             (model-label {:url url :model model}))
+                           (or url "(configured)")
+                           (if (cur? {:url url :model model}) "▲" "")))))
+        (str "**named** — none yet: the Models dialog names them; `/model <name>` picks one\n"))
+      "\n"
+      "add one in the Models dialog (or under `:llm :choices` in grog.edn); "
+      "start from a baked-in endpoint with `/model new <endpoint>`\n"))))
+
 (defn resolve-model-choice
   "Turn what the user typed after `/model` into a choice.
 
