@@ -1329,7 +1329,9 @@
          {:name "spawn_agent"
           :description (str "Run a subagent on a task in an isolated context and return only its "
                             "final answer. Use for research or a self-contained subtask that would "
-                            "otherwise flood this conversation with tool output.")
+                            "otherwise flood this conversation with tool output. The subagent has "
+                            "a bounded step budget and stops when the user presses Stop; only "
+                            "start/progress lines appear in this transcript.")
           :parameters {:type "object"
                        :properties {:prompt {:type "string"}
                                     :cwd {:type "string"}}

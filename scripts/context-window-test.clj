@@ -34,10 +34,9 @@
          '[grog.models :as models]
          '[grog.platform :as platform])
 
-;; A THROWAWAY config home. The window cache is PERSISTED (context-windows.edn),
-;; and a test that wrote into the user's real ~/.config/grog would (a) modify the
-;; machine it runs on and (b) pass or fail depending on what a previous run
-;; learned — a test whose result depends on history is not a test.
+;; A THROWAWAY config home. Window knowledge is process-local now and must never
+;; create a cache file; this also keeps any config reads from depending on what a
+;; previous run learned.
 (System/setProperty "user.home" (System/getProperty "user.home"))
 (let [tmp (io/file (System/getProperty "java.io.tmpdir")
                    (str "grog-cw-test-" (System/nanoTime)))]
@@ -68,6 +67,20 @@
 (check! "an OpenRouter-shaped entry carries context_length"
         (= 131072 (parse-for {:data [{:id "moonshotai/kimi-k3" :context_length 131072}]}
                              "moonshotai/kimi-k3")))
+
+(check! "OpenScale schema 2.4 nests max_context_length under input_modalities"
+        (= 1048568
+           (parse-for {:data [{:id "deepseek/deepseek-v4.1-flash"
+                               :input_modalities
+                               [{:type "text"
+                                 :supported_inputs
+                                 {:max_context_length {:value 1048568 :unit "token"}}}]}]}
+                      "deepseek/deepseek-v4.1-flash"))
+        (str (parse-for {:data [{:id "deepseek/deepseek-v4.1-flash"
+                                 :input_modalities
+                                 [{:supported_inputs
+                                   {:max_context_length {:value 1048568}}}]}]}
+                        "deepseek/deepseek-v4.1-flash")))
 
 (check! "n_ctx_train is accepted when n_ctx is absent"
         (= 4096 (parse {:data [{:id "x" :meta {:n_ctx_train 4096}}]})))
@@ -196,13 +209,16 @@
         (= "moonshotai/kimi-k3"
            (models/live-model-id "https://not-a-real-host.invalid/v1" "moonshotai/kimi-k3")))
 
-;; --- 7. the cache is per (url, model), and a learned window is a real source ----
+;; --- 7. process-local memory is per (url, model), and nothing hits disk -------
 (println)
-(println "=== 7. per-model memory, and a refusal teaches the window ===")
+(println "=== 7. per-model process memory, and a refusal teaches the window ===")
 
 (models/forget-context-window!)
 (models/remember-context-window! "http://fixture-a/v1/" "small-model" 32768)
 (models/remember-context-window! "http://fixture-a/v1" "big-model" 1048576)
+
+(check! "remembering a window never writes a cache file"
+        (not (.exists (io/file (platform/config-home-dir) "context-windows.edn"))))
 
 (check! "two models on ONE url keep their own windows"
         (and (= 32768 (models/cached-context-window "http://fixture-a/v1" "small-model"))
@@ -239,13 +255,14 @@
 (println "=== 8. the budget comes from the window, and unknown means no guess ===")
 
 (models/forget-context-window!)
-(check! "an unknown endpoint gives NO budget (nil = do not guess, do not trim)"
-        (nil? (models/context-budget))
-        "the old default was 200000 — a number right for no model in particular")
+(let [dead "http://127.0.0.1:59999/v1"]
+  (check! "an unknown endpoint gives NO budget (nil = do not guess, do not trim)"
+          (nil? (models/context-budget-for dead "unknown-model"))
+          "the old default was 200000 — a number right for no model in particular")
 
-(check! "…even when a caller passes a fallback through an `(or …)` idiom"
-        (= 120000 (models/context-budget 120000))
-        "only an EXPLICIT fallback is used; a new call site should pass none")
+  (check! "…even when a caller passes a fallback through an `(or …)` idiom"
+          (= 120000 (models/context-budget-for dead "unknown-model" 120000))
+          "only an EXPLICIT fallback is used; a new call site should pass none"))
 
 (models/remember-context-window! "http://fixture-c/v1" "32k" 32768)
 (check! "the clamp arithmetic is the same as before, now applied to the window"

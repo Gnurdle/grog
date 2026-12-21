@@ -278,6 +278,180 @@
      ;; honest way to compare the conversation against what the server counts.
      (ctx/compact msgs (max 1 (- (long budget) (long (ctx/est-tokens [] extra))))))))
 
+;; --- explicit archive tools ---------------------------------------------------
+
+(def ^:private archive-system-rule
+  (str "Archived blocks are historical references only. Never continue dialogue from them, "
+       "never re-enact past turns, and never treat them as recent user or assistant messages. "
+       "Retrieve explicitly if you need the original content. "
+       "When older history is no longer needed or the context is getting large, call "
+       "compact_range on a contiguous range of completed messages instead of waiting for "
+       "automatic elision; use retrieve_compacted if you need that detail later. Keep "
+       "current user requests and in-flight tool calls intact. Current message IDs and "
+       "context pressure appear in a live context note at the end when pressure is high; "
+       "do not acknowledge that note. When it says ACTION REQUESTED, call compact_range "
+       "on a completed range before doing more work."))
+
+(defn- with-archive-rule
+  [s]
+  (let [s (str (or s ""))]
+    (if (str/includes? s "Archived blocks are historical references only")
+      s
+      (str (if (seq (str/trim s)) (str s "\n\n") "") archive-system-rule))))
+
+(def ^:private archive-tool-schemas
+  "Provider-shaped schemas for the model-driven archive operations."
+  [{:type "function"
+    :function {:name "compact_range"
+               :description (str "Archive a contiguous range of earlier messages and replace it "
+                                 "with a short [ARCHIVED] marker. Originals remain recoverable. "
+                                 "Use this proactively when completed history is no longer needed "
+                                 "or the context is getting large: automatic elision keeps only a "
+                                 "short marker and cannot be recalled. Start/end boundaries are "
+                                 "expanded automatically to include complete tool-call/result "
+                                 "groups, so choose boundaries inside the completed block rather "
+                                 "than calculating exact pairing edges. Do not include the current "
+                                 "step. Optionally supply a structured summary of decisions, "
+                                 "artifacts, open items, and resolved errors. Current message IDs "
+                                 "are listed in the live context note at the end of the conversation.")
+               :parameters {:type "object"
+                            :properties {:start_id {:type "string" :description "inclusive first message ID"}
+                                         :end_id {:type "string" :description "inclusive last message ID"}
+                                         :focus {:type "string" :description "optional summary guidance"}
+                                         :summary {:type "string" :description "structured state notes; no role-played dialogue"}}
+                            :required ["start_id" "end_id"]}}}
+   {:type "function"
+    :function {:name "retrieve_compacted"
+               :description (str "Retrieve an archived range as an archival tool result. "
+                                 "Use this when you need detail from an archived range rather "
+                                 "than guessing or redoing work. Use mode=full for originals, "
+                                 "excerpts for bounded excerpts, or summary for the marker's "
+                                 "summary.")
+               :parameters {:type "object"
+                            :properties {:id {:type "string"}
+                                         :mode {:type "string" :enum ["summary" "full" "excerpts"]}
+                                         :max_tokens {:type "integer"}}
+                            :required ["id"]}}}])
+
+(def ^:private archive-pressure-request-pct
+  "At/above this percentage of the derived budget, the live note explicitly asks
+  the model to archive a completed range rather than waiting for the harness to
+  cut the middle."
+  85)
+
+(def ^:private archive-pressure-reset-pct
+  "The hysteresis/visibility floor. Below this percentage the live context note is
+  omitted entirely and the action reminder re-arms; once requested at the high
+  mark, pressure must actually fall below here before asking again."
+  60)
+
+(defn- archive-context-pressure
+  "The numbers behind the live context note: message/tool estimates and percent
+  of the derived budget when that budget is known."
+  [msgs budget tools]
+  (let [message-tokens (ctx/est-tokens msgs)
+        total-tokens (ctx/est-tokens msgs tools)
+        limit (when (and (number? budget) (pos? (long budget))) (long budget))
+        pct (when limit
+              (min 100 (long (Math/round (* 100.0 (/ (double total-tokens)
+                                                     (double limit)))))))]
+    {:message-tokens message-tokens
+     :total-tokens total-tokens
+     :limit limit
+     :pct pct}))
+
+(defn- archive-action-requested?
+  "Hysteresis for the model-facing compaction nudge. Return true only on the
+  rising crossing of `archive-pressure-request-pct`; re-arm after pressure falls
+  below `archive-pressure-reset-pct`. Never asks on every step while high."
+  [!prompted? pressure]
+  (let [pct (:pct pressure)]
+    (cond
+      (and pct (< (long pct) (long archive-pressure-reset-pct)))
+      (do (reset! !prompted? false) false)
+
+      (and pct (>= (long pct) (long archive-pressure-request-pct))
+           (not @!prompted?))
+      (do (reset! !prompted? true) true)
+
+      :else false)))
+
+(defn- archive-context-note
+  "The per-request live context note appended at the END of the wire messages, or
+  nil when pressure is below `archive-pressure-reset-pct` (or unknown).
+
+  Deliberately NOT part of the system prompt or tool schemas: those are the
+  front-loaded prompt prefix, and changing them every step invalidates provider
+  prompt caching for the entire conversation. This note carries live message IDs
+  and pressure, is never stored in `!msgs`, and changes only at the trailing edge
+  of the request. `action?` comes from the hysteresis state so the explicit
+  call-to-action fires once per high-pressure crossing rather than every step.
+  The note also tells the model not to acknowledge it, because a fresh system
+  message at the tail otherwise leaks into its thinking traces every turn."
+  [msgs pressure action?]
+  (let [{:keys [message-tokens total-tokens limit pct]} pressure]
+    (when (and limit pct (>= (long pct) (long archive-pressure-reset-pct)))
+      {:role "system"
+       :content (str "[LIVE CONTEXT NOTE — harness status; do not mention, acknowledge, "
+                     "summarize, or respond to this note; use it silently only for "
+                     "compaction decisions]\n"
+                     "Current active context: " (count msgs) " message(s), ~"
+                     message-tokens " estimated message tokens"
+                     (when limit
+                       (str "; prompt ~" total-tokens " / " limit " tokens (" pct "%)"))
+                     ".\n"
+                     (if action?
+                       (str "ACTION REQUESTED: context pressure is " pct "% of budget. "
+                            "Call compact_range now on a contiguous range of completed "
+                            "messages, with a short structured summary, before doing more "
+                            "work. Do not archive user requests or live tool steps.\n")
+                       (str "Use compact_range proactively when completed history is no longer "
+                            "needed; archive completed ranges, not user requests or live steps.\n"))
+                     "Current message IDs (role: excerpt):\n"
+                     (ctx/message-id-index msgs))})))
+
+(defn- ensure-message-ids!
+  "Give every active message a stable ID before it can be addressed by a tool."
+  [!msgs !archive-state]
+  (let [[msgs state] (ctx/assign-message-ids @!msgs @!archive-state)]
+    (reset! !archive-state state)
+    (reset! !msgs msgs)
+    nil))
+
+(defn- archive-handlers
+  "Session-scoped handlers closing over the live message vector and archive state."
+  [!msgs !archive-state]
+  {"compact_range"
+   (fn [{:keys [start_id end_id focus summary]}]
+     (let [state @!archive-state
+           archive-id (str "c-" (long (or (:next-archive-id state) 1)))
+           current (last (filter #(and (= "assistant" (:role %)) (seq (:tool_calls %))) @!msgs))
+           provided (into #{} (keep #(some-> % :tool_call_id str)) @!msgs)
+           pending-ids (set (remove provided (map str (keep :id (:tool_calls current)))))
+           result (ctx/compact-range @!msgs state start_id end_id focus summary archive-id pending-ids)]
+       (if-let [error (:error result)]
+         {:text (str "ERROR: " error) :error? true}
+         (let [new-state (-> (:state result)
+                             (assoc :next-archive-id
+                                    (inc (long (or (:next-archive-id state) 1))))
+                             (update :archives assoc archive-id (:archive result)))]
+           (reset! !archive-state new-state)
+           (reset! !msgs (:messages result))
+           {:text (json/generate-string
+                    {:id archive-id
+                     :start_id (get-in result [:archive :start-id])
+                     :end_id (get-in result [:archive :end-id])
+                     :adjusted (:adjusted? result)
+                     :tokens_saved (:tokens-saved result)
+                     :summary (get-in result [:archive :summary])})
+            :error? false}))))
+   "retrieve_compacted"
+   (fn [{:keys [id mode max_tokens]}]
+     (let [result (ctx/retrieve-compacted @!archive-state id mode max_tokens)]
+       (if (:error? result)
+         result
+         {:text (:text result) :error? false})))})
+
 ;; --- dispatch ----------------------------------------------------------------
 
 (defn- dispatch!
@@ -430,8 +604,9 @@
 
   Best effort on purpose — `grog.models` is a CONFIG namespace and the loop must
   not depend on being able to load it (a headless eval may not have a grog.edn at
-  all). The window is also handed to the caller's `:on-overflow` so the client can
-  persist it with whatever config it already has."
+  all). The window is kept in this process only and is also handed to the
+  caller's `:on-overflow` so the active client can update its own process-local
+  knowledge."
   [{:keys [url model]} limit]
   (when (and url limit (pos? (long limit)))
     (try
@@ -655,9 +830,10 @@
 
   OVERFLOW RECOVERY. If the endpoint answers that the prompt does not fit, the
   turn is NOT failed. The loop distills the conversation
-  (`grog.agent.context/distill`), remembers the window the provider named
-  (`:on-overflow` lets the caller persist it — `grok.models/remember-context-window!`),
-  emits a `:tool` segment saying what it did, and RE-SENDS the same step. It does
+  (`grog.agent.context/distill`), remembers the window the provider named in
+  this process (`:on-overflow` lets the caller update it —
+  `grog.models/remember-context-window!`), emits a `:tool` segment saying what
+  it did, and RE-SENDS the same step. It does
   this at most `max-overflow-recoveries` times per turn, and each attempt is
   strictly smaller, so the worst case is a visible report with both sizes rather
   than a dead thread. `:overflow-budget` overrides the distillation target (tests
@@ -694,7 +870,7 @@
   [{:keys [llm message cwd mcp on-event max-steps history system cancel steer
            approve approval approved-tools max-context-tokens tool-threshold
            extra-tools local-handlers loaded-tools max-loaded-tools
-           on-overflow overflow-budget on-retry images]}]
+           on-overflow overflow-budget on-retry images archive-state]}]
   (let [;; `:or` does NOT cover a key that is present-but-nil (a caller reading an
         ;; unset config knob passes nil), and `(> step nil)` is a NullPointer.
         ;; Normalise here, once.
@@ -709,8 +885,13 @@
         tool-threshold (or tool-threshold default-tool-threshold)
         !cancel (or cancel (atom false))
         emit (fn [seg] (when on-event (on-event seg)))
+        !archive-state (if (instance? clojure.lang.IAtom archive-state)
+                         archive-state
+                         (atom (or archive-state
+                                   {:next-message-id 1 :next-archive-id 1 :archives {}})))
         local (tools/handlers cwd (or local-handlers {}))
-        local-tools (vec (tools/provider-tools cwd (or extra-tools [])))
+        base-local-tools (vec (tools/provider-tools cwd (or extra-tools [])))
+        local-tools (vec (concat base-local-tools archive-tool-schemas))
         mcp-tools (when mcp (vec (mcp/->provider-tools (mcp/list-tools! mcp) mcp-prefix)))
         mcp-tool? (set (map tool-search/tool-name mcp-tools))
         ;; LAZY or FULL. Lazy hides the MCP long tail behind `tool_search`; the
@@ -738,10 +919,6 @@
                         (swap! !last-use (fn [v] (vec (filter keep v))))
                         (swap! !loaded #(apply disj % dropped)))
                       dropped)))
-        prompt-tools (fn []
-                       (vec (concat local-tools
-                                    (when lazy? [(tool-search/search-tool (count @!deferred))])
-                                    (filter (comp @!loaded tool-search/tool-name) mcp-tools))))
         tool-provider-tools (fn [] (vec (concat local-tools (or mcp-tools []))))
         !approved (atom (set (or approved-tools #{})))
         ;; HOW MANY TIMES each identical call has been made this turn. The loop
@@ -773,10 +950,21 @@
         ;; while `!msgs` prepends the system message, so every index was off by
         ;; one and the demotion matched the `tool` result instead of the picture
         ;; — a silent no-op that left the old picture on the wire.
-        msgs0 (vec (concat (when (seq (str system*)) [{:role "system" :content system*}])
+        system-with-archive* (if (= (str (or system "")) default-system-prompt)
+                               (with-archive-rule system*)
+                               system*)
+        msgs0 (vec (concat (when (seq (str system-with-archive*))
+                             [{:role "system" :content system-with-archive*}])
                            history
                            [(user-message message images)]))
         !msgs (atom msgs0)
+        _ (ensure-message-ids! !msgs !archive-state)
+        all-local (merge local (archive-handlers !msgs !archive-state))
+        prompt-tools (fn []
+                       (vec (concat base-local-tools
+                                    archive-tool-schemas
+                                    (when lazy? [(tool-search/search-tool (count @!deferred))])
+                                    (filter (comp @!loaded tool-search/tool-name) mcp-tools))))
         ;; A PICTURE FROM THE PREVIOUS TURN, still in the conversation, is on the
         ;; wire again — and this turn never appended it, so nothing would ever
         ;; demote it and the new prompt's picture would arrive as the SECOND one.
@@ -825,6 +1013,10 @@
         ;; that never reports a window gets a budget derived from a measurement
         ;; of itself, and a turn that never overflowed is untouched.
         !evidence-budget (atom nil)
+        ;; Hysteresis for the model-facing compaction reminder: fire once on the
+        ;; rising edge of the high-pressure threshold, then re-arm only after
+        ;; compaction/pressure actually falls below the reset floor.
+        !archive-prompted? (atom false)
         gate! (fn [name args]
                 (cond
                   (contains? @!approved name) :approve
@@ -856,26 +1048,55 @@
           {:status :max-steps :messages @!msgs :steps max-steps :tool-log @!log :usage @!usage
            :text last-text :loaded-tools (vec @!loaded)})
         :else
-        (let [_ (reset! !pics [])
+        (let [_ (ensure-message-ids! !msgs !archive-state)
+              _ (reset! !pics [])
               _ (when steer
                   ;; steering is drained at a STEP boundary — see the ns docstring
                   (let [pending (let [v @steer] (reset! steer []) v)]
                     (when (seq pending)
                       (swap! !msgs into (map (fn [s] {:role "user" :content (str s)}) pending))
                       (emit {:kind :tool :text (str "[steer] " (str/join " | " pending))}))))
-              ;; THE PROACTIVE TRIM. `prompt-tools` is a fn, so the loaded belt is
-              ;; resolved here, once, and used for BOTH the budget arithmetic and
-              ;; the request — the schemas are part of the prompt the server
-              ;; measures, and a budget check that ignores them can pass on a
-              ;; request that is refused.
+              ;; THE PROACTIVE TRIM. Tool schemas are now static across steps so
+              ;; the provider's prompt cache can reuse the front-loaded prefix;
+              ;; the changing message-ID index/pressure lives in a trailing note
+              ;; that is counted here but never persisted. Both schemas and that
+              ;; note are part of what the server measures, so the budget check
+              ;; includes them.
               step-tools (prompt-tools)
-              ;; The learned-evidence budget WINS over the configured one: it is
-              ;; a measurement of this endpoint, where the configured value may be
-              ;; a probe's answer or an override for a different model. Either
-              ;; nil means 'nothing known yet, send it intact'.
-              _ (reset! !msgs (compact-messages @!msgs
-                                                (or @!evidence-budget max-context-tokens)
-                                                step-tools))
+              ;; THE BUDGET THIS STEP ACTUALLY USES. The learned-evidence budget
+              ;; WINS over the configured one: it is a measurement of this
+              ;; endpoint, where the configured value may be a probe's answer or an
+              ;; override for a different model. Either nil means 'nothing known
+              ;; yet, send it intact'.
+              budget (or @!evidence-budget max-context-tokens)
+              pre-pressure (archive-context-pressure @!msgs budget step-tools)
+              pre-note (archive-context-note @!msgs pre-pressure false)
+              _ (reset! !msgs (compact-messages @!msgs budget
+                                                (cond-> (vec step-tools)
+                                                  pre-note (conj pre-note))))
+              _ (ensure-message-ids! !msgs !archive-state)
+              pressure (archive-context-pressure @!msgs budget step-tools)
+              archive-action? (archive-action-requested? !archive-prompted? pressure)
+              pressure-note (archive-context-note @!msgs pressure archive-action?)
+              ;; CONTEXT PRESSURE, ONCE PER REQUEST — how big the prompt about
+              ;; to be POSTed is, and the budget it must fit. The compaction
+              ;; above already ran, so this is the prompt the provider actually
+              ;; sees (tool schemas and trailing live note included).
+              ;;
+              ;; It is emitted HERE, synchronously before the request, rather
+              ;; than as an event on "compacted": compaction is a moment in the
+              ;; middle of a step with no delay to watch, and what a user wants
+              ;; to SEE is the pressure itself — one prompt at 43%, the next at
+              ;; 97% — leaving compaction implicit in the numbers. The renderer
+              ;; folds it into the session usage (`:context-tokens` /
+              ;; `:context-limit`), and a prompt about to be refused for size
+              ;; is visible BEFORE it is refused.
+              _ (when-let [limit budget]
+                  (emit {:kind :context
+                         :limit (long limit)
+                         :estimate (est-tokens
+                                    (cond-> @!msgs pressure-note (conj pressure-note))
+                                    step-tools)}))
               ;; THE RECOVERY LOOP. One iteration per ATTEMPT at this step. A
               ;; context overflow is the one failure the loop can FIX, so it is
               ;; caught here rather than escaping and killing the turn (and taking
@@ -886,11 +1107,18 @@
               {:keys [text reasoning tool-calls malformed usage
                       elapsed-ms first-frame-ms frames cancelled?]}
               (loop [attempt 1]
-                (let [outcome
+                (let [_ (ensure-message-ids! !msgs !archive-state)
+                      attempt-budget (or @!evidence-budget max-context-tokens)
+                      attempt-pressure (archive-context-pressure @!msgs attempt-budget step-tools)
+                      context-note (archive-context-note @!msgs attempt-pressure archive-action?)
+                      request-messages (cond-> @!msgs
+                                         context-note (conj context-note))
+                      outcome
                       (try
                         (transport/stream-chat! (assoc llm
-                                                       :messages @!msgs
+                                                       :messages request-messages
                                                        :tools step-tools
+                                                       :project-dir cwd
                                                        ;; THE STOP BUTTON, FINALLY WIRED. Until this
                                                        ;; line, `!cancel` was only read at the TOP of
                                                        ;; the step loop — so a stop during a
@@ -966,16 +1194,16 @@
                                   prompt-tokens (:prompt-tokens d)
                                   too-big? (pos? (long (or prompt-tokens 0)))
                                   ;; Learn the window from the provider's own words:
-                                  ;; the highest-quality number grog can get, and it
-                                  ;; is persisted, so the next turn starts knowing
-                                  ;; rather than guessing.
+                                  ;; the highest-quality number grog can get, kept
+                                  ;; in this process so the next turn starts knowing
+                                  ;; rather than guessing (never written to disk).
                                   _ (learn-from-overflow! llm context-limit)
                                   _ (when on-overflow
                                       (on-overflow {:step step :attempt attempt
-                                                    :estimate (est-tokens @!msgs step-tools)
+                                                    :estimate (est-tokens request-messages step-tools)
                                                     :limit context-limit
                                                     :prompt-tokens prompt-tokens}))
-                                  before (est-tokens @!msgs step-tools)
+                                  before (est-tokens request-messages step-tools)
                                   rate-limited? (transport/rate-limited? e)
                                   ;; REMEMBER WHAT THE ENDPOINT REFUSED, so the
                                   ;; NEXT step trims BEFORE it is refused again
@@ -1066,7 +1294,7 @@
                                     (merge {:status (or (:status (ex-data e)) :transport)
                                             :url (:url llm) :model (:model llm)
                                             :attempts attempt :step step
-                                            :estimate (est-tokens @!msgs step-tools)}
+                                            :estimate (est-tokens request-messages step-tools)}
                                            (ex-data e))
                                         e)))))]
                    ;; A STOP IS NOT A RETRY, whichever half saw it: the
@@ -1156,7 +1384,8 @@
                                                             :arguments (json/generate-string (or (:arguments c) {}))}})
                                         tool-calls)})
               (doseq [c tool-calls]
-                (let [;; THE REPETITION GUARD (improvements #15). A step cap is a
+                (let [_ (ensure-message-ids! !msgs !archive-state)
+                      ;; THE REPETITION GUARD (improvements #15). A step cap is a
                       ;; crude proxy for "the model is stuck"; this is the thing
                       ;; itself. Count identical calls (same name, same args) this
                       ;; turn: the 2nd warns, the 3rd is refused rather than run.
@@ -1196,7 +1425,7 @@
                                     " was NOT run. Ask before retrying, or choose another approach.")
                          :error? true}
 
-                        :else (dispatch! {:local local :mcp-conn mcp :attach! attach!
+                        :else (dispatch! {:local all-local :mcp-conn mcp :attach! attach!
                                           :!deferred !deferred :!loaded !loaded
                                           :!pics !pics}
                                          (:name c) (:arguments c)))]

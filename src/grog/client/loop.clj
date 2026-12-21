@@ -108,6 +108,44 @@
 (defn- line! [state text]
   (chat/publish! state {:type :line :text (str text)}))
 
+(def ^:private default-subagent-max-steps
+  "A hard step ceiling for `spawn_agent` even when the main conversation is
+  uncapped.
+
+  `:cli :chat-tool-loop-limit` is nil by default and documented as 'no limit',
+  which is defensible for the turn the user is watching: they can press Stop or
+  steer it. A subagent is different — it is a second model loop with no transcript
+  of its own, blocking the parent while it runs, and in the observed failure it
+  stayed in a read/review loop for 39+ steps without returning an answer. So the
+  child always has a bound; an explicitly lower chat limit still tightens it."
+  20)
+
+(def ^:private subagent-progress-min-ms
+  "Minimum gap between child tool-activity lines shown in the parent transcript.
+  A step can emit several tool calls in a burst; without this the parent would get
+  a flood of lines for one step while the child's own output stays isolated."
+  1500)
+
+(defn- one-line
+  "Collapse whitespace in `text` and clip it to at most `limit` characters, for a
+  compact progress line."
+  [text limit]
+  (let [s (-> (str text) (str/replace #"\s+" " ") str/trim)
+        limit (long limit)]
+    (if (> (count s) limit)
+      (str (subs s 0 (max 1 (dec limit))) "…")
+      s)))
+
+(defn- subagent-max-steps
+  "The step bound a spawned subagent receives. Always positive; an explicit
+  `:cli :chat-tool-loop-limit` can only lower it."
+  []
+  (let [configured (try (config/chat-tool-loop-limit)
+                        (catch Throwable _ nil))]
+    (if (and (number? configured) (pos? (long configured)))
+      (min (long default-subagent-max-steps) (long configured))
+      (long default-subagent-max-steps))))
+
 ;; --- provider resolution -----------------------------------------------------
 
 (defn- provider-key
@@ -494,6 +532,8 @@
         ;; THE CONVERSATION COMES BACK. This atom IS what makes a parked session
         ;; worth parking: the next `run-turn!` replays it.
         !messages (atom (session-store/messages resume-record))
+        !archive-state (atom (or (:archive-state resume-record)
+                                 {:next-message-id 1 :next-archive-id 1 :archives {}}))
         !mcp (atom nil)
         !cancel (atom false)
         !steer (atom [])
@@ -580,6 +620,7 @@
            {:id id :project project
             :snapshot (chat/snapshot state)
             :messages @!messages
+            :archive-state @!archive-state
             :loaded-tools @!loaded-tools
             :turns @!turns
             :last-user @!last-user
@@ -833,31 +874,87 @@
                  overrides))
 
         spawn-agent!
-          ;; a nested loop: isolated message list, NO event fan-out (the parent
-          ;; sees only the answer), the SAME approval gate — a subagent must not
-          ;; be a way to run a shell command the user would have refused.
+          ;; a nested loop: isolated message list, the SAME approval gate — a
+          ;; subagent must not be a way to run a shell command the user would have
+          ;; refused.
+          ;;
+          ;; VISIBLE PROGRESS, NOT A SECOND TRANSCRIPT. Child answers and tool
+          ;; output still do not fan out into the parent's transcript (the parent
+          ;; gets the final answer as the tool result); what DOES appear is
+          ;; `[subagent] started…`, a bounded/step progress line, and
+          ;; `[subagent] finished…`. Without these, the parent blocked inside
+          ;; `spawn_agent` with no event fanned out at all, so a long review looked
+          ;; exactly like a hung window.
+          ;;
+          ;; BOUNDED AND STOPPABLE. A subagent is a second model loop the user
+          ;; cannot see or steer directly, so it has a hard step cap and receives
+          ;; the parent's `:cancel` atom: pressing Stop cuts the child's stream
+          ;; instead of waiting for the child to finish first.
           ;;
           ;; SUBS RUN THE SESSION'S MODEL. This used to pick the SMALL slot (and
           ;; before that, resolve the ACTIVE id against the small transport,
           ;; which 404'd). There is one model now, so a subagent runs the same
           ;; one the session does.
-          (fn [{:keys [prompt sub-cwd]}]
-            (let [res (loop/run-turn! {:llm (merge (session-llm state)
-                                                 (stall-opts {:on-retry nil}))
-                                     :message (str prompt)
-                                     :cwd (or sub-cwd cwd)
-                                     :mcp @!mcp
-                                     ;; same rule as the parent: no cap unless the
-                                     ;; user configured one. The old hard 8 was an
-                                     ;; arbitrary second ceiling — a subagent asked to
-                                     ;; do a real job hit it and returned nothing.
-                                     :max-steps (try (config/chat-tool-loop-limit)
-                                                     (catch Throwable _ nil))
-                                     :system loop/default-system-prompt
-                                     :approve approve!
-                                     :approval :mutating})]
-            (or (not-empty (str/trim (str (:text res))))
-                (str "[subagent finished with status " (:status res) " and no answer]"))))
+          (fn [{:keys [prompt] :as args}]
+            (let [prompt (str prompt)
+                  child-cwd (or (:cwd args) cwd)
+                  child-llm (merge (session-llm state)
+                                   (stall-opts {:on-retry nil}))
+                  child-budget (try (models/context-budget-for (:url child-llm)
+                                                               (:model child-llm))
+                                    (catch Throwable _ nil))
+                  !steps (atom 0)
+                  !last-tool-line-ms (atom 0)
+                  child-on-event
+                  (fn [seg]
+                    (case (:kind seg)
+                      :context
+                      (let [n (swap! !steps inc)
+                            est (:estimate seg)
+                            lim (:limit seg)
+                            pct (when (and (number? est) (number? lim) (pos? (long lim)))
+                                  (long (Math/round (* 100.0 (/ (double est) (double lim))))))]
+                        (when (and (number? est) (number? lim) (pos? (long lim)))
+                          (line! state (str "[subagent] step " n " — prompt ~" (long est)
+                                            " / " (long lim) " tokens"
+                                            (when pct (str " (" pct "%)"))))))
+                      :tool
+                      (let [raw (str (:text seg))
+                            now (System/currentTimeMillis)]
+                        (when (and (not (str/starts-with? raw "  "))
+                                   (seq (str/trim raw))
+                                   (> (- now (long @!last-tool-line-ms))
+                                      (long subagent-progress-min-ms)))
+                          (reset! !last-tool-line-ms now)
+                          (line! state (str "[subagent] tool: " (one-line raw 180)))))
+                      :line
+                      (let [txt (one-line (:text seg) 240)]
+                        (when (seq txt) (line! state (str "[subagent] " txt))))
+                      nil))
+                  child-max-steps (subagent-max-steps)]
+              (line! state (str "[subagent] started — " (one-line prompt 180)))
+              (try
+                (let [res (loop/run-turn! {:llm child-llm
+                                         :message prompt
+                                         :cwd child-cwd
+                                         :mcp @!mcp
+                                         :max-steps child-max-steps
+                                         :max-context-tokens child-budget
+                                         :system loop/default-system-prompt
+                                         :cancel !cancel
+                                         :approve approve!
+                                         :approval :mutating
+                                         :on-event child-on-event})
+                      st (:status res)
+                      steps (long (or (:steps res) @!steps 0))]
+                  (line! state (str "[subagent] finished — " (name (or st :done))
+                                    ", " steps " step(s)"
+                                    (when (= :cancelled st) " (stopped by you)")))
+                  (or (not-empty (str/trim (str (:text res))))
+                      (str "[subagent finished with status " st " and no answer]")))
+                (catch Throwable e
+                  (line! state (str "[subagent] failed — " (.getMessage e)))
+                  (throw e)))))
 
         ;; PROCEDURES live under the ACTIVE PROJECT (`<proj>/procedures/`), and the
         ;; tool exists only when there is a project to read them from — a tool that
@@ -947,6 +1044,47 @@
             :usage    (when-let [u (try (edn/read-string (str (:text seg)))
                                         (catch Throwable _ nil))]
                         (when (map? u) (reset! !turn-usage u)))
+            ;; CONTEXT PRESSURE, ONCE PER REQUEST. The loop emits this right
+            ;; before it POSTs a step, so the status bar can show how FULL the
+            ;; window is: `55K / 128K · 43%`.
+            ;;
+            ;; IT IS NOT A TRANSCRIPT SEGMENT. A segment landing mid-step
+            ;; would split a running answer or thinking block in two (see
+            ;; `line-of`), so it is folded into the session's usage map and
+            ;; published as one `usage` content event: the status bar's number
+            ;; is a property of the SESSION, like the token total it sits beside.
+            ;;
+            ;; STORED IN THE USAGE ATOM because that is the one map the
+            ;; status bar renders AND every session record/snapshot carries —
+            ;; a field of its own would have to be plumbed through the
+            ;; server's snapshots, the shadow state and the record format by
+            ;; hand. The three keys are ABSOLUTE, like the token totals: a
+            ;; replace, never a sum, so a number cannot accumulate.
+            ;;
+            ;; `contextBaselineTokens` is ALWAYS published, even as 0: the
+            ;; renderer merges usage patches, so omitting the key on the first
+            ;; report (or after `/clear`) would leave a stale baseline on screen.
+            ;; Each report advances the baseline to the preceding report, so two
+            ;; consecutive steps show their own current and previous context sizes.
+            :context  (let [limit (:limit seg)
+                            limit (when (and (number? limit) (pos? (long limit)))
+                                    (long limit))
+                            tokens (when limit (long (or (:estimate seg) 0)))]
+                        (when limit
+                          (let [[_ new] (swap-vals! (:usage state)
+                                                    (fn [usage]
+                                                      (assoc usage
+                                                             :context-limit limit
+                                                             :context-tokens tokens
+                                                             :context-baseline-tokens
+                                                             (long (or (:context-tokens usage) 0)))))]
+                            (chat/publish! state
+                                           {:type :content
+                                            :content {:type "usage"
+                                                      :contextTokens tokens
+                                                      :contextLimit limit
+                                                      :contextBaselineTokens
+                                                      (:context-baseline-tokens new)}}))))
             nil))
 
         send-fn
@@ -1022,6 +1160,7 @@
                                        :images turn-images
                                        :cwd cwd
                                        :mcp @!mcp
+                                       :archive-state !archive-state
                                        :history (let [h @!messages]
                                                   ;; ONE system message, always. The loop
                                                   ;; prepends `:system` itself, so replaying
@@ -1296,7 +1435,18 @@
           (reset! !tasks [])
           (reset! !steer [])
           (reset! !cancel false)
-          (swap! (:usage state) assoc :turn-tokens 0 :turn-cost 0.0)
+          (swap! (:usage state) assoc
+                 :turn-tokens 0 :turn-cost 0.0
+                 :context-limit 0 :context-tokens 0 :context-baseline-tokens 0)
+          ;; Publish the context reset as a usage patch, so the status-bar meter
+          ;; does not keep showing the cleared conversation's bars. Session
+          ;; tokens and cost are deliberately NOT included — money already spent
+          ;; is not unspent.
+          (chat/publish! state {:type :content
+                                :content {:type "usage"
+                                          :contextTokens 0
+                                          :contextLimit 0
+                                          :contextBaselineTokens 0}})
           ;; SAY what went, so "cleared" is a checkable claim rather than a hope:
           ;; the failure mode this fixes is a wipe that looked like it worked.
           ;;

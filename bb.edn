@@ -83,6 +83,27 @@
        (.inheritIO pb)
        (.waitFor (.start pb))))) }
 
+  ;; `bb dev:live` — rebuild the renderer first, then use the same source-backed
+  ;; launch as `bb dev`. The Clojure spine and MCP servers are compiled from
+  ;; source at launch, so no jar/release build is needed. A failed renderer
+  ;; build prevents the launch; no installers, version changes, or pruning run.
+  dev:live
+  {:doc "Rebuild the renderer (assets + CLJS + CSS), then launch grog from this dev tree with spine and MCP compiled from source (Windows + Linux). No release packaging."
+   :task
+   (do
+     (let [root (System/getProperty "user.dir")
+           web  (fs/file root "clients" "web")
+           elec (fs/file web "node_modules" "electron" "dist"
+                         (if (fs/windows?) "electron.exe" "electron"))
+           npm  (if (fs/windows?) "npm.cmd" "npm")]
+       (when-not (fs/exists? elec)
+         (println "electron not installed — run:  cd clients/web && npm install")
+         (System/exit 1))
+       (println "dev:live: rebuilding renderer (assets + shadow-cljs release + tailwind)...")
+       (shell {:dir web :out :inherit :err :inherit} npm "run" "build")
+       (println "dev:live: renderer rebuilt; launching spine + MCP servers from source")
+       (shell {:out :inherit :err :inherit} "bb" "dev")))}
+
   ;; doctor runs from the spine jar (java + the jar), NOT from `clojure` - a
   ;; machine that runs grog has a JRE and the jar, and is not expected to have a
   ;; Clojure CLI. The `clojure` path is only a convenience for a dev checkout

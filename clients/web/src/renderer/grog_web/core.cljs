@@ -102,6 +102,28 @@
          (when (:lastMessageCost c) (str " · msg $" (:lastMessageCost c)))
          (when (:sessionCost c) (str " · $" (:sessionCost c))))))
 
+(defn- context-graph
+  "Measurements for the two-bar context widget, or nil when the budget is unknown.
+
+  The current bar is the prompt about to be sent. The baseline bar is the
+  immediately preceding request's context size. Widths are fractions of the
+  known budget, so both bars use the same scale."
+  [c]
+  (let [limit (long (or (:contextLimit c) 0))
+        tokens (long (or (:contextTokens c) 0))
+        baseline (long (or (:contextBaselineTokens c) 0))]
+    (when (pos? limit)
+      (let [pct (fn [n] (if (pos? n)
+                          (max 1 (min 100 (js/Math.round (* 100.0 (/ (double n) limit)))))
+                          0))
+            direction (when (pos? baseline)
+                        (cond (< tokens baseline) :down
+                              (> tokens baseline) :up
+                              :else :same))]
+        {:limit limit :tokens tokens :baseline baseline
+         :current-pct (pct tokens) :baseline-pct (pct baseline)
+         :direction direction}))))
+
 ;; THE TWO SPELLINGS OF USAGE, AND WHY THIS EXISTS. There genuinely are two, and
 ;; they meet in this file:
 ;;
@@ -132,7 +154,19 @@
       (assoc :sessionCost (:session-cost u))
 
       (and (nil? (:lastMessageCost u)) (some? (:turn-cost u)))
-      (assoc :lastMessageCost (:turn-cost u)))))
+      (assoc :lastMessageCost (:turn-cost u))
+
+      ;; the context meter's three numbers, from a session RECORD / snapshot
+      ;; (kebab-case) — the live event path sends them camelCase already.
+      (and (nil? (:contextTokens u)) (some? (:context-tokens u)))
+      (assoc :contextTokens (:context-tokens u))
+
+      (and (nil? (:contextLimit u)) (some? (:context-limit u)))
+      (assoc :contextLimit (:context-limit u))
+
+      (and (nil? (:contextBaselineTokens u))
+           (some? (:context-baseline-tokens u)))
+      (assoc :contextBaselineTokens (:context-baseline-tokens u)))))
 
 ;; --- tok/s: the LIVE counter -------------------------------------------------
 ;;
@@ -2101,9 +2135,13 @@
             (start-rate! sid))
           (if usage?
             (-> db2
-                ;; normalised, so the event path and the snapshot path agree on
-                ;; ONE shape (`normalize-usage`)
-                (assoc-in [:sessions sid :usage] (normalize-usage c))
+                ;; Usage events are patches, not replacement snapshots: the
+                ;; client publishes a context-only update before a request, and
+                ;; a token/cost update later in the turn. Merge each normalised
+                ;; patch into the session's existing usage so one kind of meter
+                ;; cannot erase another.
+                (update-in [:sessions sid :usage]
+                           (fn [usage] (merge usage (normalize-usage c))))
                 ;; a tick per update, so the status bar can flash (its span is
                 ;; keyed on this — a changed key remounts it and replays the CSS)
                 (update-in [:sessions sid :usage-tick] (fnil inc 0)))
@@ -4013,6 +4051,34 @@
                               "it when the turn ends")
                          "session tokens · cost")}
          (usage-text (:usage sess) est)])
+
+      ;; TWO BARS, ONE SCALE: the prompt about to be POSTed now, and the context
+      ;; size of the immediately preceding request. BOTH bars are the status
+      ;; bar's own text colour — the current one (top) at full strength, the
+      ;; previous one (bottom) at half strength. Neither is red or green any
+      ;; more: a change in SIZE is direction, not a budget state — the width
+      ;; already says how full the window is, and colouring 60% -> 70% as "bad"
+      ;; called a healthy prompt red. Exact values and the direction are in the
+      ;; tooltip, so the tiny graph needs no row of numbers.
+      (when-let [{:keys [limit tokens baseline current-pct baseline-pct direction]}
+                 (context-graph (:usage sess))]
+        [:div {:class "shrink-0 w-16"
+               :title (str "context window — now ~" tokens " tokens ("
+                           current-pct "% of " limit "); previous step ~"
+                           baseline " tokens (" baseline-pct "%). "
+                           (case direction
+                             :up "increased since the previous step"
+                             :down "decreased since the previous step"
+                             :same "unchanged since the previous step"
+                             "no previous-step baseline yet"))}
+         ;; the track's own dark slate is unchanged, so a bar with no width
+         ;; (0%) still reads as an empty slot rather than as a missing widget
+         [:div {:class "h-1 w-full rounded bg-slate-800 overflow-hidden"}
+          [:div {:class "h-full w-full rounded bg-slate-400"
+                 :style {:width (str current-pct "%")}}]]
+         [:div {:class "h-1 w-full rounded bg-slate-800 overflow-hidden mt-0.5"}
+          [:div {:class "h-full w-full rounded bg-slate-400 opacity-50"
+                 :style {:width (str baseline-pct "%")}}]]])
 
       ;; THE LIVE RATE — only while the model is actually generating, because a
       ;; rate left up afterwards is a stale number pretending to describe

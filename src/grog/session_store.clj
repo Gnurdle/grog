@@ -240,7 +240,7 @@
   "Build a session RECORD from the live parts. `snapshot` is the session's
   observability map (`grog.chat/snapshot`), the rest is what only the adapter
   knows."
-  [{:keys [id project snapshot messages loaded-tools turns last-user last-assistant
+  [{:keys [id project snapshot messages archive-state loaded-tools turns last-user last-assistant
            status pending created-at]}]
   (let [[msgs elided?] (shrink-messages (vec (or messages [])))
         ;; derived fallbacks: see `last-of`
@@ -274,6 +274,9 @@
      :chat-id (:chat-id snapshot)
      ;; the expensive half: the conversation as the loop replays it
      :messages msgs
+     ;; Originals are kept separately from the active, size-guarded messages so
+     ;; explicit archive compaction never makes a retrievable range unrecoverable.
+     :archive-state archive-state
      :loaded-tools (vec (or loaded-tools []))}))
 
 (defn blank?

@@ -45,7 +45,8 @@
             [clojure.string :as str]
             [grog.agent.context :as ctx]
             [grog.agent.dsml :as dsml]
-            [grog.agent.json-tool :as json-tool])
+            [grog.agent.json-tool :as json-tool]
+            [grog.context-debug :as context-debug])
   (:import (java.io BufferedReader IOException InputStreamReader InputStream)))
 
 (def ^:private sse-prefix "data:")
@@ -362,6 +363,10 @@
   `:post` overrides the HTTP call (a fixture transport for tests/evals: hand it
   a canned SSE stream and the whole loop can run with no network).
 
+  `:project-dir` is the project whose `context-debug/` directory receives a
+  dump when `GROG_CONTEXT_DEBUG` is enabled. The dump is the exact JSON body
+  sent to the provider, after compaction and tool schemas are included.
+
   `:socket-timeout-ms` (default 300s) is the READ timeout — how long a silent
   provider is tolerated before the attempt is abandoned. `:stream-retries`
   (default 2) is how many times an attempt that received NOTHING is re-sent.
@@ -381,7 +386,7 @@
   the cancellation section above `pump-sse!` for why this needs BOTH a per-line
   check and a watchdog thread."
   [{:keys [url key model messages tools temperature max-tokens
-           on-delta on-reasoning post stream-usage?
+           on-delta on-reasoning post stream-usage? project-dir
            socket-timeout-ms stream-retries on-retry cancel rate-limit-retries]
     :or {stream-usage? true
          socket-timeout-ms default-socket-timeout-ms
@@ -414,7 +419,7 @@
                       {:model model :url (str url) :fragment frag
                        :reason :url-fragment}))))
   (let [endpoint (str (str/replace (str url) #"/+$" "") "/chat/completions")
-        body (cond-> {:model model :messages messages :stream true}
+        body (cond-> {:model model :messages (mapv ctx/wire-message messages) :stream true}
                (seq tools) (assoc :tools tools)
                temperature (assoc :temperature temperature)
                max-tokens (assoc :max-tokens max-tokens)
@@ -467,11 +472,13 @@
                         :started? (some? @!first-frame-ms)
                         :elapsed-ms (- (System/currentTimeMillis) t0)})]
             (try
-              (let [resp ((or post http/post)
+              (let [json-body (json/generate-string body)
+                    _ (context-debug/maybe-dump! project-dir json-body)
+                    resp ((or post http/post)
                           endpoint
                           {:headers (cond-> {"Content-Type" "application/json"}
                                       (seq key) (assoc "Authorization" (str "Bearer " key)))
-                           :body (json/generate-string body)
+                           :body json-body
                            :as :stream
                            :throw-exceptions false
                            :connection-timeout 15000

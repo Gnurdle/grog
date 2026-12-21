@@ -30,6 +30,16 @@ clojure -M -m grog.agent.main --prompt "…" --no-mcp
 Flags: `--prompt` (required) · `--url` `--model` `--key` · `--cwd` ·
 `--max-steps` · `--no-mcp` · `--quiet` · `--system FILE`.
 
+## Context request dumps
+
+Set `GROG_CONTEXT_DEBUG=1` to write every actual model request to
+`<project>/context-debug/context-0001.json`, `context-0002.json`, and so on.
+The files contain the exact JSON body sent to the provider, including compacted
+messages and tool schemas, but not HTTP headers or API keys. Only the newest
+100 files are kept; older dumps are deleted as new ones are written. Values
+`true`, `yes`, and `on` also enable the flag case-insensitively. The dumps can
+contain sensitive conversation and tool output, so enable them deliberately.
+
 ## Files
 
 | File | What |

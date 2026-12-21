@@ -102,6 +102,207 @@
                                 {:max-chars 100})]
             (not (str/includes? (pr-str d) "base64")))))
 
+(let [msgs (vec (concat [{:role "system" :content "SYSTEM PROMPT"}
+                         {:role "user" :content "EARLIER TASK"}
+                         {:role "user" :content "ORIGINAL ENHANCEMENT: show compaction status"}
+                         {:role "assistant" :content "earlier answer"}
+                         {:role "user" :content "CURRENT REQUEST: show compaction status"}]
+                        (map (fn [i]
+                               {:role "tool"
+                                :content (apply str (repeat 1000 (str "x" i)))})
+                             (range 20))))
+      compacted (ctx/compact msgs 1000)
+      distilled (ctx/distill msgs {})]
+  (check! "compaction keeps the ORIGINAL enhancement request"
+          (some #(str/includes? (str (:content %)) "ORIGINAL ENHANCEMENT") compacted))
+  (check! "distillation keeps the ORIGINAL enhancement request"
+          (some #(str/includes? (str (:content %)) "ORIGINAL ENHANCEMENT") distilled))
+  (check! "compaction keeps the CURRENT request when an earlier task is present"
+          (some #(str/includes? (str (:content %)) "CURRENT REQUEST") compacted))
+  (check! "distillation keeps the CURRENT request when an earlier task is present"
+          (some #(str/includes? (str (:content %)) "CURRENT REQUEST") distilled)))
+
+(let [legacy-marker {:role "user"
+                     :content (str "[61 earlier message(s) were elided to fit the context budget. "
+                                   "Re-read a file or re-run a command if you need that detail again.]")}
+      tagged-marker {:role "user"
+                     :grog/marker :elision
+                     :grog/elided-count 40
+                     :content (str "[40 earlier message(s) were elided to fit the context budget. "
+                                   "Re-read a file or re-run a command if you need that detail again.]")}
+      msgs (vec (concat [{:role "system" :content "SYSTEM PROMPT"}
+                         {:role "user" :content "INITIAL TASK"}
+                         legacy-marker
+                         {:role "user" :content "ORIGINAL ENHANCEMENT"}
+                         tagged-marker
+                         {:role "assistant" :content "earlier work"}]
+                        (map (fn [i]
+                               {:role "tool"
+                                :content (apply str (repeat 1000 (str "x" i)))})
+                             (range 20))
+                        [{:role "user" :content "CURRENT REQUEST"}]))
+      compacted (ctx/compact msgs 1000)
+      distilled (ctx/distill msgs {})
+      marker? #(str/includes? (str (:content %)) "earlier message(s) were elided")]
+  (check! "compaction keeps every real request and coalesces old markers"
+          (and (some #(= "INITIAL TASK" (:content %)) compacted)
+               (some #(= "ORIGINAL ENHANCEMENT" (:content %)) compacted)
+               (some #(= "CURRENT REQUEST" (:content %)) compacted)
+               (= 1 (count (filter marker? compacted)))))
+  (check! "distillation keeps every real request and coalesces old markers"
+          (and (some #(= "INITIAL TASK" (:content %)) distilled)
+               (some #(= "ORIGINAL ENHANCEMENT" (:content %)) distilled)
+               (some #(= "CURRENT REQUEST" (:content %)) distilled)
+               (= 1 (count (filter marker? distilled)))))
+  (check! "a coalesced marker retains both legacy and tagged counts"
+          (let [m (first (filter marker? compacted))]
+            (and (= :elision (:grog/marker m))
+                 (> (long (:grog/elided-count m)) 101)))))
+
+(let [duplicate "SAME ENHANCEMENT REQUEST"
+      filler (mapcat (fn [i]
+                       [{:role "assistant" :content nil
+                         :tool_calls [{:id (str "c" i) :type "function"
+                                       :function {:name "shell" :arguments "{}"}}]}
+                        {:role "tool" :tool_call_id (str "c" i)
+                         :content (apply str (repeat 1000 (str "y" i)))}])
+                     (range 8))
+      msgs (vec (concat [{:role "system" :content "SYSTEM PROMPT"}
+                         {:role "user" :content (str duplicate "\n")}
+                         {:role "user" :content duplicate}
+                         {:role "assistant"
+                          :content "PLAN: preserve this working plan across compaction"
+                          :tool_calls [{:id "plan-call" :type "function"
+                                        :function {:name "shell" :arguments "{}"}}]}
+                         {:role "tool" :tool_call_id "plan-call"
+                          :content (apply str (repeat 2000 "z"))}]
+                        filler
+                        [{:role "user" :content "CURRENT REQUEST"}]))
+      compacted (ctx/compact msgs 1000)
+      distilled (ctx/distill msgs {})
+      duplicate-count (fn [messages]
+                        (count (filter #(and (= "user" (:role %))
+                                             (= duplicate (:content %)))
+                                       messages)))
+      progress? (fn [m]
+                  (and (= "assistant" (:role m))
+                       (str/includes? (str (:content m))
+                                      "preserve this working plan")))]
+  (check! "identical protected user prompts are deduplicated"
+          (and (= 1 (duplicate-count compacted))
+               (= 1 (duplicate-count distilled))))
+  (check! "recent assistant progress survives compaction without tool_calls"
+          (let [p (first (filter progress? compacted))]
+            (and (some? p)
+                 (empty? (:tool_calls p)))))
+  (check! "recent assistant progress survives distillation"
+          (some? (first (filter progress? distilled)))))
+
+(let [filler (mapcat (fn [i]
+                       [{:role "assistant" :content nil
+                         :tool_calls [{:id (str "f" i) :type "function"
+                                       :function {:name "shell" :arguments "{}"}}]}
+                        {:role "tool" :tool_call_id (str "f" i)
+                         :content (apply str (repeat 1000 (str "f" i)))}])
+                     (range 4))
+      msgs (vec (concat [{:role "system" :content "SYSTEM PROMPT"}
+                         {:role "user" :content "TASK"}]
+                        filler
+                        [{:role "assistant" :content nil
+                          :tool_calls [{:id "call-a" :type "function"
+                                        :function {:name "shell" :arguments "{}"}}]}
+                         {:role "tool" :tool_call_id "call-a"
+                          :content "RECENT RESULT A"}
+                         {:role "assistant" :content nil
+                          :tool_calls [{:id "call-b" :type "function"
+                                        :function {:name "shell" :arguments "{}"}}]}
+                         {:role "tool" :tool_call_id "call-b"
+                          :content "RECENT RESULT B"}]))
+      compacted (ctx/compact msgs 500)]
+  (check! "multiple recent tool results stay intact"
+          (and (some #(= "RECENT RESULT A" (:content %)) compacted)
+               (some #(= "RECENT RESULT B" (:content %)) compacted)))
+  (check! "recent tool results are not replaced by re-run markers"
+          (not (some #(str/includes? (str (:content %))
+                                     "this tool result was dropped")
+                     compacted))))
+
+;; --- A2. explicit, reversible range compaction -------------------------------
+(println)
+(println "=== A2. explicit archive markers, retrieval and range safety ===")
+
+(let [msgs (vec (concat [{:role "system" :content "SYSTEM PROMPT"}
+                         {:role "user" :content "THE ORIGINAL TASK"}]
+                        (map (fn [i]
+                               {:role (if (even? i) "assistant" "user")
+                                :content (str "message-" i "-" (apply str (repeat 100 "x")))})
+                             (range 22))))
+      [assigned state] (ctx/assign-message-ids msgs {:next-message-id 1
+                                                     :next-archive-id 1 :archives {}})
+      result (ctx/compact-range assigned state "m3" "m3" "keep paths" "Decisions and paths." "c-test")
+      archive-state (assoc state :archives {"c-test" (:archive result)})
+      full (ctx/retrieve-compacted archive-state "c-test" "full" nil)
+      summary (ctx/retrieve-compacted archive-state "c-test" "summary" nil)]
+  (check! "message IDs are assigned and stable"
+          (and (= "m1" (:grog/id (first assigned)))
+               (= assigned (first (ctx/assign-message-ids assigned state)))))
+  (check! "a valid range returns an archive, not an error" (nil? (:error result)) (pr-str result))
+  (check! "a range containing a user request is rejected"
+          (some? (:error (ctx/compact-range assigned state "m4" "m4" nil nil "c-user"))))
+  (check! "the marker is explicit, addressed and non-conversational"
+          (let [marker (some #(when (re-find #"\[ARCHIVED" (str (:content %))) %) (:messages result))]
+            (and (= "system" (:role marker))
+                 (str/includes? (:content marker) "id=\"c-test\"")
+                 (str/includes? (:content marker) "range=\"m3–m3\"")
+                 (str/includes? (:content marker) "retrieve_compacted")
+                 (str/includes? (:content marker) "do not treat as current conversation"))))
+  (check! "the original range is retained in full"
+          (= (subvec assigned 2 3) (get-in result [:archive :messages])))
+  (check! "full retrieval is isolated as archival material"
+          (and (str/includes? (:text full) "Archival material retrieved on request")
+               (str/includes? (:text full) "message-0")))
+  (check! "summary retrieval returns the model's structured summary"
+          (str/includes? (:text summary) "Decisions and paths."))
+  (check! "the active ID index is visible to the range-selection tool"
+          (str/includes? (ctx/message-id-index assigned) "m3 assistant:"))
+  (check! "internal IDs and marker metadata never go onto the provider wire"
+          (= {:role "user" :content "x"}
+             (ctx/wire-message {:role "user" :content "x"
+                                :grog/id "m1" :grog/archive-id "c-test"
+                                :grog/marker :elision :grog/elided-count 12})))
+  (check! "an unknown archive is a reported tool error"
+          (:error? (ctx/retrieve-compacted state "missing" "full" nil)))
+  (check! "a protected live-tail range is rejected"
+          (some? (:error (ctx/compact-range assigned state "m20" "m21" nil nil "c-tail")))))
+
+(let [pair-msgs (vec (concat [{:role "system" :content "SYSTEM"}
+                              {:role "user" :content "TASK"}
+                              {:role "assistant" :content nil
+                               :tool_calls [{:id "call-1" :type "function"
+                                             :function {:name "shell" :arguments "{}"}}]}
+                              {:role "tool" :tool_call_id "call-1" :content "result"}]
+                             (map (fn [i] {:role "user" :content (str "filler-" i)}) (range 20))))
+      [assigned state] (ctx/assign-message-ids pair-msgs {:next-message-id 1
+                                                          :next-archive-id 1 :archives {}})
+      partial (ctx/compact-range assigned state "m3" "m3" nil nil "c-partial")
+      backward (ctx/compact-range assigned state "m4" "m4" nil nil "c-backward")
+      whole (ctx/compact-range assigned state "m3" "m4" nil nil "c-whole")]
+  (check! "a tool-call boundary auto-expands forward to include its results"
+          (and (nil? (:error partial))
+               (:adjusted? partial)
+               (= "m3" (get-in partial [:archive :start-id]))
+               (= "m4" (get-in partial [:archive :end-id]))
+               (= 2 (count (get-in partial [:archive :messages])))))
+  (check! "a tool-result boundary auto-expands backward to include its call"
+          (and (nil? (:error backward))
+               (:adjusted? backward)
+               (= "m3" (get-in backward [:archive :start-id]))
+               (= "m4" (get-in backward [:archive :end-id]))
+               (= 2 (count (get-in backward [:archive :messages])))))
+  (check! "a whole call/result range archives without adjustment"
+          (and (nil? (:error whole))
+               (false? (:adjusted? whole)))))
+
 ;; --- B. reading the provider's refusal ---------------------------------------
 (println)
 (println "=== B. what the provider says, and the ceiling it names ===")
@@ -409,6 +610,261 @@
           (= 1 @!attempts) (str @!attempts " attempt(s)"))
   (check! "…and it is NOT labelled an overflow" (nil? (:overflow? (ex-data e)))
           (pr-str (select-keys (ex-data e) [:status :overflow?]))))
+
+;; --- F. the model drives archive compaction and retrieval ---------------------
+(println)
+(println "=== F. scripted compact_range -> retrieve_compacted -> answer ===")
+
+(defn- archive-tool-chunk [idx id name args]
+  {:choices [{:delta {:tool_calls [{:index idx :id id
+                                    :function {:name name :arguments args}}]}}]})
+
+(def archive-script
+  [(sse [(archive-tool-chunk
+          0 "archive-call-1" "compact_range"
+          "{\"start_id\":\"m3\",\"end_id\":\"m3\",\"summary\":\"Decisions and paths.\"}")])
+   (sse [(archive-tool-chunk
+          0 "archive-call-2" "retrieve_compacted"
+          "{\"id\":\"c-1\",\"mode\":\"full\"}")])
+   (sse [(delta {:content "done"})])])
+
+(let [!n (atom 0)
+      !bodies (atom [])
+      !state (atom {:next-message-id 1 :next-archive-id 1 :archives {}})
+      post (fn [_url opts]
+             (let [i @!n]
+               (swap! !n inc)
+               (swap! !bodies conj (json/parse-string (:body opts) false))
+               {:status 200 :body (nth archive-script (min i (dec (count archive-script))) )}))]
+  (let [history (vec (concat [{:role "user" :content "THE ORIGINAL TASK"}]
+                             (map-indexed (fn [i _]
+                                            {:role (if (even? i) "assistant" "user")
+                                             :content (str "history-" i)})
+                                          (range 20))))
+        res (loop/run-turn! {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+                             :message "archive this" :cwd tmp :system "test"
+                             :history history :archive-state !state})]
+    (check! "the scripted archive turn finishes" (= :done (:status res)) (pr-str (:status res)))
+    (check! "both archive tools are advertised"
+            (let [names (map #(get-in % ["function" "name"]) (get (first @!bodies) "tools"))]
+              (and (some #{"compact_range"} names) (some #{"retrieve_compacted"} names))))
+    (check! "the compact_range schema is static and points to the live context note"
+            (let [desc (some #(when (= "compact_range" (get-in % ["function" "name"]))
+                                (get-in % ["function" "description"]))
+                             (get (first @!bodies) "tools"))]
+              (and (str/includes? (str desc) "Use this proactively")
+                   (str/includes? (str desc) "live context note")
+                   (not (str/includes? (str desc) "Current active context"))
+                   (not (str/includes? (str desc) "Current message IDs (role:")))))
+    (check! "unknown pressure omits the live context note"
+            (not-any? #(and (= "system" (get % "role"))
+                            (str/includes? (str (get % "content"))
+                                           "LIVE CONTEXT NOTE"))
+                      (get (first @!bodies) "messages")))
+    (check! "the archive tools keep their static usage guidance"
+            (let [tools (get (first @!bodies) "tools")
+                  description (fn [name]
+                                (some #(when (= name (get-in % ["function" "name"]))
+                                         (get-in % ["function" "description"]))
+                                      tools))]
+              (and (str/includes? (str (description "compact_range")) "Use this proactively")
+                   (str/includes? (str (description "retrieve_compacted"))
+                                  "when you need detail"))))
+    (check! "consecutive requests keep identical system+tools prefixes"
+            (let [a (first @!bodies)
+                  b (second @!bodies)
+                  sys (fn [body]
+                        (first (filter #(= "system" (get % "role"))
+                                       (get body "messages"))))]
+              (and (= (get a "tools") (get b "tools"))
+                   (= (sys a) (sys b))
+                   (not= (last (get a "messages")) (last (get b "messages"))))))
+    (check! "the next request contains an explicit archived marker"
+            (some #(and (= "system" (get % "role"))
+                        (str/includes? (str (get % "content")) "[ARCHIVED"))
+                  (get (second @!bodies) "messages")))
+    (check! "retrieval arrives as an archival tool result"
+            (some #(and (= "tool" (get % "role"))
+                        (str/includes? (str (get % "content"))
+                                       "Archival material retrieved on request"))
+                  (get (nth @!bodies 2) "messages")))
+    (check! "the archive state retains the original messages"
+            (and (= 1 (count (get-in @!state [:archives])))
+                 (some #(str/includes? (str (:content %)) "history-0")
+                       (get-in @!state [:archives "c-1" :messages]))))
+    (check! "grog-only metadata is absent from every wire message"
+            (not (some #(or (contains? % "grog/id")
+                            (contains? % "grog/archive-id")
+                            (contains? % "grog/marker")
+                            (contains? % "grog/elided-count"))
+                       (mapcat #(get % "messages") @!bodies))))))
+
+;; --- G. archive schema is rebuilt from the compacted request ----------------
+(println)
+(println "=== G. compacted request schema reflects final context ===")
+
+(let [history (vec (concat [{:role "user" :content "ORIGINAL TASK"}]
+                           (map (fn [i]
+                                  {:role "assistant"
+                                   :content (apply str (repeat 2000 (str "z" i)))})
+                                (range 30))))
+      pre-count (+ (count history) 2)
+      !bodies (atom [])
+      post (fn [_url opts]
+             (swap! !bodies conj (json/parse-string (:body opts) false))
+             {:status 200 :body (sse [(delta {:content "done"})])})
+      res (loop/run-turn! {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+                           :message "CURRENT REQUEST" :cwd tmp :system "test"
+                           :max-context-tokens 500 :history history})
+      body (first @!bodies)
+      raw-sent (get body "messages")
+      sent (butlast raw-sent)
+      note (str (get (last raw-sent) "content"))
+      description (some (fn [t]
+                          (when (= "compact_range" (get-in t ["function" "name"]))
+                            (get-in t ["function" "description"])))
+                        (get body "tools"))
+      expected (str "Current active context: " (count sent) " message(s)")
+      stale (str "Current active context: " pre-count " message(s)")]
+  (check! "the proactive trim actually shrank the wire request"
+          (< (long (count sent)) (long pre-count))
+          (str pre-count " → " (count sent)))
+  (check! "the compacted live context note carries final pressure"
+          (and (str/includes? note expected)
+               (not (str/includes? note stale))))
+  (check! "the compact_range schema stays static"
+          (not (str/includes? (str description) "Current active context")))
+  (check! "the compacted live context note has no unassigned message IDs"
+          (not (str/includes? note "unassigned")))
+  (check! "the compacted turn still finishes"
+          (= :done (:status res)) (pr-str (:status res))))
+
+(let [history (vec (concat [{:role "user" :content "ORIGINAL TASK"}]
+                           (map (fn [i]
+                                  {:role "assistant"
+                                   :content (apply str (repeat 2000 (str "r" i)))})
+                                (range 30))))
+      !bodies (atom [])
+      !attempts (atom 0)
+      post (fn [_url opts]
+             (let [i @!attempts]
+               (swap! !attempts inc)
+               (swap! !bodies conj (json/parse-string (:body opts) false))
+               (if (zero? i)
+                 {:status 400
+                  :body (java.io.ByteArrayInputStream.
+                         (.getBytes (json/generate-string
+                                     {:error {:message "request exceeds the context window (100)"}})
+                                    "UTF-8"))}
+                 {:status 200 :body (sse [(delta {:content "ok"})])})))
+      res (loop/run-turn! {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+                           :message "RECOVER THIS REQUEST" :cwd tmp :system "test"
+                           :history history})
+      first-body (first @!bodies)
+      second-body (second @!bodies)
+      note? (fn [m] (and (= "system" (get m "role"))
+                         (str/includes? (str (get m "content")) "LIVE CONTEXT NOTE")))
+      active (fn [body] (vec (remove note? (get body "messages"))))
+      note (fn [body] (some #(when (note? %) (str (get % "content")))
+                            (get body "messages")))
+      second-note (note second-body)
+      first-count (count (active first-body))
+      second-count (count (active second-body))]
+  (check! "overflow recovery resent the request after distilling"
+          (and (= :done (:status res)) (= 2 (count @!bodies)))
+          (str (:status res) " attempts=" (count @!bodies)))
+  (check! "the recovered request is smaller and any live note is fresh"
+          (and (< (long second-count) (long first-count))
+               (or (nil? second-note)
+                   (and (str/includes? second-note
+                                       (str "Current active context: " second-count " message(s)"))
+                        (not (str/includes? second-note
+                                            (str "Current active context: " first-count " message(s)")))))))
+  (check! "the recovered live note has no unassigned message IDs"
+          (or (nil? second-note)
+              (not (str/includes? second-note "unassigned")))))
+
+;; --- high pressure turns the live note into an explicit action request --------
+(println)
+(println "=== high context pressure requests model-driven compaction ===")
+(let [history (vec (concat [{:role "user" :content "ORIGINAL TASK"}]
+                           (map (fn [i]
+                                  {:role "assistant"
+                                   :content (apply str (repeat 1000 (str "p" i)))})
+                                (range 10))))
+      !bodies (atom [])
+      post (fn [_url opts]
+             (swap! !bodies conj (json/parse-string (:body opts) false))
+             {:status 200 :body (sse [(delta {:content "ok"})])})
+      res (loop/run-turn! {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+                           :message "CURRENT REQUEST" :cwd tmp :system "test"
+                           :max-context-tokens 8000 :history history})
+      sent (get (first @!bodies) "messages")
+      active (butlast sent)
+      note (str (get (last sent) "content"))]
+  (check! "high pressure turns the live note into an action request"
+          (and (= :done (:status res))
+               (not-any? #(str/includes? (str (get % "content"))
+                                         "earlier message(s) were elided")
+                         active)
+               (str/includes? note "ACTION REQUESTED")
+               (str/includes? note "Call compact_range now")
+               (str/includes? note "do not mention, acknowledge")
+               (str/includes? note "Current message IDs (role: excerpt):"))))
+
+(let [action? (ns-resolve 'grog.agent.loop 'archive-action-requested?)
+      !prompted? (atom false)]
+  (check! "the compaction action request uses 85% rising-edge hysteresis"
+          (and (some? action?)
+               (true? (action? !prompted? {:pct 86}))
+               (false? (action? !prompted? {:pct 90}))
+               (false? (action? !prompted? {:pct 65}))
+               (false? (action? !prompted? {:pct 59}))
+               (true? (action? !prompted? {:pct 86})))))
+
+;; --- the CONTEXT PRESSURE signal: once per request, before the POST -----------
+;;
+;; The status bar shows how full the window is (`🧠 55K/128K · 43%`), and it is
+;; fed by this segment: emitted once per step, right BEFORE the request is sent,
+;; with the prompt about to go out and the budget it must fit. Two things are
+;; checked: it fires for a KNOWN budget, and it stays SILENT when the window is
+;; unknown — a `0%` on the status bar would be a made-up number.
+(println)
+(println "=== the :context segment (once per request, before the POST) ===")
+(let [!segs (atom [])
+      !post (atom 0)
+      post (fn [_url _opts]
+             (swap! !post inc)
+             {:status 200 :body (sse [(delta {:content "ok"})])})
+      turn (fn [budget]
+             (reset! !segs [])
+             (let [res (loop/run-turn!
+                        {:llm {:url "http://fixture/v1" :model "fixture" :post post}
+                         :message "hello" :cwd tmp :system "test"
+                         :max-context-tokens budget
+                         :on-event (fn [seg] (swap! !segs conj seg))})
+                   cs (filter #(= :context (:kind %)) @!segs)]
+               [res cs]))
+      [res1 cs1] (turn 100000)
+      [res2 cs2] (turn nil)
+      c1 (first cs1)]
+  (check! "a turn with a KNOWN budget emits exactly ONE :context segment"
+          (and (= 1 (count cs1)) (= :done (:status res1)))
+          (str (count cs1) " segment(s), status " (:status res1)))
+  (check! "…carrying the budget and the estimate the prompt must fit"
+          (and (= 100000 (:limit c1))
+               (pos? (long (or (:estimate c1) 0)))
+               (<= (long (:estimate c1)) 100000))
+          (pr-str c1))
+  ;; THE SEGMENT IS NOT A TRANSCRIPT LINE. A `:tool`/`:line` would be painted
+  ;; mid-answer and split it in two — it belongs to the status bar.
+  (check! "…and is NOT emitted as a :tool/:line transcript segment"
+          (not-any? #(and (= :context (:kind %))
+                          (contains? #{:tool :line} (:kind %)))
+                    @!segs))
+  (check! "an UNKNOWN budget emits NO :context segment (no invented 0%)"
+          (and (empty? cs2) (= :done (:status res2)))
+          (str (count cs2) " segment(s) with a nil budget")))
 
 (println)
 (if (zero? @failures)

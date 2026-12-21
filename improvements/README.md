@@ -498,11 +498,12 @@ by overflowing context with no recovery."* It was true, and it was three defects
 **What it does now.**
 
 - **The budget is DERIVED** (`grog.models/context-budget`): the endpoint's window,
-  minus room to answer. The window comes from the cache → `/models` → `/props`,
-  and the cache is keyed **(url, MODEL)** — a catalogue endpoint serves hundreds of
-  models with different windows over one url, and a url-keyed cache answers for the
-  wrong model the moment you switch. Learned windows persist in
-  `context-windows.edn`.
+  minus room to answer. The window comes from the process-local cache → `/models`
+  → `/props`, and the cache is keyed **(url, MODEL)** — a catalogue endpoint serves
+  hundreds of models with different windows over one url, and a url-keyed cache
+  answers for the wrong model the moment you switch. The cache is never written
+  to disk: an endpoint's window can change across restarts, so each fresh process
+  probes again.
 - **UNKNOWN means NO GUESS**: nil budget, no proactive trim, send the conversation
   intact. There is no default constant left to be wrong.
 - **A real refusal is EVIDENCE, not a failure.** `grog.agent.context/parse-overflow`

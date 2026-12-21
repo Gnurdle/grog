@@ -113,6 +113,30 @@
                   (when-not ok (str "   expected " (pr-str expected)
                                     ", got " (pr-str actual)))))))
 
+(defn- context-title
+  "The two-bar context widget's tooltip, or nil when the widget did not render."
+  [html]
+  (second (re-find #"title=\"(context window[^\"]*)\"" html)))
+
+(defn- bar-tag?
+  "True when `html` has a div carrying `cls` AND the given inline width, e.g.
+  `(bar-tag? html \"bg-slate-400\" \"81%\")` — the current bar — or
+  `(bar-tag? html \"bg-slate-400\" \"81%\" :dim)` — the previous-step bar,
+  which is the same colour at half opacity. Order of `class`/`style` is not
+  assumed: it inspects each rendered tag rather than one regex over the page.
+
+  The two bars now share a colour (both are the status-bar text colour), so the
+  two roles have to be told apart by the thing that ACTUALLY differs between
+  them: the `opacity-50` class on the previous-step bar."
+  [html cls width & [role]]
+  (let [dim? (= :dim role)]
+    (boolean
+     (some (fn [tag]
+             (and (str/includes? tag cls)
+                  (str/includes? tag (str "width:" width))
+                  (= dim? (str/includes? tag "opacity-50"))))
+           (re-seq #"<div[^>]*>" html)))))
+
 (defn- sub        [] @(rf/subscribe [:db]))
 (defn- needed?    [] @(rf/subscribe [:bootstrap-needed?]))
 (defn- leavable?  [] @(rf/subscribe [:bootstrap-leavable?]))
@@ -782,6 +806,117 @@
                (check! "the usage report reaches the session the status bar renders"
                        4321 (long (:sessionTokens (get-in (sub) [:sessions "s#1" :usage]))))))
 
+      ;; AN UNKNOWN BUDGET RENDERS NOTHING rather than `0%`: no context usage
+      ;; event has arrived, so there is no budget to divide by and no made-up
+      ;; percentage on the status bar.
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/status-bar])]
+                 (check! "an unknown context budget renders no context widget"
+                         nil (context-title html))
+                 (check! "…and no old numeric 🧠 meter"
+                         false (boolean (re-find #"🧠" html))))))
+
+      ;; CONTEXT PRESSURE — TWO BARS ON ONE SCALE. The spine emits `:context`
+      ;; once per request, right before it POSTs (`:context` in the agent loop):
+      ;; the prompt about to be sent and the budget it must fit. The client
+      ;; publishes only the context fields as a `usage` content event. That
+      ;; patch must reach the session's usage WITHOUT erasing the token and cost
+      ;; meters that arrived earlier.
+      ;;
+      ;; The current bar is the prompt about to be sent; the baseline bar is the
+      ;; immediately preceding request's context size. On a first report there
+      ;; is no baseline, so the baseline bar is empty. BOTH bars are the status
+      ;; bar's text colour: the current one at full strength, the previous one
+      ;; at half opacity — no red/green direction colouring any more.
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:ev {:sessionId "s#1" :type "content"
+                      :content {:type "usage"
+                                :contextTokens 104000 :contextLimit 128000
+                                :contextBaselineTokens 0}}])
+               (tick)))
+      (.then (fn [_]
+               (let [u (get-in (sub) [:sessions "s#1" :usage])
+                     html (rdom-server/render-to-string [core/status-bar])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the context pressure reaches the session's usage"
+                         [104000 128000 0]
+                         [(long (:contextTokens u)) (long (:contextLimit u))
+                          (long (:contextBaselineTokens u))])
+                 (check! "a context-only update preserves the session token total"
+                         4321 (long (:sessionTokens u)))
+                 (check! "…and preserves the session cost"
+                         "0.0123" (:sessionCost u))
+                 (check! "the current (top) bar carries the status colour at full strength"
+                         true (bar-tag? html "bg-slate-400" "81%"))
+                 (check! "…and is NOT coloured for direction (the emerald dot is elsewhere)"
+                         true (and (not (bar-tag? html "bg-rose-400" "81%"))
+                                   (not (bar-tag? html "bg-emerald-400" "81%"))))
+                 (check! "…and the baseline bar is empty, in the same colour at half strength"
+                         true (bar-tag? html "bg-slate-400" "0%" :dim))
+                 (check! "…and the tooltip names the exact values and no-baseline state"
+                         "context window — now ~104000 tokens (81% of 128000); previous step ~0 tokens (0%). no previous-step baseline yet"
+                         (context-title html))
+                 (check! "…and keeps the token and cost meters visible"
+                         true (boolean (re-find #"5\.5K tok~ · \$0\.0123" txt)))
+                 (check! "…and the old numeric 🧠 meter is gone"
+                         false (boolean (re-find #"🧠" txt))))))
+
+      ;; CONSECUTIVE REQUESTS ADVANCE THE BASELINE. The first request is 104000;
+      ;; the next is 130000 against that 104000, and the report after compaction
+      ;; is 90000 against the immediately preceding 130000. Each patch must carry
+      ;; the preceding step, not the size frozen before the whole turn.
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:ev {:sessionId "s#1" :type "content"
+                      :content {:type "usage"
+                                :contextTokens 130000 :contextLimit 128000
+                                :contextBaselineTokens 104000}}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/status-bar])]
+                 (check! "growth keeps the current bar the status colour (no direction colour)"
+                         true (and (bar-tag? html "bg-slate-400" "100%")
+                                   (not (bar-tag? html "bg-rose-400" "100%"))))
+                 (check! "…and the baseline is the preceding step at 81%, half strength"
+                         true (bar-tag? html "bg-slate-400" "81%" :dim))
+                 (check! "…with the increase named in the tooltip"
+                         "context window — now ~130000 tokens (100% of 128000); previous step ~104000 tokens (81%). increased since the previous step"
+                         (context-title html)))))
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:ev {:sessionId "s#1" :type "content"
+                      :content {:type "usage"
+                                :contextTokens 90000 :contextLimit 128000
+                                :contextBaselineTokens 130000}}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/status-bar])]
+                 (check! "a drop below the previous step keeps the same status colour"
+                         true (and (bar-tag? html "bg-slate-400" "70%")
+                                   (not (bar-tag? html "bg-emerald-400" "70%"))))
+                 (check! "…and the baseline advances to the preceding request at 100%, half strength"
+                         true (bar-tag? html "bg-slate-400" "100%" :dim))
+                 (check! "…with the decrease named in the tooltip"
+                         "context window — now ~90000 tokens (70% of 128000); previous step ~130000 tokens (100%). decreased since the previous step"
+                         (context-title html)))))
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:ev {:sessionId "s#1" :type "content"
+                      :content {:type "usage"
+                                :contextTokens 90000 :contextLimit 128000
+                                :contextBaselineTokens 90000}}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/status-bar])]
+                 (check! "an unchanged size keeps the current bar the status colour"
+                         true (bar-tag? html "bg-slate-400" "70%"))
+                 (check! "…and the baseline is at half strength"
+                         true (bar-tag? html "bg-slate-400" "70%" :dim))
+                 (check! "…and the tooltip says unchanged"
+                         "context window — now ~90000 tokens (70% of 128000); previous step ~90000 tokens (70%). unchanged since the previous step"
+                         (context-title html)))))
+
       ;; THE STATUS BAR, WHERE IT ACTUALLY RENDERS. The checks above prove the
       ;; MEASUREMENTS; this proves what the reader sees: while streaming, the
       ;; session's token total stays up AND the rate appears beside it, labelled
@@ -821,6 +956,36 @@
       (.then (fn [_]
                (check! "ending the turn clears the live rate (no stale number)"
                        nil (core/live-rate "s#1"))))
+
+      ;; THE SNAPSHOT PATH SPELLS THE CONTEXT FIELDS KEBAB-CASE. Opening a tab
+      ;; normalizes them like the token/cost totals, so the bars come back too.
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:renderer-test/seed {:home-project "p" :active nil :sessions {} :order []}])
+               (rf/dispatch-sync
+                [:open-ok {:id "conv:ctx" :project "p"
+                           :model "m" :status "idle" :trust false :running? false
+                           :usage {:session-tokens 432100 :session-cost 1.23
+                                   :context-limit 1000000
+                                   :context-tokens 500000
+                                   :context-baseline-tokens 450000}}])
+               (tick)))
+      (.then (fn [_]
+               (let [u (get-in (sub) [:sessions "conv:ctx" :usage])
+                     html (rdom-server/render-to-string [core/status-bar])]
+                 (check! "kebab-case context fields normalize on open"
+                         [500000 1000000 450000]
+                         [(long (:contextTokens u)) (long (:contextLimit u))
+                          (long (:contextBaselineTokens u))])
+                 (check! "…and the reopened tab renders the growth bar in the status colour"
+                         true (bar-tag? html "bg-slate-400" "50%"))
+                 (check! "…with the baseline bar at 45%, half strength"
+                         true (bar-tag? html "bg-slate-400" "45%" :dim))
+                 (check! "…and the tooltip names the snapshot values"
+                         "context window — now ~500000 tokens (50% of 1000000); previous step ~450000 tokens (45%). increased since the previous step"
+                         (context-title html))
+                 (check! "…while the session total and cost still render"
+                         true (boolean (re-find #"432K tok · \$1\.23" html))))))
 
       ;; ---------------------------------------------------------------------
       ;; THE MEASURED RATE LINE — its own segment, in the thinking colour.

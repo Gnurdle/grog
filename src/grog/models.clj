@@ -13,8 +13,8 @@
   (:import (java.net URL)))
 
 ;; Defined further down (the context-window section), but `save-model-url!` — which
-;; lives up here with the other writers — drops a stale cached window when the
-;; transport changes, so the name is declared before its definition.
+;; lives up here with the other writers — drops the process-local window cache
+;; when the transport changes, so the name is declared before its definition.
 (declare forget-context-window! endpoint-context-window context-budget context-budget-for
          remember-context-window!
          local-url? local-transport?
@@ -115,9 +115,10 @@
 (defn save-model-url!
   "Persist the model TRANSPORT url in grog.edn atomically: `[:llm :url]`.
 
-  The cached context window belongs to the OLD endpoint, so a change of url drops
-  it (`forget-context-window!`) and the next budget asks the new endpoint what it
-  accepts — a local server started at 32k must not inherit a remote 1M window."
+  The process-local context window belongs to the OLD endpoint, so a change of
+  url drops it (`forget-context-window!`) and the next budget asks the new
+  endpoint what it accepts — a local server started at 32k must not inherit a
+  remote 1M window."
   [url]
   (let [u (some-> url str str/trim not-empty)
         old (try (config/llm-url) (catch Throwable _ nil))]
@@ -421,14 +422,13 @@
 ;;   * `/models`  -> `{:data [{:id … :meta {:n_ctx N}}]}`   (Strata, llama.cpp)
 ;;                   or `{:data [{:context_length N}]}`     (OpenRouter-shaped)
 ;;   * `/props`   -> `{:default_generation_settings {:n_ctx N}}` (llama.cpp)
-;; The value is cached per (url, MODEL) — not per url. A catalogue endpoint
-;; (OpenRouter, Fireworks) serves hundreds of models with wildly different
-;; windows over one url, so a url-keyed cache would answer for the wrong model
-;; the moment the user switches — the original bug in a smaller box.
-;;
-;; The cache is also PERSISTED (see `windows-file`), because the second way to
-;; learn a window is a real 400 that names it, and a number learned that way is
-;; worth keeping across restarts: it is the provider's own word, not a guess.
+;; The value is cached per (url, MODEL) for THIS PROCESS ONLY — not per url and
+;; not on disk. A catalogue endpoint (OpenRouter, Fireworks) serves hundreds of
+;; models with wildly different windows over one url, so a url-keyed cache would
+;; answer for the wrong model the moment the user switches — the original bug in
+;; a smaller box. Persisting the number would be worse: an endpoint's window can
+;; change across restarts, so a saved number is a stale guess wearing the costume
+;; of an observed fact.
 ;;
 ;; AND WHEN NOTHING IS KNOWN, NOTHING IS GUESSED. `context-budget` returns nil,
 ;; which means "no proactive trim" — the conversation goes out intact and the
@@ -436,7 +436,7 @@
 ;; re-sending the same step, which also teaches this cache the real ceiling. A
 ;; default number here would be the original bug re-planted.
 
-(defonce ^:private window-cache* (atom nil))   ; nil = not yet loaded from disk
+(def ^:private window-cache* (atom {}))   ; process-local; never persisted
 
 (defn- pos-int
   "`v` as a positive long, or nil. Rejects negatives, non-numbers and booleans —
@@ -452,45 +452,28 @@
   [(str/replace (str/trim (str url)) #"/+$" "")
    (some-> model str str/trim not-empty)])
 
-(defn- windows-file
-  "Where learned windows live: `context-windows.edn` in the config home. Separate
-  from grog.edn on purpose — this is a CACHE of observed facts (and may be
-  deleted at any time), not user configuration."
-  ^java.io.File []
-  (io/file (platform/config-home-dir) "context-windows.edn"))
-
-(defn- load-windows!
-  "The persisted window cache, read once. Best effort: a missing or corrupt file
-  is an empty cache, never an error — a cache must not be why grog fails to start."
-  []
-  (or @window-cache*
-      (let [m (try
-                (let [f (windows-file)]
-                  (when (.exists f) (edn/read-string (slurp f))))
-                (catch Throwable _ nil))
-            m (when (map? m) m)]
-        (reset! window-cache* (or m {}))
-        @window-cache*)))
-
-(defn- save-windows!
-  "Persist the cache. Best effort — a read-only config home loses the cache, not
-  the turn."
-  []
-  (try
-    (let [f (windows-file)]
-      (when-let [parent (.getParentFile f)] (.mkdirs parent))
-      (spit f (with-out-str (pp/pprint @window-cache*))))
-    (catch Throwable _ nil)))
-
 (defn- entry-id [e] (some-> (or (:id e) (:model e) (:name e)) str str/trim not-empty))
+
+(defn- entry-input-context-window
+  "The input-window field from an OpenAI/OpenScale schema-2.4 model entry."
+  [entry]
+  (some (fn [m]
+          (when (map? m)
+            (or (-> m :supported_inputs :max_context_length :value pos-int)
+                (-> m :max_context_length :value pos-int)
+                (-> m :max_context_length pos-int))))
+        (:input_modalities entry)))
 
 (defn parse-window-response
   "The context window a `/models` or `/props` BODY reports for `model`, or nil.
 
-  Pure — takes a parsed body — so the parser is testable with no server. Two
+  Pure — takes a parsed body — so the parser is testable with no server. The
   shapes matter, and WHICH ENTRY they come from matters as much as the field:
     {:data [{:meta {:n_ctx N}}]}                Strata/llama.cpp — a real window
     {:data [{:context_length N}]}               OpenRouter-shaped catalogue
+    {:data [{:input_modalities
+             [{:supported_inputs
+               {:max_context_length {:value N}}}]}]}  OpenScale schema 2.4
     {:default_generation_settings {:n_ctx N}}   /props — one server, one model
 
   A CATALOGUE IS NOT A SERVER. OpenRouter's `/models` lists ~468 models, each
@@ -513,6 +496,7 @@
                    :else                   nil)]
        (or (-> entry :meta :n_ctx pos-int)
            (-> entry :meta :n_ctx_train pos-int)
+           (entry-input-context-window entry)
            (-> entry :context_length pos-int)
            ;; /props has no :data at all — always the served model.
            (-> body :default_generation_settings :n_ctx pos-int)
@@ -530,70 +514,62 @@
     (catch Throwable _ nil)))
 
 (defn cached-context-window
-  "The window already KNOWN for (url, model) — from a probe or a learned refusal —
-  without going to the network. nil when nothing is known."
+  "The window already KNOWN for (url, model) in this process — from a probe or a
+  learned refusal — without going to the network. nil when nothing is known."
   [url model]
   (let [u (some-> url str str/trim not-empty)]
     (when u
       ;; `get`, NOT `get-in`: the key IS a vector ([url model]), and `get-in`
       ;; would treat it as a path and descend into the url string, returning nil
       ;; for a value that is right there.
-      (get (load-windows!) (window-key u model)))))
+      (get @window-cache* (window-key u model)))))
 
 (defn remember-context-window!
-  "Record that (url, model) accepts `window` tokens. Used in two places:
+  "Record that (url, model) accepts `window` tokens in THIS PROCESS ONLY.
 
-  * after a successful probe (`endpoint-context-window`), and
-  * after a REAL overflow whose body NAMED the limit — the provider's own number
-    beats any probe, and it is how the second and every later turn knows the
-    window even when the endpoint will not report one at all.
-
-  Returns the window. Ignores junk (a nil/zero value records nothing), and never
+  Used after a successful probe and after a REAL overflow whose body named the
+  limit. It is deliberately never written to disk: an endpoint's window can
+  change across restarts, so a saved value would just be a stale guess on the
+  next launch. Returns the window. Ignores junk (nil/zero/non-number), and never
   throws."
   [url model window]
   (let [u (some-> url str str/trim not-empty)
         w (pos-int window)]
     (when (and u w)
-      (load-windows!)
-      (swap! window-cache* assoc (window-key u model) w)
-      (save-windows!))
+      (swap! window-cache* assoc (window-key u model) w))
     w))
 
 (defn forget-context-window!
-  "Drop the learned window for (url, model) — or, with one argument, every model
-  on `url` — or, with NO argument, the whole cache. So a relaunched local server
-  is re-probed rather than remembered at its old size."
-  ([] (reset! window-cache* {}) (save-windows!))
+  "Drop the process-local window for (url, model) — or, with one argument, every
+  model on `url` — or, with NO argument, the whole in-memory map. The next lookup
+  asks the endpoint again."
+  ([] (reset! window-cache* {}))
   ([url]
    (let [u (some-> url str str/trim not-empty)]
      (when u
-       (load-windows!)
        (swap! window-cache* (fn [m] (into {} (remove (fn [[[kurl _] _]]
                                                        (= kurl (str/replace (str u) #"/+$" "")))
-                                                     m))))
-       (save-windows!))))
+                                                     m)))))))
   ([url model]
    (let [u (some-> url str str/trim not-empty)]
      (when u
-       (load-windows!)
-       (swap! window-cache* dissoc (window-key u model))
-       (save-windows!)))))
+       (swap! window-cache* dissoc (window-key u model))))))
 
 (defn endpoint-context-window
   "The context window (url, model) will accept, in tokens, or nil when it cannot
   be learned.
 
   Resolution order — each step is a real source, not an assumption:
-    1. the CACHE (learned from a probe, or from a real overflow that named the
-       limit — see `remember-context-window!`);
+    1. the process-local cache (learned from a probe, or from a real overflow
+       that named the limit — see `remember-context-window!`);
     2. `/models`, which carries the id AND the window in one call;
-    3. `/props`, which llama.cpp serves and some launches answer more promptly
-       after a restart.
+    3. `/props`, which llama.cpp serves and some launches answer more promptly.
 
-  Cached per (url, MODEL): one url can serve a whole catalogue, and a window
-  answered for the wrong model is the original bug wearing a smaller hat. A probe
-  is repeated at most once per (url, model) per process — a nil result is cached
-  too, so an endpoint that never reports a window is not probed on every turn.
+  Cached per (url, MODEL) for THIS PROCESS ONLY: one url can serve a whole
+  catalogue, and a window answered for the wrong model is the original bug
+  wearing a smaller hat. Nothing is written to disk — an endpoint's window can
+  change across restarts, so every fresh process probes again. A nil probe result
+  is also cached for the process, so a silent endpoint is not probed every turn.
 
   Returns nil rather than guessing; nil means 'we do not know', which the caller
   turns into 'no proactive trim, recover on evidence instead'."
@@ -602,20 +578,17 @@
   ([url model]
    (let [u (some-> url str str/trim not-empty)]
      (when u
-       (load-windows!)
-       (if-let [hit (cached-context-window u model)]
-         hit
-         (let [base (str/replace u #"/+$" "")
-               probed (or (parse-window-response (get-json (str base "/models") 8000) model)
-                          (parse-window-response (get-json (str base "/props") 8000) model))
-               ;; Remember a nil too (as an explicit "asked, no answer") so a
-               ;; silent endpoint costs one probe per session, not one per turn.
-               w (or (pos-int probed)
-                     (do (load-windows!)
-                         (swap! window-cache* assoc (window-key u model) nil)
-                         nil))]
-           (when w (remember-context-window! u model w))
-           w))))))
+       (let [k (window-key u model)]
+         (if (contains? @window-cache* k)
+           (get @window-cache* k)
+           (let [base (str/replace u #"/+$" "")
+                 probed (or (parse-window-response (get-json (str base "/models") 8000) model)
+                            (parse-window-response (get-json (str base "/props") 8000) model))
+                 w (pos-int probed)]
+             ;; Cache a nil too (an explicit "asked, no answer") so a silent
+             ;; endpoint costs one probe per process, not one per turn.
+             (swap! window-cache* assoc k w)
+             w)))))))
 
 (def ^:private min-completion-reserve
   "Never reserve less than this for the answer — a prompt that fills the window

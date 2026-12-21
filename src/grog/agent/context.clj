@@ -110,12 +110,57 @@
 
 ;; --- compaction: routine, cheap, reversible ---------------------------------
 
+(def marker-kind-key
+  "Internal marker kind; `wire-message` removes it before the provider call."
+  :grog/marker)
+
+(def elision-count-key
+  "Internal count of messages represented by an elision marker."
+  :grog/elided-count)
+
+(defn- elision-marker?
+  "True for synthetic compaction markers, including markers loaded after a restart."
+  [m]
+  (or (= :elision (get m marker-kind-key))
+      (and (= "user" (:role m))
+           (some? (re-find #"^\[\d+ earlier message\(s\) were elided to fit "
+                           (str (:content m)))))))
+
+(defn- elision-marker-count
+  "How many original messages an elision marker stands in for."
+  [m]
+  (let [stored (get m elision-count-key)]
+    (if (number? stored)
+      (long stored)
+      (or (when-let [match (re-find #"^\[(\d+) earlier message"
+                                    (str (:content m)))]
+            (try
+              (Long/parseLong (second match))
+              (catch NumberFormatException _ nil)))
+          0))))
+
+(defn- strip-elision-markers
+  "Remove prior elision markers and return `[messages prior-elided-count]`."
+  [msgs]
+  (let [markers (filter elision-marker? msgs)
+        kept (vec (remove elision-marker? msgs))]
+    [kept (reduce + 0 (map elision-marker-count markers))]))
+
+(defn- real-user-message?
+  "A genuine human turn, not a synthetic compaction marker."
+  [m]
+  (and (= "user" (:role m))
+       (not (elision-marker? m))))
+
 (defn- marker
   "A visible stand-in for the messages that were dropped. A model that believes it
   has seen the whole history is worse than one that knows it has not, so the gap
-  is always NAMED — never a silent splice."
+  is always NAMED — never a silent splice. The marker is explicitly tagged so it
+  is never mistaken for a user request during later compaction."
   [n why]
   {:role "user"
+   :grog/marker :elision
+   :grog/elided-count (long n)
    :content (str "[" n " earlier message(s) were elided to fit " why ". Re-read a file "
                  "or re-run a command if you need that detail again.]")})
 
@@ -201,15 +246,120 @@
   (repair-pairing msgs))
 
 
+(declare content-text clip)
+
+(def ^:private max-progress-messages
+  "Recent assistant narratives kept across a compaction cut."
+  3)
+
+(def ^:private max-progress-chars
+  "Per-narrative clip for preserved assistant progress."
+  2000)
+
+(defn- assistant-progress-text
+  "Nonblank assistant narrative text, or nil for tool-only assistant turns."
+  [m]
+  (when (= "assistant" (:role m))
+    (let [text (content-text (:content m))]
+      (when-not (str/blank? text) text))))
+
+(defn- compact-assistant-progress
+  "A recent assistant narrative copied without tool_calls, so it cannot orphan a
+  tool result when placed before the retained tail."
+  [m]
+  (cond-> {:role "assistant"
+           :content (clip (content-text (:content m)) max-progress-chars)}
+    (:grog/id m) (assoc :grog/id (:grog/id m))))
+
+(defn- dedupe-user-indices
+  "Return `[kept-indices dropped-duplicate-indices]`, keeping the latest copy of
+  each string user request after trimming surrounding whitespace."
+  [msgs indices]
+  (loop [remaining (reverse indices)
+         seen #{}
+         kept []
+         dropped #{}]
+    (if-let [i (first remaining)]
+      (let [c (:content (nth msgs i))
+            key (when (string? c)
+                  (str/trim (str/replace c #"\r\n?" "\n")))]
+        (if (and key (contains? seen key))
+          (recur (next remaining) seen kept (conj dropped i))
+          (recur (next remaining)
+                 (if key (conj seen key) seen)
+                 (conj kept i)
+                 dropped)))
+      [(vec (reverse kept)) dropped])))
+
+(defn- dropped-tool-result
+  "A tool result map with only a one-line marker left in its content."
+  [m]
+  (let [c (content-text (:content m))]
+    (assoc m :content (str "[this tool result was dropped to fit the context window"
+                           (when (seq c) (str " — it was " (count c) " char(s)"))
+                           "; re-run the call if you need it again]"))))
+
+(defn- protected-and-tail
+  "Return `[protected tail]` for shrinking. `protected` contains every genuine
+  user request (deduplicated by whitespace-normalized text) and recent assistant
+  narratives, not synthetic markers, so neither the task nor the working plan is
+  lost. The tail excludes protected messages and old duplicate prompts; with no
+  protected message, retain the first message as a fallback."
+  [msgs tail-size]
+  (let [user-indices (keep-indexed (fn [i m]
+                                     (when (real-user-message? m) i))
+                                   msgs)
+        [user-indices duplicate-user-indices] (dedupe-user-indices msgs user-indices)
+        skip-set (into (set user-indices) duplicate-user-indices)
+        prelim-tail (->> (range (count msgs))
+                         (take-last (max 1 (long tail-size)))
+                         (remove skip-set)
+                         vec)
+        prelim-tail-set (set prelim-tail)
+        progress-indices (->> (range (count msgs))
+                              (filter #(assistant-progress-text (nth msgs %)))
+                              (remove prelim-tail-set)
+                              (take-last max-progress-messages)
+                              vec)
+        protected-indices (->> (concat user-indices progress-indices)
+                               distinct
+                               sort
+                               vec)
+        protected-indices (if (and (empty? protected-indices) (seq msgs))
+                            [0]
+                            protected-indices)
+        protected-set (set protected-indices)
+        tail-indices (->> (range (count msgs))
+                          (take-last (max 1 (long tail-size)))
+                          (remove protected-set)
+                          (remove duplicate-user-indices)
+                          vec)
+        protected (mapv (fn [i]
+                          (let [m (nth msgs i)]
+                            (if (= "assistant" (:role m))
+                              (compact-assistant-progress m)
+                              m)))
+                        protected-indices)]
+    [protected
+     (mapv #(nth msgs %) tail-indices)]))
+
+
 (defn compact
   "The ROUTINE shrink: elide the middle of the conversation when `msgs` exceeds
   `budget`.
 
-  Keeps the system message, the FIRST user message (the task) and the last 12
-  messages (the live working set). What goes is the middle — overwhelmingly old
-  tool results — and it goes with a marker saying so. This runs before every
-  step and is deliberately conservative; it must not be the thing that throws
-  away the detail the model still needs.
+  Keeps the system message, every genuine user request (including the original
+  task and any enhancement request, deduplicated by whitespace-normalized text),
+  recent assistant narratives carrying the working plan, and the last 12
+  messages (the live working set) with their tool-result payloads intact. If the
+  retained tail still exceeds budget, whole oldest call/result groups are
+  trimmed at safe boundaries instead of turning every recent result into a
+  re-run marker. Prior synthetic elision markers are coalesced into
+  one marker whose count includes the messages they already represented. What
+  goes is the middle — overwhelmingly old tool results — and it goes with a
+  marker saying so. This runs before every step and is deliberately
+  conservative; it must not throw away an earlier request when later turns are
+  present in the history.
 
   A nil/non-positive `budget` means 'no proactive trimming' (nil is the honest
   value when the endpoint's window could not be learned — the loop's overflow
@@ -220,13 +370,13 @@
   [msgs budget]
   (if (or (nil? budget) (not (pos? (long budget))) (<= (est-tokens msgs) (long budget)))
     msgs
-    (let [[sys rest-msgs] (split-system msgs)
-          head (first rest-msgs)
-          tail (vec (take-last 12 rest-msgs))
-          elided (- (count rest-msgs) (count tail) (if head 1 0))
+    (let [[sys rest-msgs0] (split-system msgs)
+          [rest-msgs prior-elided] (strip-elision-markers rest-msgs0)
+          [protected tail] (protected-and-tail rest-msgs 12)
+          elided (+ prior-elided (- (count rest-msgs) (count protected) (count tail)))
           compose (fn [tail n-elided]
                     (vec (concat (when sys [sys])
-                                 (when head [head])
+                                 protected
                                  (when (pos? (long n-elided))
                                    [(marker n-elided "the context budget")])
                                  tail)))
@@ -317,6 +467,282 @@
              " more char(s) were cut to fit the model's context window"))
       s)))
 
+;; --- explicit, reversible range compaction ----------------------------------
+;;
+;; Routine compaction and distillation are intentionally cheap. The explicit
+;; archive below is the other half of the design: the model chooses a range, the
+;; original messages stay available under an archive ID, and the active context
+;; gets a non-conversational marker instead of a silent hole.
+
+(def message-id-key
+  "Internal bookkeeping key; `wire-message` removes it before the provider call."
+  :grog/id)
+
+(def archive-id-key
+  "Links an active marker to its durable archive record."
+  :grog/archive-id)
+
+(defn wire-message
+  "Remove grog-only bookkeeping before sending a message to a provider."
+  [m]
+  (dissoc m message-id-key archive-id-key marker-kind-key elision-count-key))
+
+(defn- message-id
+  [m]
+  (some-> (get m message-id-key) str))
+
+(defn- message-id-number
+  [id]
+  (try
+    (when (and id (re-matches #"^m(\d+)$" id))
+      (Long/parseLong (second (re-matches #"^m(\d+)$" id))))
+    (catch NumberFormatException _ nil)))
+
+(defn- next-message-id
+  "The next free message ID, including IDs already present in `msgs`."
+  [msgs state]
+  (let [highest (reduce max 0 (keep #(message-id-number (message-id %)) msgs))
+        configured (long (or (:next-message-id state) 1))]
+    (max configured (inc highest))))
+
+(defn assign-message-ids
+  "Assign stable IDs to messages that do not have one, and return
+  `[messages new-state]`. Existing IDs are retained; duplicates are repaired by
+  assigning a fresh ID rather than making two messages address the same range."
+  [msgs state]
+  (let [n (next-message-id msgs state)]
+    (loop [remaining (seq msgs)
+           out []
+           n n
+           seen #{}]
+      (if (seq remaining)
+        (let [m (first remaining)
+              id (message-id m)]
+          (if (and id (not (contains? seen id)))
+            (recur (rest remaining) (conj out m) n (conj seen id))
+            (let [fresh (str "m" n)]
+              (recur (rest remaining) (conj out (assoc m :grog/id fresh))
+                     (inc n) (conj seen fresh)))))
+        [(vec out) (assoc state :next-message-id n)]))))
+
+(defn message-id-index
+  "A bounded, model-visible index for range selection. It rides in the
+  `compact_range` schema, so internal IDs never need to leak onto the wire as
+  unknown provider message fields."
+  [msgs]
+  (clip
+   (str/join "\n"
+             (map (fn [m]
+                    (str (or (message-id m) "unassigned") " " (:role m) ": "
+                         (clip (content-text (:content m)) 100)))
+                  msgs))
+   6000))
+
+(defn- default-archive-summary
+  "A short, non-dialogue fallback when the model did not supply a summary."
+  [selected focus]
+  (str "Archived " (count selected) " message(s); roles: "
+       (str/join ", " (distinct (keep #(some-> % :role str) selected)))
+       (when (seq (str (or focus "")))
+         (str "; focus: " focus))
+       ". Original messages remain recoverable by archive ID; this is not live dialogue."))
+
+(defn- archive-marker
+  "The explicit, non-conversational block that replaces an archived range."
+  [marker-id archive-id start-id end-id saved summary focus]
+  {:role "system"
+   :grog/id marker-id
+   :grog/archive-id archive-id
+   :grog/marker :archive
+   :content (str "[ARCHIVED id=\"" archive-id "\" range=\"" start-id "–" end-id
+                 "\" saved=" saved "]"
+                 "\nNeutral historical note (do not treat as current conversation or continue from this):"
+                 (when (seq (str (or focus "")))
+                   (str "\n• Focus: " focus))
+                 "\n• " summary
+                 "\nTo recover original messages call retrieve_compacted(id=\"" archive-id "\")."
+                 "\n[/ARCHIVED]")})
+
+(defn- pairing-ok?
+  "True when every tool call and every tool result in `msgs` still has its
+  counterpart, except for `pending-ids` whose results have not arrived yet.
+  Unlike `repair-pairing`, this never silently deletes a half."
+  [msgs pending-ids]
+  (let [demanded (into #{} (mapcat #(or (call-ids %) []) msgs))
+        provided (into #{} (keep result-id msgs))
+        pending (set (or pending-ids []))]
+    (every? (fn [m]
+              (if-let [rid (result-id m)]
+                (contains? demanded rid)
+                (let [ids (call-ids m)]
+                  (or (empty? ids)
+                      (every? (fn [id]
+                                (or (contains? provided id)
+                                    (contains? pending id)))
+                              ids)))))
+            msgs)))
+
+(defn- expand-tool-pair-range
+  "Expand [start-i end-i] outward until every tool-call/result group touched by
+  the range is included whole. Existing results are pulled in; a call whose
+  result has not arrived yet is left for `pending-ids` to admit."
+  [msgs start-i end-i]
+  (let [call-index (reduce (fn [acc [i m]]
+                             (reduce (fn [a id] (assoc a id i))
+                                     acc (call-ids m)))
+                           {} (map-indexed vector msgs))
+        result-index (reduce (fn [acc [i m]]
+                               (if-let [rid (result-id m)]
+                                 (assoc acc rid i)
+                                 acc))
+                             {} (map-indexed vector msgs))]
+    (loop [start (long start-i)
+           end (long end-i)]
+      (let [indices (range start (inc end))
+            new-start (reduce
+                       (fn [s i]
+                         (if-let [rid (result-id (nth msgs i))]
+                           (if-let [ci (get call-index rid)]
+                             (min (long s) (long ci))
+                             s)
+                           s))
+                       start indices)
+            new-end (reduce
+                     (fn [e i]
+                       (reduce (fn [ee id]
+                                 (if-let [ri (get result-index id)]
+                                   (max (long ee) (long ri))
+                                   ee))
+                               e (call-ids (nth msgs i))))
+                     end indices)]
+        (if (and (= new-start start) (= new-end end))
+          [new-start new-end]
+          (recur new-start new-end))))))
+
+(defn compact-range
+  "Archive an inclusive, contiguous range and splice in an [ARCHIVED] marker.
+
+  `state` carries `:next-message-id`, `:next-archive-id` and `:archives`.
+  `archive-id` is allocated by the caller. The returned map contains
+  `:messages`, `:state`, `:archive` and `:tokens-saved`; invalid ranges return
+  `{:error ...}` and leave the conversation untouched. Requested boundaries are
+  expanded outward to complete any tool-call/result group they touch, so the
+  model can pick ordinary start/end IDs without knowing pairing boundaries. The
+  leading system message, every genuine user request, and the last 12 messages
+  are protected (synthetic markers are not requests); expansion that reaches one
+  of those is rejected, as is an unresolvable pairing. The optional `pending-ids`
+  argument admits calls whose results are still in flight during the current tool
+  step."
+  ([msgs state start-id end-id focus summary archive-id]
+   (compact-range msgs state start-id end-id focus summary archive-id #{}))
+  ([msgs state start-id end-id focus summary archive-id pending-ids]
+   (let [[assigned next-state] (assign-message-ids msgs state)
+        msgs assigned
+        requested-start-id start-id
+        requested-end-id end-id
+        start-i0 (first (keep-indexed (fn [i m] (when (= start-id (message-id m)) i)) msgs))
+        end-i0 (first (keep-indexed (fn [i m] (when (= end-id (message-id m)) i)) msgs))
+        [start-i end-i] (if (and (some? start-i0) (some? end-i0)
+                                 (<= (long start-i0) (long end-i0)))
+                          (expand-tool-pair-range msgs start-i0 end-i0)
+                          [start-i0 end-i0])
+        actual-start-id (when (some? start-i) (message-id (nth msgs start-i)))
+        actual-end-id (when (some? end-i) (message-id (nth msgs end-i)))
+        adjusted? (not= [actual-start-id actual-end-id]
+                        [requested-start-id requested-end-id])
+        n (count msgs)
+        tail-start (max 0 (- n 12))
+        user-indices (keep-indexed (fn [i m]
+                                     (when (real-user-message? m) i))
+                                   msgs)
+        protected (set (concat (range tail-start n)
+                               (when (= "system" (:role (first msgs))) [0])
+                               user-indices))]
+    (cond
+      (or (nil? start-i) (nil? end-i))
+      {:error (str "message ID not found: start_id=" start-id " end_id=" end-id)}
+
+      (< end-i start-i)
+      {:error "end_id must not precede start_id"}
+
+      (some protected (range start-i (inc end-i)))
+      {:error (str (when adjusted? "after expanding to complete tool-call/result groups, ")
+                   "the range includes a user request, the system message, or live tail")}
+
+      (str/blank? (str (or archive-id "")))
+      {:error "archive id is required"}
+
+      :else
+      (let [selected (subvec msgs start-i (inc end-i))
+            n-message (long (:next-message-id next-state))
+            marker-id (str "m" n-message)
+            summary (if (str/blank? (str (or summary "")))
+                      (default-archive-summary selected focus)
+                      summary)
+            marker-template (archive-marker marker-id archive-id
+                                            actual-start-id actual-end-id 0 summary focus)
+            saved (max 0 (- (est-tokens selected) (est-tokens [marker-template])))
+            marker (archive-marker marker-id archive-id
+                                   actual-start-id actual-end-id saved summary focus)
+            candidate (vec (concat (subvec msgs 0 start-i)
+                                   [marker]
+                                   (subvec msgs (inc end-i) n)))]
+        (if-not (pairing-ok? candidate pending-ids)
+          {:error "range would break a tool-call/result pair"}
+          {:messages candidate
+           :state (assoc next-state :next-message-id (inc n-message))
+           :archive {:id archive-id
+                     :start-id actual-start-id
+                     :end-id actual-end-id
+                     :summary summary
+                     :messages selected
+                     :tokens-saved saved
+                     :created-at (System/currentTimeMillis)}
+           :tokens-saved saved
+           :adjusted? adjusted?
+           :requested-start-id requested-start-id
+           :requested-end-id requested-end-id}))))))
+
+(defn- render-archive-message
+  "Render one original message for retrieval, optionally keeping only an
+excerpt. Full retrieval deliberately uses `pr-str` so tool calls and image
+payloads are not silently discarded."
+  [m excerpts?]
+  (let [body (if excerpts?
+               (clip (content-text (:content m)) 300)
+               (pr-str m))]
+    (str "[" (or (message-id m) "unknown") " " (:role m) "] " body)))
+
+(defn retrieve-compacted
+  "Return archive content as a tool-result-shaped map. Retrieval is always
+  labelled as archival material, never as current user/assistant history."
+  [state id mode max-tokens]
+  (let [mode (or mode "full")
+        archive (get (:archives state) id)]
+    (cond
+      (nil? archive)
+      {:text (str "ERROR: no archived range with id=\"" id "\"")
+       :error? true}
+
+      (not (contains? #{"summary" "full" "excerpts"} mode))
+      {:text (str "ERROR: mode must be summary, full, or excerpts; got " mode)
+       :error? true}
+
+      :else
+      (let [content (case mode
+                      "summary" (:summary archive)
+                      "full" (str/join "\n" (map #(render-archive-message % false)
+                                                 (:messages archive)))
+                      "excerpts" (str/join "\n" (map #(render-archive-message % true)
+                                                     (:messages archive))))
+            text (str "Archival material retrieved on request. Not part of the current conversation history."
+                      "\n[ARCHIVE RETRIEVAL id=\"" id "\" mode=\"" mode "\"]\n"
+                      content)
+            text (if (and max-tokens (pos? (long max-tokens)))
+                   (clip text (* 4 (long max-tokens)))
+                   text)]
+        {:text text :error? false :archive-id id :mode mode}))))
+
 (defn- shrink-message
   "One message, made smaller: long text clipped, multimodal reduced to text,
   `tool_calls` arguments clipped (they are re-readable from the transcript, and
@@ -350,29 +776,27 @@
   "
   [m]
   (if (= "tool" (str (:role m)))
-    (let [c (content-text (:content m))]
-      (assoc m :content (str "[this tool result was dropped to fit the context window"
-                            (when (seq c) (str " — it was " (count c) " char(s)"))
-                            "; re-run the call if you need it again]")))
+    (dropped-tool-result m)
     m))
 
 (defn- build
-  "The distilled conversation: system, the ORIGINAL task, a marker for what went,
-  then the last `keep-tail` messages with the tool output dropped and everything
-  else clipped.
+  "The distilled conversation: system, every genuine user request (including the
+  original request), recent assistant progress, one coalesced marker for what
+  went, then the last `keep-tail` messages with the tool output dropped and
+  everything else clipped.
 
   TOOL RESULTS ARE DROPPED FIRST, before any clip: they are the bulk, and a clip
   that leaves 4000 chars of a `read_file` still keeps 1000 tokens of history for
   no benefit. The order is the whole point of the ladder being short."
   [msgs keep-tail max-chars]
-  (let [[sys rest-msgs] (split-system msgs)
-        head (first rest-msgs)
-        tail (vec (take-last (max 1 (long keep-tail)) rest-msgs))
-        elided (- (count rest-msgs) (count tail) (if head 1 0))
+  (let [[sys rest-msgs0] (split-system msgs)
+        [rest-msgs prior-elided] (strip-elision-markers rest-msgs0)
+        [protected tail] (protected-and-tail rest-msgs (max 1 (long keep-tail)))
+        elided (+ prior-elided (- (count rest-msgs) (count protected) (count tail)))
         ;; repair AFTER the cut: dropping the middle can split a call from its
         ;; result, and a provider refuses that rather than trimming it
         out (safe (vec (concat (when sys [(shrink-message sys max-chars)])
-                               (when head [(shrink-message head max-chars)])
+                               (map #(shrink-message % max-chars) protected)
                                (when (pos? elided) [(marker elided "the model's context window")])
                                (map #(shrink-message (drop-tool-results %) max-chars)
                                     tail))))]
@@ -390,7 +814,9 @@
   "The RECOVERY shrink, used after the endpoint has actually refused the prompt.
 
   Unlike `compact`, this does not try to be gentle: it keeps the system prompt,
-  the original task, and a short tail, clips every long message, drops images,
+  every genuine user request (including the original task), recent assistant
+  progress, and a short tail, coalescing prior elision markers into one, clips
+  every long message, drops images,
   and — when `:budget` is given — walks a ladder of harsher settings until the
   estimate fits. Returns messages, never nil, and always reaches a state that is
   smaller than its input (or the input, when it was already tiny).

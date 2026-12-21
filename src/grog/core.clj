@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [grog.brave :as brave]
             [grog.config :as config]
+            [grog.context-debug :as context-debug]
             [grog.babashka :as babashka]
             [grog.agent.context :as ctx]
             [grog.chat-context :as chat-ctx]
@@ -380,7 +381,7 @@
         trimmed-msgs (trim-messages-to-budget messages budget)
         url (str (str/trim (config/llm-url)) "/chat/completions")
         payload (let [base {:model (config/model)
-                            :messages trimmed-msgs
+                            :messages (mapv ctx/wire-message trimmed-msgs)
                             :stream true}
                        with-tools (if (seq tools) (assoc base :tools tools) base)
                        with-tokens (if (config/llm-max-tokens)
@@ -393,7 +394,9 @@
                     (config/deep-merge with-temp extra)
                     with-temp))
         headers (merge {"Content-Type" "application/json"}
-                       (config/llm-auth-headers))]
+                       (config/llm-auth-headers))
+        json-body (json/generate-string payload)
+        _ (context-debug/maybe-dump! (projects/project-dir-for-active) json-body)]
     (when (config/llm-debug-payload?)
       (binding [*out* *err*]
         (println "grog: LLM request ->" url)
@@ -402,7 +405,7 @@
     (try
       (let [resp (http/post url {:headers headers
                                  :content-type "application/json"
-                                 :body (json/generate-string payload)
+                                 :body json-body
                                  :as :stream
                                  :conn-timeout (config/llm-conn-timeout-ms)
                                  :socket-timeout (config/llm-socket-timeout-ms)
