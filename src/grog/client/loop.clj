@@ -532,6 +532,16 @@
         ;; THE CONVERSATION COMES BACK. This atom IS what makes a parked session
         ;; worth parking: the next `run-turn!` replays it.
         !messages (atom (session-store/messages resume-record))
+        ;; THE `/q` CONVERSATION. A SEPARATE message list with no system
+        ;; message, no session history and no MCP tools: a `/q` asks the model
+        ;; in an EMPTY context, and a turn that follows it never sees the
+        ;; question or the answer. It is its own thread — the next `/q` replays
+        ;; THIS list — and it is deliberately NOT in the session record, so a
+        ;; scratch lookup does not come back after a park.
+        !queries (atom [])
+        ;; the `!queries` atom a `/q` turn was handed, so a second `/q` typed
+        ;; mid-answer is REFUSED instead of forking the thread it continues.
+        !q-sent (atom nil)
         !archive-state (atom (or (:archive-state resume-record)
                                  {:next-message-id 1 :next-archive-id 1 :archives {}}))
         !mcp (atom nil)
@@ -1087,6 +1097,128 @@
                                                       (:context-baseline-tokens new)}}))))
             nil))
 
+        q-turn!
+        ;; "A `/q` RANDOM LOOKUP: the model as a search box, for `q-text`.
+        ;;
+        ;; Its context is `@!queries` ONLY — no system prompt, no session history,
+        ;; no tool SCHEMAS (the toolbelt is still supplied, so a lookup that needs
+        ;; `brave_web_search` or `run_bash` can use one, and the loop attaches a
+        ;; schema on demand through `tool_search`), and no MCP tools. MCP is
+        ;; deliberately absent: `:mcp` nil starts no server and sends no tool,
+        ;; because a lookup must not reach an external system. What comes back is
+        ;; RENDERED into the transcript (through `on-event`) and nothing else:
+        ;; `!messages`, `!last-user`, `!last-assistant`, the project dialog and
+        ;; `!turns` are NOT touched, so the next real turn carries no trace of
+        ;; it. The next `/q` replays `@!queries`, so successive lookups continue
+        ;; each other. Typing `/q` alone shows the scratch thread and sends
+        ;; nothing. One `/q` at a time: a second typed mid-answer is refused,
+        ;; because it would fork the thread the first one continues."
+        (fn [state text cwd]
+          (let [qtxt (str/trim (str (or (:query text) "")))]
+            (cond
+              (str/blank? qtxt)
+              (do (let [qs (seq (filter #(:query %) @(:history state)))]
+                    (if qs
+                      (do (line! state (str "queries — " (count qs)
+                                            " question/answer pair(s) in the scratch thread; nothing sent"))
+                          (doseq [l qs] (println (str "  " (:user l))))
+                          (doseq [l qs] (println (str "  -> " (:assistant l)))))
+                      (do (line! state "queries: none yet — /q <question> asks in an empty context")
+                          (println "queries: none yet — /q <question> asks in an empty context"))))
+                  {:status :done :messages @!messages :steps 0 :usage nil
+                   :text "" :loaded-tools (vec @!loaded-tools)})
+
+              (not (identical? !queries @!q-sent))
+              (do (line! state "[grog] a query is still answering — wait for it, or stop it first")
+                  {:status :done :messages @!messages :steps 0 :usage nil
+                   :text "" :loaded-tools (vec @!loaded-tools)})
+
+              :else
+              (do
+                (line! state (str "query: " qtxt))
+                (reset! !q-sent !queries)
+                (let [qres
+                      (loop/run-turn!
+                       {:llm (merge (session-llm state) (stall-opts {:on-retry nil}))
+                        ;; the session's toolbelt, but NO schemas on the wire
+                        :extra-tools (:tools st)
+                        :local-handlers (:handlers st)
+                        :cwd cwd
+                        ;; THE READ-ONLY BELT: `portable-tools?` keeps only the
+                        ;; names in `tools/portable-tool?` (read_file, find_files,
+                        ;; grep, list_dir, directory_tree) — no write_file,
+                        ;; edit_file, shell, ask_user, spawn_agent, procedure,
+                        ;; task, skill, view_image, git, move_file, chron — and no
+                        ;; `tool_search`, which would attach them one call at a
+                        ;; time. The handler table is filtered to the SAME names.
+                        :portable-tools? true
+                        :history @!queries
+                        :message qtxt
+                        :on-event on-event
+                        ;; the REAL archive state, deliberately: archive ids must
+                        ;; stay unique against the ids of the real messages
+                        :archive-state !archive-state
+                        :cancel !cancel
+                        :max-steps (try (config/chat-tool-loop-limit)
+                                        (catch Throwable _ nil))
+                        ;; the session's model and window, so a `/q` obeys the
+                        ;; same preferences as everything else
+                        :max-context-tokens (try (models/context-budget-for
+                                                  (:url (session-llm state))
+                                                  (:model (session-llm state)))
+                                                 (catch Throwable _ nil))
+                        ;; nothing is loaded or searched, so neither the cap
+                        ;; nor the threshold applies to a lookup
+                        :tool-threshold (try (config/tool-search-threshold)
+                                             (catch Throwable _ nil))
+                        :on-overflow (fn [{:keys [limit attempt]}]
+                                       (when limit
+                                         (try (models/remember-context-window!
+                                               (:url (session-llm state))
+                                               (:model (session-llm state))
+                                               limit)
+                                              (catch Throwable _ nil)))
+                                       (line! state (str "[grog] query context overflow — "
+                                                         (if limit
+                                                           (str "the model's window is " limit " tokens")
+                                                           "the model's window is unknown")
+                                                         "; distilling the query thread and retrying"
+                                                         (when (> (long (or attempt 1)) 1)
+                                                           (str " (attempt " attempt ")")))))
+                        :on-retry (fn [{:keys [attempt retries error wait-ms rate-limited?]}]
+                                    (when (pos? (long (or attempt 0)))
+                                      (line! state (str "[grog] query: "
+                                                        (if rate-limited? "rate limited" "stalled")
+                                                        " (" (.getMessage ^Throwable error)
+                                                        ") — retrying in "
+                                                        (long (/ (long wait-ms) 1000))
+                                                        "s (attempt " (long attempt)
+                                                        " of " (long retries) ")"))))})]
+                  ;; ONE usage record per finished `/q`: it runs at most one step
+                  ;; (no tools), and `record-usage!` records once per turn.
+                  (when (and (= :done (:status qres)) (> (long (or (:steps qres) 0)) 0))
+                    (record-usage! (:usage qres)))
+                  (when (= :done (:status qres))
+                    ;; the thread ADVANCES only on a finished query, and a system
+                    ;; message is dropped: `/q` has none.
+                    (reset! !queries (vec (filter #(not= "system" (:role %))
+                                                  (:messages qres)))))
+                  (if-let [qa (and (= :done (:status qres))
+                                   (not-empty (str/trim (str (:text qres)))))]
+                    ;; the TRANSCRIPT shows the question and its answer; the
+                    ;; engine's `:history` carries the pair so that `/q` alone can
+                    ;; list it. The next real turn reads `:history` for /jobs and
+                    ;; the dialog — never for its context.
+                    (do (reset! (:history state)
+                                (conj (vec @(:history state))
+                                      {:user (str text) :query true :assistant qa}))
+                        (sdbg! state "query turn: done steps=" (:steps qres))
+                        (assoc qres :text ""))
+                    (do (when-not (= :done (:status qres))
+                          (line! state (str "[grog] the query did not complete ("
+                                            (name (or (:status qres) :failed))
+                                            ") — the query thread is unchanged")))
+                        (assoc qres :text ""))))))))
         send-fn
         (fn [_history text contexts]
           (connect-fn!)
@@ -1155,7 +1287,15 @@
                   _ (when (and (seq contexts) (empty? turn-images))
                       (line! state (str "[grog] " (count contexts) " attachment(s) could not be "
                                         "attached — no image bytes were in the prompt")))
-                  res (loop/run-turn! {:llm (merge (session-llm state) turn-stall-opts)
+                  ;; `/q [text]` — the LOOKUP thread (see `q-turn!`). The
+                  ;; `else` is the ordinary turn, unchanged.
+                  q? (boolean (re-matches #"(?i)^/q(?:\s.*)?$" (str/trim (str text))))
+                  res (if q?
+                        (q-turn! state {:query (str/trim (str (or (second (re-matches
+                                                                           #"(?i)^/q(?:\s+(.*))?$"
+                                                                           (str/trim (str text))))
+                                                               "")))} cwd)
+                        (loop/run-turn! {:llm (merge (session-llm state) turn-stall-opts)
                                        :message (str text)
                                        :images turn-images
                                        :cwd cwd
@@ -1268,17 +1408,27 @@
                                                            nil)
                                        :extra-tools (:tools st)
                                        :local-handlers (:handlers st)
-                                       :on-event on-event})]
-              (reset! !messages (:messages res))
-              ;; remember which tools `tool_search` attached, for the NEXT turn
-              (when (seq (:loaded-tools res)) (reset! !loaded-tools (vec (:loaded-tools res))))
+                                       :on-event on-event}))]
+              ;; A `/q` TURN IS NOT THE CONVERSATION. `!messages` and the loaded
+              ;; tool set belong to the real thread; `q-turn!` already advanced
+              ;; its own and returned `:text ""`, so the bookkeeping below is
+              ;; skipped entirely — nothing of a lookup is recorded, counted or
+              ;; folded into the session's cost.
+              (when-not q?
+                ;; A `/q` TURN IS NOT THE CONVERSATION. `!messages` and the loaded
+                ;; tool set belong to the real thread; `q-turn!` already advanced
+                ;; its own and returned `:text ""`, so the bookkeeping below is
+                ;; skipped entirely.
+                (reset! !messages (:messages res))
+                ;; remember which tools `tool_search` attached, for the NEXT turn
+                (when (seq (:loaded-tools res)) (reset! !loaded-tools (vec (:loaded-tools res)))))
               ;; A STOPPED TURN SAYS SO, AND SAYS WHERE. Without this the turn ended
               ;; identically to a finished one: no line, no marker, `running?` cleared
               ;; — so a user who pressed Stop could not tell whether it had been
               ;; honoured or whether the answer they then saw was the model's last
               ;; word. The partial answer already streamed to the transcript (it
               ;; arrived live), and this line draws the cut line under it.
-              (when (= :cancelled (:status res))
+              (when (and (not q?) (= :cancelled (:status res)))
                 (line! state (str "[grog] stopped by you after " (:steps res) " step(s)"
                                   " — the answer above is partial, and nothing else was run.")))
               ;; USAGE / the cost meter — ONE function, called on EVERY path out
@@ -1297,13 +1447,18 @@
               ;; under-reported exactly the turns a user looks at hardest (the
               ;; ones that failed), and it looked like a plausible small number
               ;; rather than a bug.
-              (record-usage! (:usage res))
-              (swap! !turns inc)
-              (when-let [reply (not-empty (str/trim (str (:text res))))]
-                (reset! !last-assistant (subs reply 0 (min 200 (count reply))))
-                (try (project-dialog/append-turn! :assistant reply project) (catch Throwable _ nil)))
-              (sdbg! state "loop turn:" (:status res) "steps=" (:steps res)
-                    "ms=" (- (System/currentTimeMillis) t0)))
+              ;; NOT for a `/q`: `q-turn!` has ALREADY folded its own usage
+              ;; into the meter and counted nothing else, and a lookup must not
+              ;; touch the turn count, the park list's last answer or the
+              ;; project dialog.
+              (when-not q?
+                (record-usage! (:usage res))
+                (swap! !turns inc)
+                (when-let [reply (not-empty (str/trim (str (:text res))))]
+                  (reset! !last-assistant (subs reply 0 (min 200 (count reply))))
+                  (try (project-dialog/append-turn! :assistant reply project) (catch Throwable _ nil)))
+                (sdbg! state "loop turn:" (:status res) "steps=" (:steps res)
+                       "ms=" (- (System/currentTimeMillis) t0))))
             (catch Throwable e
               ;; a one-line message is not a diagnosis — the crash that killed a
               ;; real bb-dev turn ("String cannot be cast to Associative") named

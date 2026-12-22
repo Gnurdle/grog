@@ -870,7 +870,7 @@
   [{:keys [llm message cwd mcp on-event max-steps history system cancel steer
            approve approval approved-tools max-context-tokens tool-threshold
            extra-tools local-handlers loaded-tools max-loaded-tools
-           on-overflow overflow-budget on-retry images archive-state]}]
+           on-overflow overflow-budget on-retry images archive-state portable-tools?]}]
   (let [;; `:or` does NOT cover a key that is present-but-nil (a caller reading an
         ;; unset config knob passes nil), and `(> step nil)` is a NullPointer.
         ;; Normalise here, once.
@@ -889,15 +889,30 @@
                          archive-state
                          (atom (or archive-state
                                    {:next-message-id 1 :next-archive-id 1 :archives {}})))
-        local (tools/handlers cwd (or local-handlers {}))
-        base-local-tools (vec (tools/provider-tools cwd (or extra-tools [])))
-        local-tools (vec (concat base-local-tools archive-tool-schemas))
+        ;; A LOOKUP (`/q`) OFFERS ONLY WHAT IT CAN SERVE. `portable-tools?`
+        ;; filters the schemas to the read-only names (`tools/portable-tool?`)
+        ;; AND the handler table to the SAME names — a schema with no handler
+        ;; invites a call the loop cannot run. One step, so the two agree.
+        local0 (tools/handlers cwd (or local-handlers {}))
+        base0 (vec (tools/provider-tools cwd (or extra-tools [])))
+        [base-local-tools local]
+        (if portable-tools?
+          (let [keep-schema? #(tools/portable-tool? (:name (:function %)))
+                keep-name? #(tools/portable-tool? (name %))]
+            [(filterv keep-schema? base0)
+             (into {} (filter (comp keep-name? key)) local0)])
+          [base0 local0])
+        ;; NEVER TOOL-SEARCH IN A LOOKUP. `tool_search` attaches tools by name,
+        ;; so it would undo the filter above one call at a time.
+        local-tools (vec (concat base-local-tools
+                                 (when-not portable-tools? archive-tool-schemas)))
         mcp-tools (when mcp (vec (mcp/->provider-tools (mcp/list-tools! mcp) mcp-prefix)))
         mcp-tool? (set (map tool-search/tool-name mcp-tools))
         ;; LAZY or FULL. Lazy hides the MCP long tail behind `tool_search`; the
         ;; tools a previous turn already loaded (`:loaded-tools`) stay attached so
         ;; a conversation does not re-search for the same tool every turn.
-        lazy? (> (+ (count local-tools) (count mcp-tools)) (long tool-threshold))
+        lazy? (and (not portable-tools?)
+                    (> (+ (count local-tools) (count mcp-tools)) (long tool-threshold)))
         loaded-in (if lazy? (set (or loaded-tools [])) (set mcp-tool?))
         !deferred (atom (if lazy? (vec (remove (comp loaded-in tool-search/tool-name) mcp-tools)) []))
         !loaded (atom (set (filter mcp-tool? loaded-in)))
@@ -953,16 +968,21 @@
         system-with-archive* (if (= (str (or system "")) default-system-prompt)
                                (with-archive-rule system*)
                                system*)
+        ;; A LOOKUP (`/q`) IS EMPTY BY CONSTRUCTION: its `history` is the
+        ;; scratch thread only, its `system` is absent, and its tool set is the
+        ;; read-only names — so the same vector is the whole request.
         msgs0 (vec (concat (when (seq (str system-with-archive*))
                              [{:role "system" :content system-with-archive*}])
                            history
                            [(user-message message images)]))
         !msgs (atom msgs0)
         _ (ensure-message-ids! !msgs !archive-state)
-        all-local (merge local (archive-handlers !msgs !archive-state))
+        all-local (if portable-tools?
+                    local
+                    (merge local (archive-handlers !msgs !archive-state)))
         prompt-tools (fn []
                        (vec (concat base-local-tools
-                                    archive-tool-schemas
+                                    (when-not portable-tools? archive-tool-schemas)
                                     (when lazy? [(tool-search/search-tool (count @!deferred))])
                                     (filter (comp @!loaded tool-search/tool-name) mcp-tools))))
         ;; A PICTURE FROM THE PREVIOUS TURN, still in the conversation, is on the
