@@ -1296,17 +1296,6 @@
                   ""
                   (or last-run "never run")))))))
 
-(defn portable-tool?
-  "Is `name` safe to offer in a LOOKUP (`/q`) — can it not write to the user's
-  machine, run a command or ask a question?
-
-  An ALLOWLIST of the read-only names: read_file, find_files, grep, list_dir,
-  directory_tree. `move_file` renames a file and is NOT on it. Being an allowlist
-  means a tool added to the belt later is withheld from `/q` until someone
-  decides it is a lookup — the safe default, not the reverse."
-  [n]
-  (contains? #{"read_file" "find_files" "grep" "list_dir" "directory_tree"} (str n)))
-
 (defn session-tools
   "The SESSION-scoped half of the belt. Returns {:tools <schemas> :handlers
   {name fn}}; the loop merges these over the static `tools` table. Callbacks are

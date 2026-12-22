@@ -711,7 +711,7 @@
                 id (assoc :tool_call_id id)))))
         tool-calls))
 
-(defn chat-tools-payload []
+(defn- chat-tools-payload []
   (vec (concat (vec (keep identity
                           [(opt-call "grog.fs" "read-office-document-tool-spec")
                            (opt-call "grog.fs" "read-pdf-document-tool-spec")
@@ -910,61 +910,6 @@
   []
   (some-> (projects/project-dir-for-active) procedures/procedures-dir))
 
-(def ^:private query-history
-  "The CLI's `/q` thread: `[{:user … :assistant …} …]`, newest last. Kept apart
-  from the session history (`run-chat!`'s `history`) on purpose: a lookup must
-  never reach a real turn's context, and a real turn must never reach a lookup's.
-  `resolve`d per call so a test can replace it without recompiling."
-  (atom []))
-
-(defn- handle-query-command!
-  "`/q [text]` — ask the model a question in an EMPTY context, for a look-up.
-
-  No system prompt, no session history, no MCP tools, and only the belt's
-  read-only tools (`grog.agent.tools/portable-tool?`). The answer is printed
-  by the loop's `:answer` segments and appended to `query-history`, so the next
-  `/q` continues the last one while the real conversation is untouched. `/q`
-  alone lists the scratch thread and sends nothing."
-  [line]
-  (when-let [m (re-matches #"(?i)^/q(?:\s+(.*))?$" (str/trim (str line)))]
-    (let [q (str/trim (str (or (second m) "")))
-          !qh (resolve 'grog.core/query-history)]
-      (if (str/blank? q)
-        (let [qs (seq @@!qh)]
-          (if qs
-            (do (println (str "queries — " (count qs)
-                              " question/answer pair(s) in the scratch thread; nothing sent"))
-                (doseq [l qs]
-                  (println (str "  " (:user l)))
-                  (println (str "  -> " (:assistant l)))))
-            (println "queries: none yet — /q <question> asks in an empty context")))
-        (let [llm {:url (config/llm-url)
-                   :model (config/model)
-                   :key (config/llm-api-key)}
-              res (if-let [rt (opt-var "grog.agent.loop" "run-turn!")]
-                    (rt {:llm llm
-                         :message q
-                         :history (vec @@!qh)
-                         ;; NO `:system` — an empty context is the point
-                         :extra-tools (chat-tools-payload)
-                         :portable-tools? true
-                         :max-steps (config/chat-tool-loop-limit)
-                         :on-event (fn [seg]
-                                     (case (:kind seg)
-                                       :answer (print (str (:text seg)))
-                                       :thinking (binding [*out* *err*]
-                                                   (print (str (:text seg))))
-                                       nil))})
-                    {:ok false :error "the agent loop is not available in this build"})]
-          (println)
-          (if-let [ans (not-empty (str/trim (str (or (:text res) ""))))]
-            ;; `!qh` is the resolved VAR; one deref is the atom, two the value
-            (swap! (deref !qh) conj {:user q :assistant ans})
-            (when-let [e (:error res)]
-              (binding [*out* *err*] (println (str "[grog] query failed: " e)))))
-          (flush))))
-    true))
-
 (def ^:private procedure-command-pattern
   "`/proc` — the command, matched with its arguments. `/procedure` is accepted as
   an alias and nothing else is: `/project` and `/procedures` must NOT match, so the
@@ -1124,7 +1069,7 @@
   asserts each of these routes to `::handled`, and that a near miss does not."
   ["help" "paste" "shutdown" "tools" "skills" "proc" "procedure" "jobs" "tasks"
    "chron" "mcp" "secret" "doctor" "reset" "soul" "provider" "model" "shell"
-   "project" "clear" "fresh" "q" "quit" "exit"])
+   "project" "clear" "fresh" "quit" "exit"])
 
 (defn- command-distance
   "Levenshtein distance between two strings — the suggestion metric. Written out
@@ -1269,10 +1214,6 @@
       (re-find #"(?i)^/soul(?:\s|$)" lct)     (do (handle-soul-command! line)     ::handled)
       (re-find #"(?i)^/provider(?:\s|$)" lct) (do (handle-provider-command! line) ::handled)
       (re-find #"(?i)^/(?:model|m)(?:\s|$)" lct) (do (handle-model-command! line) ::handled)
-      ;; `/q` — a LOOKUP: a query to the model in an EMPTY context with only the
-      ;; read-only tools, never added to the session's history. The CLI answers
-      ;; it here; the GUI's adapter runs it (see `grog.client.loop/q-turn!`).
-      (re-find #"(?i)^/q(?:\s|$)" lct) (do (handle-query-command! line) ::handled)
       (contains? #{"/clear" "/fresh"} lc) ::clear
 
       ;; A BARE `/word` THAT IS NOT A COMMAND IS ANSWERED HERE, NOT BY A MODEL.
