@@ -241,8 +241,8 @@
   (abs-path (System/getProperty "user.dir" ".")))
 
 (defn memory-db-path
-  "The grog-memory SQLite store for `project`:
-  `~/grog-projects/<proj>/state/mem.db`. grog is always in a project,
+  "The grog-memory store for `project`:
+  `~/grog-projects/<proj>/state/mem.edn`. grog is always in a project,
   so there is no repo-root fallback."
   ^String [project]
   (when-not (and project (not (str/blank? (str project))))

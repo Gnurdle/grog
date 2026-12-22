@@ -605,11 +605,13 @@
   (subdir project-name "jobs"))
 
 (defn memory-db-path
-  "The SQLite memory DB path for a project: `~/grog-projects/<project>/state/mem.db`.
-  Returns an absolute path string. The `grog-memory` MCP server is pointed at this
-  via `GROG_MEMORY_DB` when a project is active."
+  "The memory store path for a project: `~/grog-projects/<project>/state/mem.edn`
+  (the EDN image; the legacy SQLite `mem.db` was migrated into it and is only
+  read once, by `grog.kv-store/migrate-if-needed!`). Returns an absolute path
+  string. The `grog-memory` MCP server is pointed at this via its per-project
+  config (`state/memory.edn`, handed over as `GROG_MEMORY_CONFIG`)."
   ^String [project-name]
-  (str (.getPath (io/file (state-dir project-name) "mem.db"))))
+  (str (.getPath (io/file (state-dir project-name) "mem.edn"))))
 
 (defn active-state-dir
   "The active project's state dir (resolves active project first), or nil."
@@ -630,7 +632,7 @@
     (jobs-dir p)))
 
 (defn active-memory-db-path
-  "The active project's SQLite memory DB path, or nil when none resolvable."
+  "The active project's memory store path (`state/mem.edn`), or nil when none resolvable."
   ^String []
   (when-let [p (resolve-active-project)]
     (memory-db-path p)))

@@ -16,7 +16,9 @@
     * Same handle semantics: assoc_open_store(\"<path>\") opens/creates a store
       and returns its abs path as the handle; pass handle to the other tools to
       use that DB instead of the default.
-    * Values are strings (JSON text for structured data) — same as Python.
+    * Values are strings OR EDN forms (a map/vector/number as sent) — pretty-printed
+      in the snapshot, so a git diff names the field that changed. A value written
+      as JSON text before that change is still read as the map it held.
 
   The Python twin (`grog-memory/`) is GONE — this is the only implementation.
   An existing `state/mem.db` is migrated in place, not rejected."
@@ -161,8 +163,33 @@
   (let [^java.io.File f (java.io.File. ^String (abs-path handle))]
     (if (.exists f) "closed" "absent")))
 
+(defn- coerce-value
+  "The value to STORE for the `value` argument: a string is stored as that
+  string, and anything else as the EDN form it is — a JSON object arrives as a
+  java.util.Map (Jackson's parse), which is converted to a Clojure map so the
+  store's pretty-printer writes it as EDN, not as a Java object.
+
+  It used to be `(str value)` — a JSON object the caller sent became the JVM's
+  `{\"what\"=\"…\"}` text inside an EDN string, which is not JSON any more and
+  not EDN either."
+  [v]
+  (letfn [(j->c [x]
+            (cond
+              (instance? java.util.Map x)
+              (into {} (map (fn [[k v]] [(j->c k) (j->c v)])) x)
+              (instance? java.util.List x) (mapv j->c x)
+              (instance? java.util.Set x) (set (map j->c x))
+              :else x))]
+    (cond
+      (nil? v) ""
+      (string? v) v
+      (instance? java.util.Map v) (j->c v)
+      (instance? java.util.Collection v) (j->c v)
+      (or (number? v) (boolean? v) (keyword? v)) v
+      :else (str v))))
+
 (defn assoc-store [key value store]
-  (kv/set! (store-file store) (str key) (str value))
+  (kv/set! (store-file store) (str key) (coerce-value value))
   (str key))
 
 ;; --- ${ref} resolution ------------------------------------------------------
@@ -216,7 +243,7 @@
         (str/replace esc-sentinel "${"))))
 
 (defn assoc-get [key store]
-  (let [entries (kv/all-entries (store-file store))]
+  (let [entries (kv/all-entries (store-file store))]   ; key -> TEXT (EDN for a map)
     (or (resolve-refs entries (raw-get entries (str key)) max-ref-depth #{(str key)})
         "")))
 
@@ -301,7 +328,7 @@
           entries (kv/load-entries f)]
       (loop [k base n 0]
         (cond
-          (not (contains? entries (str k))) (do (assoc-store k (str value) store) k)
+          (not (contains? entries (str k))) (do (assoc-store k value store) k)
           (> n 99) (throw (ex-info "assoc_append: 100 appends in one second" {:base base}))
           :else (recur (str base "-" (format "%02d" (inc n))) (inc n)))))))
 
@@ -345,7 +372,11 @@
   (some-> (if (map-like? e) (or (get e "key") (get e :key)) e) str str/trim not-empty))
 
 (defn- entry-value [e]
-  (if (map-like? e) (or (get e "value") (get e :value)) nil))
+  (if (map-like? e)
+    (cond (contains? e "value") (get e "value")
+          (contains? e :value) (:value e)
+          :else nil)
+    nil))
 
 (defn assoc-write
   "Write several entries and/or delete several keys in ONE transaction.
@@ -360,7 +391,7 @@
                         ;; FAIL, do not skip. An atomic write that silently drops a
                         ;; malformed entry reports success for work it did not do.
                         (when-not k (throw (ex-info "assoc_write: entry without a `key`" {:entry e})))
-                        [k (str (entry-value e))]))
+                        [k (coerce-value (entry-value e))]))
                     (coerce-seq entries))
         dks (mapv (fn [d]
                     (or (entry-key d)
@@ -384,11 +415,11 @@
   (let [f (some-> from str str/trim not-empty)
         t (some-> to str str/trim not-empty)]
     (when-not (and f t) (throw (ex-info "assoc_rename needs `from` and `to`" {})))
-    (let [entries (kv/all-entries (store-file store))
-          v (get entries f)]
+    (let [entries (kv/all-entries-full (store-file store))
+          v (:value (get entries f))]
       (when (nil? v) (throw (ex-info (str "assoc_rename: no such key: " f) {})))
       (let [redirect? (truthy-arg? redirect)]
-        (assoc-write (cond-> [{"key" t "value" v}]
+        (assoc-write (cond-> [{"key" t "value" v}]  ; v is the stored form
                        redirect? (conj {"key" f "value" (str "${" t "}")}))
                      (when-not redirect? [f])
                      store)
@@ -479,7 +510,7 @@
     :schema "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"]}"
     :fn (fn [a] (let [{:keys [handle]} (parse-args a)] (assoc-close-store (str (or handle "")))))}
    {:name "assoc_store"
-    :description (str "Store a key->value entry in associative memory. Value is stored as a string; use JSON text for structured data. "
+    :description (str "Store a key->value entry in associative memory. A string is stored as that string (a `${key}` reference, `$${key}` for literals); a JSON object/array is stored as the pretty-printed EDN form it is, so a diff names the field that changed. "
                       "`handle` (optional) is a store returned by `assoc_open_store`; `name` (optional) picks a store by label — reserved "
                       "`global` = the cross-project store at <config-home>/global-mem.db (regardless of active project), any other name = "
                       "<name>.db beside the default store. With neither, the default (active project's) store is used. "
@@ -526,7 +557,7 @@
     :schema "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"handle\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"key\"]}"
     :fn (fn [a] (let [m (parse-args a)] (assoc-delete (str (or (:key m) "")) m)))}
    {:name "assoc_search"
-    :description (str "Return all (key, value) pairs whose key or value contains `substring`, as a JSON object. `handle` (optional) is a "
+    :description (str "Return all (key, value) pairs whose key or value contains `substring`, as an EDN map (a value is the string or the EDN form stored). `handle` (optional) is a "
                       "store from `assoc_open_store`; `name` (optional) picks a store by label — reserved `global` = the cross-project "
                       "store at <config-home>/global-mem.db, any other name = <name>.db beside the default store. With neither, the "
                       "default (active project's) store is used. Precedence: handle > name > default.")

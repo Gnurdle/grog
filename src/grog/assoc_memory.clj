@@ -3,8 +3,11 @@
 
   Think of it as a persistent key -> blob map the model can write to and read back across turns/sessions.
   The durable store is a single EDN text file (`mem.edn` beside the legacy `mem.db`) — human-readable,
-  diffable, mergeable, reviewable and git-friendly. The legacy SQLite file is a disposable artifact:
-  it is exported to the text snapshot and renamed `.deprecated` on first use.
+  diffable, mergeable, reviewable and git-friendly. A value is an EDN form: a string is stored as a
+  string, a map/vector/number as itself, pretty-printed, so a diff names the field that changed. A
+  value written as JSON text by the old writer is read as the map it held and rewritten as EDN on the
+  next write. The legacy SQLite file is a disposable artifact: it is exported to the text snapshot
+  and renamed `.deprecated` on first use.
 
   The store lives at `<repo>/grog-assoc-memory/assoc.edn` by default, but every tool accepts an
   optional `:db_path` (any relative path, absolute or repo-root-relative) to select a different
@@ -205,14 +208,40 @@
 ;; Tool implementations
 ;; ---------------------------------------------------------------------------
 
+(defn- coerce-value
+  "The value to store for a parsed argument: strings stay strings, a Java map /
+  list / set (what the JSON reader produces) becomes the Clojure collection, a
+  scalar stays itself, anything else is text."
+  [v]
+  (letfn [(j->c [x]
+            (cond
+              (instance? java.util.Map x)
+              (into {} (map (fn [[k v]] [(j->c k) (j->c v)])) x)
+              (instance? java.util.List x) (mapv j->c x)
+              (instance? java.util.Set x) (set (map j->c x))
+              :else x))]
+    (cond
+      (nil? v) ""
+      (string? v) v
+      (instance? java.util.Map v) (j->c v)
+      (instance? java.util.Collection v) (j->c v)
+      (or (number? v) (boolean? v) (keyword? v)) v
+      :else (str v))))
+
 (defn run-assoc-store!
   [arguments]
   (try
     (let [m (parse-args arguments)
           k (required-key m)
           raw (or (pick m :value :Value) "")
-          v (if (string? raw) raw (json/generate-string raw))
-          bytes (.getBytes v "UTF-8")
+          ;; a string is stored as that string; anything else as the EDN form
+          ;; it is (a JSON object arrives as a java.util.Map, which the store
+          ;; would print as the JVM's `{a=b}` text). Not `(json/generate-string)`
+          ;; inside an EDN string: that was the JSON-in-EDN shape the store
+          ;; moved away from, and it was not JSON any more when `raw` had
+          ;; already been parsed.
+          v (if (string? raw) raw (coerce-value raw))
+          bytes (.getBytes (kv/value->edn v) "UTF-8")
           db (db-file m)]
       (kv/set! db k v)
       (json/generate-string {:ok true :key k :bytes (count bytes) :db (str (kv/snapshot-file db))}))

@@ -11,8 +11,9 @@
 
   WHY A SEPARATE NAMESPACE instead of a call through the MCP memory tools: history is
   written by the RUNNER, and the runner must work with no model and no MCP bundle — a
-  headless chron job, or a spine with `GROG_MCP_ENABLED=0`. It writes the same schema
-  directly (`assoc(key,value)`, TEXT key, BLOB value) so the store stays one store.
+  headless chron job, or a spine with `GROG_MCP_ENABLED=0`. It writes the same store
+  directly (`grog.kv-store`), with the run body as an EDN map — a run written as JSON
+  text before that change is still read (`parse-value`).
 
   A RUN MAY ALSO BE WRITTEN WHEN IT FAILS, and it must: a history that only records
   successes is a history that answers 'when did this last pass' with a lie by omission.
@@ -60,14 +61,6 @@
   (.format (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'")
            (.atZone (Instant/now) (java.time.ZoneOffset/UTC))))
 
-(defn- cheshire-generate
-  "Serialise a run summary. cheshire is already a grog dependency (the MCP bundle and
-  every tool result use it), so this is a plain call — the earlier `requiring-resolve`
-  version threw `Attempting to call unbound fn`, which is why history silently did
-  nothing at all."
-  [m]
-  (json/generate-string m))
-
 ;; ---------------------------------------------------------------------------
 ;; writing a run
 ;; ---------------------------------------------------------------------------
@@ -91,10 +84,13 @@
                 :not-run (vec (:not-run result []))
                 :check-failures (:check-failures result 0)
                 :duration-ms (:duration-ms result)
-                :grog-version (version/version)}
-          json (cheshire-generate body)]
+                :grog-version (version/version)}]
       (.mkdirs (.getParentFile f))
-      (kv/set! f k json)
+      ;; the body is stored as the EDN map it is — not JSON text inside an EDN
+      ;; string (see `grog.kv-store`): the file is pretty-printed and a diff
+      ;; names the field that changed. `parse-value` still reads a run written
+      ;; as JSON text before this change.
+      (kv/set! f k body)
       {:key k :db (.getPath f)})
     {:skipped :no-active-project}))
 
@@ -102,17 +98,24 @@
 ;; reading it back
 ;; ---------------------------------------------------------------------------
 
-(defn- parse-value [s]
-  (try (json/parse-string s true)
-       (catch Throwable _ s)))
+(defn- parse-value
+  "A stored run as a map: it is an EDN map now, and JSON text in a run written
+  before the format change (where `json/parse-string` of a map throws and the
+  value is the map itself)."
+  [v]
+  (cond (map? v) v
+        (string? v) (try (json/parse-string v) (catch Throwable _ v))
+        :else v))
 
 (defn last-run
   "The most recent run of `procedure-id`, or nil. Newest first by KEY, which sorts
   chronologically because it is zero-padded UTC."
   [procedure-id]
   (when-let [^File f (store-file)]
-    (let [entries (kv/all-entries f)
-          matches (map (fn [[k v]] {:key k :run (parse-value v)})
+    ;; the stored VALUE (`all-entries-full`), not its text: a run is an EDN map
+    ;; now, and text would be read back as a string (see `parse-value`)
+    (let [entries (kv/all-entries-full f)
+          matches (map (fn [[k e]] {:key k :run (parse-value (:value e))})
                        (filter (fn [[k _]] (str/starts-with? k (str "procedure." procedure-id ".run.")))
                                entries))]
       (when (seq matches)
@@ -123,8 +126,8 @@
   ([procedure-id] (recent-runs procedure-id 10))
   ([procedure-id n]
    (when-let [^File f (store-file)]
-     (let [entries (kv/all-entries f)
-           matches (map (fn [[k v]] {:key k :run (parse-value v)})
+     (let [entries (kv/all-entries-full f)
+           matches (map (fn [[k e]] {:key k :run (parse-value (:value e))})
                         (filter (fn [[k _]] (str/starts-with? k (str "procedure." procedure-id ".run.")))
                                 entries))]
        (vec (take n (reverse (sort-by :key matches))))))))
