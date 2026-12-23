@@ -154,8 +154,10 @@ not visible either.** Both are blocking waits with a 10-minute timeout, and
 both now write `:needs-input` to the record AT THE ASK, so re-attaching a tab
 sees that a tool call or a question is waiting and can answer it (the renderer
 re-reads `:pending-approval` / `:pending-question` from the snapshot). What is
-NOT built: a tray badge or any out-of-window notice, so a background turn that
-asks something waits on a clock you cannot see.
+NOT built: an out-of-window notice, so a background turn that asks something
+waits on a clock you cannot see. (There is a tray, but only while this window
+is DETACHED from the spine — it offers reattach and close-the-spine; it is not
+a badge for a pending question.)
 
 **This is the one part of "reconnect later" that is still short of the ask**,
 and it should be read as the boundary rather than a footnote. Everything else —
@@ -167,7 +169,7 @@ that stops to ask a human has ten minutes and no way to tell you it is waiting.
 
 ## 5. The GUI: seeing the states
 
-**Sessions** dialog — toolbar `sessions · N`, or `Ctrl+Shift+S`. It lists every
+**Sessions** dialog — the **sessions** glyph at the top of the Projects rail, or `Ctrl+Shift+S`. It lists every
 session **the spine knows**, live and parked, with the four states above, sorted
 worst-first (needs-you, interrupted, running, parked) because a list sorted by
 date buries the one row that wants you under twelve that do not.

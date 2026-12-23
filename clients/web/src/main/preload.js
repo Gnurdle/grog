@@ -6,7 +6,7 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("grogAPI", {
   // client API (== grog.client + server control): open/close/sessions/session/
   // connect/prompt/steer/stop/answer/set-model/set-trust/projects/create-project/
-  // delete-project (which needs {:confirm? true})
+  // delete-project (which needs {:confirm? true}) / set-pinned
   call: (method, params) => ipcRenderer.invoke("grog:call", method, params),
   // server notifications: {"method":"event","params":{...:sessionId}} and
   // {"method":"question", ...}
@@ -51,4 +51,9 @@ contextBridge.exposeInMainWorld("grogAPI", {
   // spine ownership rule lives. Deliberately NOT `app.quit()` from the renderer:
   // a second exit path is a second place to leak (or kill) a spine.
   quit: () => ipcRenderer.invoke("grog:quit"),
+  // THE SPINE CONTROL: un-hook THIS WINDOW from the spine (the spine and its
+  // sessions keep running) and hook it back. Neither stops, starts nor kills a
+  // spine — only the window's attachment.
+  spineDetach: () => ipcRenderer.invoke("grog:spine-detach"),
+  spineReattach: () => ipcRenderer.invoke("grog:spine-reattach"),
 });

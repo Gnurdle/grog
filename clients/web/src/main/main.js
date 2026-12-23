@@ -22,7 +22,7 @@
 //
 // It also forwards window focus, which the question-visibility rule needs
 // (doc/clients/web-client-plan.md §3.4.1).
-const { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, Tray, nativeImage } = require("electron");
 const net = require("net");
 const os = require("os");
 const path = require("path");
@@ -84,8 +84,17 @@ const WIRE = 1;
 const UPDATE_HINT = "run `bb dist`, then relaunch the app";
 
 
-let mode = null;        // "socket" | "tcp" | "embedded" — what we are running as
+let mode = null;        // "socket" | "tcp" | "spawned" — what we are running as
 let ownSpine = false;   // did WE spawn it? only then may shutdown kill it
+// THE TRAY, shown only while this window is DETACHED: the one way back
+// (reattach) and the one way to close a spine the detach left running.
+let tray = null;
+// The child a detach forgot. `own` is the ownership rule: only a spine this
+// window spawned may be closed from the tray.
+let detachedChild = null;
+// When the transport is a socket we spawned the spine for, the transport-up
+// line names its pid (the smoke test reaps by it).
+let spawnedLabel = null;
 // The client lives INSIDE the tree it drives (clients/web/src/main), so the
 // spine's working directory must be the TREE ROOT — the one with deps.edn and
 // src/grog. Do not trust path arithmetic alone: verify each candidate — a wrong
@@ -165,6 +174,13 @@ const CONFIG_EXAMPLES_ROOT = PACKAGED ? process.resourcesPath : path.join(GROG_H
 // through the generated config instead), and its own MCP port range.
 const SPINE_ENV_EXTRA = Object.assign(
   {
+    // A SPAWNED SPINE IS A DAEMON, NOT A STDIO CHILD. Its stdin EOF is its
+    // designed shutdown, so closing its stdin (what a detach does) took it down
+    // ~3s later — the opposite of "detach and leave it running". As a daemon
+    // (GROG_SERVER_DAEMON=1) it binds its Unix socket and serves it while we
+    // attach over that socket: a detach then closes only the connection, and
+    // the tray is how the spine is closed from there.
+    GROG_SERVER_DAEMON: "1",
     // NO TCP: a client-owned spine must not fight over a known port. But DO bind
     // the Unix socket — that is what lets a second window (or a CLI) attach to
     // the spine this app spawned instead of starting a twin that would fight it
@@ -202,6 +218,11 @@ let win = null;
 let sock = null;
 let connected = false;
 let connecting = false;
+// THE USER PULLED THIS WINDOW OFF THE SPINE (the spine control's "Detach").
+// A detach is not "the spine went away": the retry ladder must not run, and the
+// window must not say "unreachable" about something the user did on purpose.
+// Cleared by `reattach` (or by the next `connect` the ladder is told to run).
+let detached = false;
 let buf = "";
 let nextId = 1;
 const pending = new Map();     // jsonrpc id -> {resolve, reject}
@@ -222,12 +243,131 @@ function send(method, params) {
 function notifyRenderer() {
   send("server-status", {
     connected,
+    // `detached` is the USER's choice and is a different fact from `connected
+    // false`: one is "I pulled this window off it", the other is "it went away".
+    detached,
     path: transportLabel(),
     mode: mode || (FORCE_ATTACH ? "tcp" : "socket"),
-    retrying: !connected && retryTimer != null,
+    retrying: !detached && !connected && retryTimer != null,
     attempts: retryAttempts,
     nextRetryAt,
   });
+}
+
+// DETACH — un-hook THIS WINDOW from the spine, and nothing else. Every session
+// and every turn stays where it is: a window is a view, the spine is the agent.
+//
+//  * the socket is ENDED, not destroyed, for an ATTACHED spine: closing the
+//    connection is all a client may do to somebody else's spine;
+//  * for an EMBEDDED spine (a child we spawned) the socket is ended and the
+//    child is NOT given EOF — closing its stdin is its DESIGNED SHUTDOWN (the
+//    spine closes every session and exits on it), which is taking it down, not
+//    detaching from it. The child keeps running; the next launch attaches to
+//    it by its socket (a client-owned spine binds the Unix socket too).
+//  * NO retry is scheduled. The ladder is for a spine that went away; this one
+//    is still there and the user asked to be off it.
+//  * `detach` is recorded so no `connect` re-attaches behind the user's back
+//    (a renderer call arriving while detached must not respawn the ladder).
+function detach() {
+  detached = true;
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  if (sock) { try { sock.end(); } catch { /* already gone */ } }
+  // THE SPINE KEEPS RUNNING, AND THIS IS THE HANDLE TO IT. A spawned spine is
+  // a daemon (no stdio), so ending the socket does not touch it; the child is
+  // remembered here so the TRAY can close it and a later `shutdown` still
+  // knows whose it is.
+  if (ownSpine && spine && spine.pid) detachedChild = { proc: spine, pid: spine.pid, own: true };
+  spine = null;
+  ownSpine = false;
+  rejectAll("detached from the spine");
+  // `down` would schedule a retry and report "unreachable"; this is a detach.
+  connecting = false;
+  connected = false;
+  sock = null;
+  buf = "";
+  console.log("[grog-client] detached from the spine (it keeps running)");
+  notifyRenderer();
+  showTray();
+  return { detached: true };
+}
+
+// REATTACH — run the ladder again NOW, instead of waiting out the backoff.
+// The same `connect()` a dropped transport goes through, so a reattach and a
+// reconnect cannot drift (attach → the well-known socket → spawn our own).
+function reattach() {
+  detached = false;
+  hideTray();
+  // OURS AGAIN: a spine this window spawned is still its child, so `shutdown`
+  // may stop it (a spine this window only ATTACHED to is never ours).
+  if (detachedChild && detachedChild.own) { spine = detachedChild.proc || null; ownSpine = true; }
+  detachedChild = null;
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  retryDelay = RETRY_MIN_MS;
+  retryAttempts = 0;
+  nextRetryAt = 0;
+  connect();
+  notifyRenderer();
+  return { detached: false };
+}
+
+// --- the tray (only while detached) ----------------------------------------
+//
+// WHEN DETACHED, THE SPINE IS STILL RUNNING and the window is off it — with no
+// tab in this window there is nothing on screen to close it with. The tray is
+// that surface: reattach the window, or close the spine. THE OWNERSHIP RULE
+// HOLDS HERE TOO — a spine this window spawned is ours to close; a spine it
+// only ATTACHED to (a systemd unit, another window) is not, and closing it
+// would end sessions we never owned, so its item only quits this window.
+function trayImage() {
+  try {
+    const img = nativeImage.createFromPath(WINDOW_ICON);
+    return img.isEmpty() ? WINDOW_ICON : img.resize({ width: 16, height: 16 });
+  } catch { return WINDOW_ICON; }
+}
+
+function showTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(trayImage());
+    tray.setToolTip("grog — detached (the spine is still running)");
+    const own = !!(detachedChild && detachedChild.own);
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: "Reattach this window", click: () => { reopenWindow(); reattach(); } },
+      { type: "separator" },
+      own
+        ? { label: "Close the spine", click: () => { closeFromTray(); } }
+        : { label: "Quit grog (the spine keeps running)", click: () => { hideTray(); shutdown("tray"); } },
+    ]));
+    tray.on("click", () => { try { reopenWindow(); } catch { /* best effort */ } });
+    console.log("[grog-client] tray icon shown (detached)");
+  } catch (e) {
+    console.warn("[grog-client] tray unavailable:", e && e.message);
+    tray = null;
+  }
+}
+
+function hideTray() {
+  if (!tray) return;
+  try { tray.destroy(); } catch { /* already gone */ }
+  tray = null;
+}
+
+// Reopen the window (from the tray) — a fresh one if it was closed while detached.
+function reopenWindow() {
+  if (win && !win.isDestroyed()) { win.show(); win.focus(); return; }
+  createWindow();
+}
+
+function closeFromTray() {
+  hideTray();
+  const c = detachedChild;
+  detachedChild = null;
+  if (c && c.own && c.pid) {
+    killSpineTree(c.pid);
+    console.log(`[grog-client] spine closed from the tray (pid ${c.pid})`);
+  }
+  LOG.close();
+  app.quit();
 }
 
 function rejectAll(reason) {
@@ -240,6 +380,11 @@ function rejectAll(reason) {
 // is the normal case now, and spawning a second one would fight it for the
 // project locks and the tool ports.
 function connect() {
+  // A USER DETACH IS NOT A LOST TRANSPORT: no ladder runs until the user
+  // reattaches (or a fresh `reattach` clears the flag). Without this, a renderer
+  // call arriving after the detach would re-connect and the "detach" would last
+  // as long as the next call.
+  if (detached) return;
   if (sock || connecting) return;
   // A backoff retry is already pending: don't let renderer calls respawn now.
   // (scheduleRetry clears retryTimer before calling connect(), so the retry
@@ -265,7 +410,7 @@ function connect() {
     scheduleRetry();
     return;
   }
-  mode = "embedded";
+  mode = "spawned";
   spawnSpine();
 }
 
@@ -415,7 +560,7 @@ function pump(stream) {
 }
 
 function transportLabel() {
-  if (mode === "embedded") return `${SPINE_CMD} ${SPINE_ARGS.join(" ")}`;
+  if (mode === "spawned") return `${SPINE_CMD} ${SPINE_ARGS.join(" ")}`;
   if (mode === "tcp") return `${ATTACH_HOST}:${ATTACH_PORT}`;
   return SOCKET_PATH;
 }
@@ -426,7 +571,8 @@ function onReady(label) {
   retryDelay = RETRY_MIN_MS;
   retryAttempts = 0;
   nextRetryAt = 0;
-  console.log(`[grog-client] transport up: ${label}`);
+  const full = spawnedLabel ? `${spawnedLabel} · ${label}` : label;
+  console.log(`[grog-client] transport up: ${full}`);
   if (readyResolve) { readyResolve(true); readyResolve = null; }
   notifyRenderer();
 }
@@ -436,6 +582,7 @@ function down(why) {
   connected = false;
   sock = null;
   buf = "";
+  spawnedLabel = null;
   // Log it: without this, a failing spawn (e.g. `java` not on PATH) is silent
   // in the terminal while the renderer span and the UI just say "server
   // unavailable".
@@ -445,49 +592,77 @@ function down(why) {
   send("server-down", { text: `[grog] ${why}` });
 }
 
-// EMBEDDED: the spine is our CHILD. Its stdin is the write target, its stdout is
-// the NDJSON stream, its stderr is echoed with a prefix. GROG_SERVER_NO_SOCKET
-// stops it from also binding a TCP port.
+// SPAWNED: the spine is our CHILD, but a DAEMON — there is no stdio channel.
+// Its stdin EOF is its DESIGNED SHUTDOWN, and that is what a detach used to do
+// (closing the pipe took the spine down ~3s later — measured). So a spawned
+// spine is started with GROG_SERVER_DAEMON=1: it binds its Unix socket and
+// publishes its rendezvous, and we ATTACH to it over the socket exactly as we
+// would to a standing spine. A detach then closes only the connection, and the
+// tray is the handle to the child that keeps it running.
 function spawnSpine() {
   connecting = true;
   ownSpine = true;   // we created it, so `shutdown` may end it — nothing else may
-  mode = "embedded";
+  mode = "spawned";
   console.log(`[grog-client] spawning spine (${GROG_HOME}): ${SPINE_CMD} ${SPINE_ARGS.join(" ")}`);
-  spine = spawn(SPINE_CMD, SPINE_ARGS, {
+  const child = spawn(SPINE_CMD, SPINE_ARGS, {
     cwd: GROG_HOME,
     env: Object.assign({}, process.env, SPINE_ENV_EXTRA),
     windowsHide: true,
+    // No stdio: a daemon ignores stdin. stdout/stderr are pipes so its logs
+    // still reach ours.
+    stdio: ["ignore", "pipe", "pipe"],
     // POSIX only: make the spine lead its own process group so killSpineTree can
     // signal the WHOLE tree. Not on Windows (detached there would pop a console
     // despite windowsHide); Windows gets an explicit `taskkill /T` instead.
     detached: process.platform !== "win32",
   });
-  pump(spine.stdout);
-  spine.stderr.on("data", (b) => {
-    const line = `[grog-spine] ${b}`;
-    process.stderr.write(line);
-    LOG.write(line);          // the spine's diagnostics belong in the log file
-  });
+  spine = child;
+  const tee = (b) => { const line = `[grog-spine] ${b}`; process.stderr.write(line); LOG.write(line); };
+  child.stdout.on("data", tee);
+  child.stderr.on("data", tee);
   // A spawn error (ENOENT: `java`/`clojure` missing from PATH) fires here with
   // NO 'spawn' event and NO 'exit' event. Left unhandled, nothing is logged or
   // rescheduled, so every renderer call re-enters connect() and respawns
   // instantly — a 1000/sec storm that looks like a hang. Report the reason and
   // back off like any other lost transport.
-  spine.on("error", (e) => {
+  child.on("error", (e) => {
     connecting = false;
     console.error(`[grog-client] spine SPAWN FAILED (${SPINE_CMD}): ${e.message}`);
-    spine = null;
+    if (spine === child) { spine = null; ownSpine = false; }
     down(`spine failed to start: ${e.message}`);
     scheduleRetry();
   });
-  spine.on("spawn", () => { sock = spine.stdin; onReady(`child pid ${spine.pid}`); });
-  spine.on("exit", (code, sig) => {
-    spine = null;
-    ownSpine = false;
+  child.on("exit", (code, sig) => {
+    if (spine === child) { spine = null; ownSpine = false; }
+    if (detachedChild && detachedChild.pid === child.pid) detachedChild = null;
     if (!connected && !sock) return;   // start-up failure already reported
     down(`spine exited (code ${code}${sig ? ", " + sig : ""})`);
     scheduleRetry();                   // client-owned spine died: bring it back
   });
+  // WAIT FOR ITS SOCKET, THEN ATTACH. The daemon binds the socket a moment
+  // after the process exists; attaching before that is ECONNREFUSED and the
+  // ladder would spawn a SECOND spine. So poll, with a deadline: a spine that
+  // never listens is a failed spawn, not a reason to wait forever.
+  const deadline = Date.now() + 60000;
+  const poll = setInterval(() => {
+    if (spine !== child) { clearInterval(poll); return; }     // it exited
+    const ep = readRendezvous();
+    const path = (ep && ep.socket && socketExists(ep.socket)) ? ep.socket
+               : (socketExists(SOCKET_PATH) ? SOCKET_PATH : null);
+    if (path) {
+      clearInterval(poll);
+      spawnedLabel = `child pid ${child.pid}`;
+      attachSocket(path);
+      return;
+    }
+    if (Date.now() > deadline) {
+      clearInterval(poll);
+      down(`spine did not start listening within 60s (pid ${child.pid})`);
+      try { killSpineTree(child.pid); } catch { /* best effort */ }
+      if (spine === child) { spine = null; ownSpine = false; }
+      scheduleRetry();
+    }
+  }, 100);
 }
 
 // ATTACH over the Unix-domain socket: the local spine, and the transport with no
@@ -563,6 +738,7 @@ function attachTcp({ host, port, token }) {
 }
 
 function scheduleRetry() {
+  if (detached) return;   // the user asked to be off it: do not crawl back
   if (retryTimer || connected || connecting) return;
   retryAttempts += 1;
   const delay = retryDelay;
@@ -574,6 +750,12 @@ function scheduleRetry() {
 }
 
 const call = async (method, params) => {
+  // A DETACHED WINDOW DOES NOT DIAL. It used to retry the ladder here, so a
+  // renderer call after a detach silently re-attached the window; the error
+  // says the user's own action is the reason, not an unreachable spine.
+  if (detached) {
+    throw new Error("detached from the spine — reattach in the spine control");
+  }
   if (!connected || !sock) {
     connect();
     const ok = await Promise.race([
@@ -990,6 +1172,12 @@ function offerConfigCreation() {
 ipcMain.handle("grog:call", (_e, method, params) => call(method, params));
 ipcMain.handle("grog:focused", () => !!(win && win.isFocused()));
 ipcMain.handle("grog:socket-path", () => SOCKET_PATH);
+// THE SPINE CONTROL's two actions: un-hook THIS WINDOW, and hook it back.
+// They are the window's attachment, never the spine's lifecycle — nothing here
+// stops, starts or kills a spine (that is `grog-server --stop`, systemd, and the
+// one teardown `shutdown()` runs on exit).
+ipcMain.handle("grog:spine-detach", () => detach());
+ipcMain.handle("grog:spine-reattach", () => reattach());
 
 // THE WINDOW TITLE is the ACTIVE CONVERSATION, so the OS taskbar, the window
 // switcher and the alt-tab list say which of several grog windows you are
@@ -1197,17 +1385,31 @@ function killSpineTree(pid) {
 // sessions we never owned. So: detach always, kill only what we created.
 function shutdown(reason) {
   if (sock) sock.end();
-  const pid = ownSpine && spine && spine.pid;
+  hideTray();
+  // A spine we spawned and then detached from is STILL OURS TO STOP on exit
+  // (the ownership rule: never a spine we only attached to).
+  const pid = (ownSpine && spine && spine.pid)
+    || (detachedChild && detachedChild.own && detachedChild.pid);
   console.log(`[grog-client] shutdown (${reason})${pid ? "" : " — attached, not ours to stop"} (mode ${mode})`);
   if (!pid) { LOG.close(); app.quit(); return; }
+  // THE SPINE IS A DAEMON NOW: closing our socket does not stop it, so signal it
+  // straight away (SIGTERM → its shutdown hook un-publishes and closes sessions;
+  // killSpineTree escalates to SIGKILL only if it outlives 2s).
+  killSpineTree(pid);
   setTimeout(() => {
-    killSpineTree(pid);
     LOG.close();          // flush the log before the process goes away
     app.quit();
   }, 2500);
 }
 
-app.on("window-all-closed", () => shutdown("window-all-closed"));
+app.on("window-all-closed", () => {
+  // DETACHED, WITH THE TRAY UP: the window went away, but this process is now
+  // the TRAY — that is the whole point of detaching and leaving the spine
+  // running. Closing the window must not quit the tray (the spine would be
+  // left with no way back to it from here).
+  if (detached && tray) { console.log("[grog-client] window closed while detached; staying in the tray"); return; }
+  shutdown("window-all-closed");
+});
 
 // A signalled client (Ctrl-C in the launcher console, a test harness, a task
 // manager kill) must ALSO reap — the spine leads its own process group, so a
