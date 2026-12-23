@@ -33,6 +33,8 @@
 ;; --- node has no DOM: stub exactly what the send path touches ----------------
 
 (defonce ^:private sent (atom []))
+;; the spine control's two top-level calls, in order: :detach / :reattach
+(defonce ^:private spine-calls (atom []))
 
 ;; Every `setTitle` the renderer asked the main process for, in order. The window
 ;; title is the one thing here that is neither an RPC to the spine nor a render,
@@ -74,6 +76,13 @@
                            ;; is the only part of "the app exits" a renderer test
                            ;; can observe.
                            :quit (fn [] (when quit-stub (quit-stub)) (js/Promise.resolve true))
+                           ;; the SPINE CONTROL: detach/reattach THIS WINDOW.
+                           ;; Top-level members, like `quit` — they are the
+                           ;; window's attachment, not RPCs to the spine.
+                           :spineDetach (fn [] (swap! spine-calls conj :detach)
+                                              (js/Promise.resolve #js {:detached true}))
+                           :spineReattach (fn [] (swap! spine-calls conj :reattach)
+                                             (js/Promise.resolve #js {:detached false}))
                            ;; the OS window title: a top-level member, like
                            ;; `quit`, not an RPC to the spine
                            :setTitle (fn [text]
@@ -114,28 +123,34 @@
                                     ", got " (pr-str actual)))))))
 
 (defn- context-title
-  "The two-bar context widget's tooltip, or nil when the widget did not render."
+  "The one-bar context widget's tooltip, or nil when the widget did not render."
   [html]
   (second (re-find #"title=\"(context window[^\"]*)\"" html)))
 
 (defn- bar-tag?
   "True when `html` has a div carrying `cls` AND the given inline width, e.g.
-  `(bar-tag? html \"bg-slate-400\" \"81%\")` — the current bar — or
-  `(bar-tag? html \"bg-slate-400\" \"81%\" :dim)` — the previous-step bar,
-  which is the same colour at half opacity. Order of `class`/`style` is not
-  assumed: it inspects each rendered tag rather than one regex over the page.
+  `(bar-tag? html \"bg-slate-400\" \"81%\")` — the context FILL. Order of
+  `class`/`style` is not assumed: it inspects each rendered tag rather than one
+  regex over the page."
+  [html cls width]
+  (boolean
+   (some (fn [tag]
+           (and (str/includes? tag cls)
+                (str/includes? tag (str "width:" width))))
+         (re-seq #"<div[^>]*>" html))))
 
-  The two bars now share a colour (both are the status-bar text colour), so the
-  two roles have to be told apart by the thing that ACTUALLY differs between
-  them: the `opacity-50` class on the previous-step bar."
-  [html cls width & [role]]
-  (let [dim? (= :dim role)]
-    (boolean
-     (some (fn [tag]
-             (and (str/includes? tag cls)
-                  (str/includes? tag (str "width:" width))
-                  (= dim? (str/includes? tag "opacity-50"))))
-           (re-seq #"<div[^>]*>" html)))))
+(defn- tick-tag?
+  "True when `html` has the previous-step TICK: a div carrying `bg-slate-200`
+  at inline `left:<pct>%` — a 1px full-height mark positioned by `left` and
+  centred with `translateX(-50%)`, NOT a second fill with a width. That is the
+  difference the one-bar widget turns on, so it is what is asserted."
+  [html pct]
+  (boolean
+   (some (fn [tag]
+           (and (str/includes? tag "bg-slate-200")
+                (str/includes? tag "w-px")
+                (str/includes? tag (str "left:" pct))))
+         (re-seq #"<div[^>]*>" html))))
 
 (defn- sub        [] @(rf/subscribe [:db]))
 (defn- needed?    [] @(rf/subscribe [:bootstrap-needed?]))
@@ -170,6 +185,614 @@
   (rf/dispatch-sync [:input text])
   (rf/dispatch-sync [:send])
   (tick))
+
+(defn- tree-checks
+  "THE PROJECT RAIL's checks, in their own promise chain: the analyzer hit its
+  recursion limit (StackOverflowError) once these were added to the main
+  chain's nested `->`."
+  []
+  (-> (js/Promise.resolve)
+;; THE PROJECT RAIL — a slack-like tree: project rows with their sessions
+;; under them. The tab strip could only show what THIS window held, so a
+;; parked session (the whole point of parking) was reachable only through a
+;; dialog, and a project with three sessions showed three same-named tabs.
+(.then (fn [_]
+         (println "\nthe project rail: a tree of projects and their sessions:")
+         (rf/dispatch-sync
+          [:renderer-test/seed
+           {:active "a1"
+            :order ["a1"]
+            :sessions {"a1" {:id "a1" :project "alpha" :input ""}}
+            :projects [{:name "alpha"} {:name "beta"} {:name "empty"}]
+            :session-list [{:id "a1" :project "alpha" :state "running" :live? true :updated-at 3}
+                           {:id "a2" :project "alpha" :state "parked" :updated-at 2
+                            :last-user "an earlier conversation"}
+                           {:id "b1" :project "beta" :state "parked" :updated-at 1
+                            :last-user "beta's conversation"}]}])
+         (settle)))
+(.then (fn [_]
+         (let [rows @(rf/subscribe [:projects-tree])
+               html (rdom-server/render-to-string [core/sidebar])
+               txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+           (check! "the tree has one row per project that has sessions"
+                   ["alpha" "beta"] (mapv :project rows))
+           (check! "…and a project with nothing in it is NOT a row"
+                   false (boolean (some #(= "empty" (:project %)) rows)))
+           (check! "alpha carries both of its sessions, newest first"
+                   ["a1" "a2"] (mapv :id (:sessions (first rows))))
+           (check! "the project with a tab open is expanded"
+                   false (:collapsed? (first rows)))
+           (check! "…and a project with no tab starts collapsed"
+                   true (:collapsed? (second rows)))
+           (check! "the rail PAINTS the project names"
+                   true (boolean (and (re-find #"alpha" txt) (re-find #"beta" txt))))
+           (check! "…and the session under its project when expanded"
+                   true (boolean (re-find #"an earlier conversation" txt)))
+           (check! "…and the COLLAPSED project's session is not painted"
+                   false (boolean (re-find #"beta's conversation" txt))))))
+
+(.then (fn [_]
+         (println "\nthe rail: collapsing a project hides its sessions:")
+         (rf/dispatch-sync [:tree-collapse-toggle "alpha"])
+         (settle)))
+(.then (fn [_]
+         (let [rows @(rf/subscribe [:projects-tree])
+               txt (-> (rdom-server/render-to-string [core/sidebar])
+                       (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+           ;; alpha has a session in THIS window, so its default is EXPANDED —
+           ;; toggling it is the flip away from that default, so it collapses.
+           (check! "toggling a project with a session open COLLAPSES it"
+                   true (:collapsed? (first rows)))
+           (check! "…and its sessions leave the rail"
+                   false (boolean (re-find #"an earlier conversation" txt))))
+         (rf/dispatch-sync [:tree-collapse-toggle "beta"])
+         (settle)))
+(.then (fn [_]
+         (let [rows @(rf/subscribe [:projects-tree])]
+           ;; beta has no session in this window, so its default is COLLAPSED —
+           ;; toggling it is the flip away from that default, so it expands.
+           (check! "toggling a collapsed project EXPANDS it"
+                   false (:collapsed? (second rows))))))
+
+;; THREE SECTIONS IN THE RAIL: pinned (always the same spot), recent (the LRU
+;; shortlist of what you are switching between), then everything else in ALPHA
+;; order.
+;;
+;; THE RECENT SECTION IS THE SPINE'S SHORTLIST, not a timestamp window: each
+;; project row carries a `:recent` RANK from the `projects` answer (0 = most
+;; recently switched to), and the client only reads it. So the test seeds the
+;; RANK, and that there is no clock in the rule is the point — a session's
+;; `:updated-at` is deliberately irrelevant here (see the last check).
+(.then (fn [_]
+         (println "\nthe rail's three sections:")
+         (rf/dispatch-sync
+          [:renderer-test/seed
+           {:active "a1" :order ["a1"]
+            :sessions {"a1" {:id "a1" :project "alpha" :input ""}}
+            :projects [{:name "zeta" :pinned true :recent 5}  ; pinned beats recent
+                       {:name "beta" :pinned true}           ; pinned, not on list
+                       {:name "alpha" :recent 0}             ; top of the list
+                       {:name "gamma" :recent 1}             ; second
+                       {:name "delta" :recent 2}             ; third
+                       {:name "cms-wave"}]                   ; not on the list
+            :session-list
+            [{:id "a1" :project "alpha" :state "running" :live? true :updated-at 30}
+             {:id "g1" :project "gamma" :state "parked" :updated-at 20}
+             {:id "d1" :project "delta" :state "parked" :updated-at 10}
+             {:id "c1" :project "cms-wave" :state "parked" :updated-at 5000}
+             {:id "z1" :project "zeta" :state "parked" :updated-at 9999}
+             {:id "b1" :project "beta" :state "parked" :updated-at 1}]}])
+         (settle)))
+(.then (fn [_]
+         (let [rows @(rf/subscribe [:projects-tree])
+               html (rdom-server/render-to-string [core/sidebar])
+               txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+           (check! "the pinned projects come FIRST, by name"
+                   ["beta" "zeta"] (mapv :project (filter #(= :pinned (:section %)) rows)))
+           (check! "…then the recent ones, in the SHORTLIST's order (the LRU rank)"
+                   ["alpha" "gamma" "delta"]
+                   (mapv :project (filter #(= :recent (:section %)) rows)))
+           (check! "…then the rest, in ALPHA order"
+                   ["cms-wave"]
+                   (mapv :project (filter #(= :other (:section %)) rows)))
+           (check! "the tree's order IS the sections, pinned first"
+                   ["beta" "zeta" "alpha" "gamma" "delta" "cms-wave"]
+                   (mapv :project rows))
+           (check! "a pinned project is NEVER also in the recent section"
+                   false (boolean (some #(and (:pinned? %) (not= :pinned (:section %))) rows)))
+           ;; A PROJECT WITH NO SESSIONS IS NOT A ROW AT ALL (the rule the
+           ;; rail already had), and it is certainly not in Recent — a
+           ;; directory you made and never used is not "recent".
+           (check! "a project with NO sessions is not a row, so not Recent"
+                   [] (filterv #(= "emptyp" (:project %)) rows))
+           (check! "the rail PAINTS the pinned heading"
+                   true (boolean (re-find #"Pinned" txt)))
+           (check! "…and the recent heading"
+                   true (boolean (re-find #"Recent" txt)))
+           (check! "…and the other heading"
+                   true (boolean (re-find #"Projects" txt)))
+           (check! "the pinned rows carry the filled star, so the state is visible"
+                   true (boolean (re-find #"★" txt)))
+           (check! "…and an unpinned row the hollow one"
+                   true (boolean (re-find #"☆" txt)))
+           ;; IT IS SWITCHING, NOT ACTIVITY: cms-wave has the NEWEST
+           ;; :updated-at of any session here (5000, and zeta 9999) and is NOT
+           ;; on the shortlist, so it is `other` — a timestamp window would
+           ;; have put it in Recent, which is the behaviour this replaced.
+           (check! "a project with the newest activity but OFF the shortlist is OTHER"
+                   :other (:section (first (filter #(= "cms-wave" (:project %)) rows))))
+           (check! "…and a pinned project that IS on the shortlist is still PINNED"
+                   :pinned (:section (first (filter #(= "zeta" (:project %)) rows)))))))
+
+;; CLICKING A PARKED SESSION IN THE RAIL LOADS IT. A parked session has no tab
+;; in this window, so `:select-tab` alone would set `:active` to an id with no
+;; session behind it — an empty transcript and every prompt failing.
+;; `:tree-open-session` picks: switch when the tab is here, load when it is not.
+(.then (fn [_]
+         (println "\nclicking a parked session in the rail loads it:")
+         (rf/dispatch-sync [:renderer-test/seed
+                            {:active "a1" :order ["a1"]
+                             :sessions {"a1" {:id "a1" :project "alpha" :input ""}}
+                             :projects [{:name "alpha"} {:name "beta"}]
+                             :session-list [{:id "a1" :project "alpha" :state "running" :live? true :updated-at 3}
+                                            {:id "b1" :project "beta" :state "parked" :updated-at 1}]}])
+         (reset! sent [])
+         (rf/dispatch [:tree-open-session "b1" "beta" false])
+         (settle)))
+(.then (fn [_]
+         (check! "a parked session with no tab is RESUMED by id"
+                 ["resume"] (filterv #(= "resume" %) (mapv first @sent)))
+         (check! "…and the resume asked for that session"
+                 "b1" (:id (second (first @sent))))
+         (reset! sent [])
+         (rf/dispatch [:tree-open-session "a1" "alpha" true])
+         (settle)))
+(.then (fn [_]
+         (check! "a session this window holds is SWITCHED, NOT reloaded"
+                 [] (filterv #(= "resume" %) (mapv first @sent)))
+         (check! "…and it is the active one"
+                 "a1" @(rf/subscribe [:active]))))
+
+;; RIGHT-CLICK is where a session's actions live — the row click is the
+;; OPEN, so a menu over the row is the one surface that can grow.
+(.then (fn [_]
+         (println "\nthe rail: right-click opens a session's menu:")
+         (rf/dispatch-sync [:ctx-menu-open {:x 100 :y 200 :id "a2" :project "alpha"}])
+         (settle)))
+(.then (fn [_]
+         (let [html (rdom-server/render-to-string [core/sidebar])
+               txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+           (check! "the menu opens for that session"
+                   "a2" (:id @(rf/subscribe [:ctx-menu])))
+           (check! "…with the session's project named"
+                   true (boolean (re-find #"alpha" txt)))
+           (check! "…and the actions this rail has: open, park, delete"
+                   true (boolean (and (re-find #"open" txt)
+                                      (re-find #"park" txt)
+                                      (re-find #"delete…" txt))))
+           (check! "…positioned at the pointer"
+                   true (boolean (re-find #"left:100px" html)))
+           (check! "…and its delete is NOT yet confirmed"
+                   false (:confirm? @(rf/subscribe [:ctx-menu]))))))
+(.then (fn [_]
+         (println "\nthe rail: delete asks a second time:")
+         (rf/dispatch-sync [:ctx-menu-confirm "a2"])
+         (settle)))
+(.then (fn [_]
+         (let [html (rdom-server/render-to-string [core/sidebar])
+               txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+           (check! "a second press asks in place"
+                   true (boolean (re-find #"delete this conversation\?" txt)))
+           (check! "…and offers yes / no"
+                   true (boolean (and (re-find #"yes" txt) (re-find #"no" txt)))))))
+(.then (fn [_]
+         (reset! sent [])
+         (rf/dispatch [:ctx-menu-close])
+         (settle)))
+(.then (fn [_]
+         (check! "closing the menu clears it"
+                 nil (:ctx-menu (sub)))
+         (check! "…and no RPC was sent by opening or closing it"
+                 [] (mapv first @sent)))
+       ;; the chain's last step must still resolve to a promise: `check!` returns
+       ;; nil, and the caller chains a `.then` onto what `tree-checks` resolves.
+       (tick))))
+
+;; THE PROJECT ROW'S RIGHT-CLICK IS THE PROJECT MENU, NOT THE SESSION MENU.
+;; The report: "deleting a project (right click menu) should actually delete the
+;; project". The project row opened the SESSION menu on its first session, so
+;; 'delete…' deleted a CONVERSATION and the project was never deleted at all.
+(defn- project-menu-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (println "\nthe rail: right-click a PROJECT row is the project menu:")
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:active "a1" :order ["a1"]
+                  :sessions {"a1" {:id "a1" :project "alpha" :input ""}}
+                  :projects [{:name "alpha"} {:name "beta" :pinned true}]
+                  :session-list [{:id "a1" :project "alpha" :state "running" :live? true}
+                                 {:id "b1" :project "beta" :state "parked"}]}])
+               (settle)))
+      (.then (fn [_]
+               ;; right-click on the PROJECT row "beta" (pinned)
+               (rf/dispatch-sync [:ctx-menu-open {:x 50 :y 60 :kind :project
+                                                   :project "beta" :pinned? true}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/sidebar])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the menu opened for the PROJECT (kind :project)"
+                         :project (:kind @(rf/subscribe [:ctx-menu])))
+                 (check! "…and it names the PROJECT, not a session id"
+                         "beta" (:project @(rf/subscribe [:ctx-menu])))
+                 (check! "…and it offers delete the PROJECT (not a conversation)"
+                         true (boolean (re-find #"delete project…" txt)))
+                 (check! "…and does NOT offer the session's park/delete"
+                         false (boolean (re-find #"delete this conversation\?" txt)))
+                 (check! "…and pin/unpin is there, named for the pinned state"
+                         true (boolean (re-find #"unpin" txt))))
+               (tick)))
+      ;; the second press asks, in the PROJECT's words
+      (.then (fn [_]
+               (rf/dispatch-sync [:ctx-menu-confirm "beta"])
+               (tick)))
+      (.then (fn [_]
+               (let [txt (-> (rdom-server/render-to-string [core/sidebar])
+                             (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "a second press asks in the PROJECT's words"
+                         true (boolean (re-find #"delete this project\?" txt)))
+                 (check! "…and offers yes / no"
+                         true (boolean (and (re-find #"yes" txt) (re-find #"no" txt)))))
+               (tick)))
+      ;; the YES deletes the PROJECT: `:project-delete` -> the spine's delete-project
+      (.then (fn [_]
+               (reset! sent [])
+               (stub! {"delete-project" {:deleted true :name "beta"}
+                       "projects" [{:name "alpha"}]})
+               (rf/dispatch-sync [:project-delete "beta" true])
+               (settle)))
+      (.then (fn [_]
+               (check! "yes DELETES THE PROJECT on the spine (with :confirm? true)"
+                       [["delete-project" {:name "beta" :confirm? true}]]
+                       (filterv #(= "delete-project" (first %)) @sent))
+               (check! "…never a session destroy"
+                       [] (filterv #(= "destroy" (first %)) @sent))
+               (check! "…the project's row is gone"
+                       ["alpha"] (mapv :name @(rf/subscribe [:projects])))))
+      ;; a project with NO sessions can still be right-clicked (it used to be
+      ;; impossible: the old handler returned early when the project had no rows)
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:active "a1" :order ["a1"]
+                  :sessions {"a1" {:id "a1" :project "alpha" :input ""}}
+                  :projects [{:name "alpha"} {:name "empty-one"}]
+                  :session-list [{:id "a1" :project "alpha" :state "running" :live? true}]}])
+               (settle)))
+      (.then (fn [_]
+               (rf/dispatch-sync [:ctx-menu-open {:x 10 :y 20 :kind :project
+                                                   :project "empty-one"}])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/sidebar])]
+                 (check! "a project with NO sessions still has the project menu"
+                         true (boolean (and (re-find #"delete project…" html)
+                                            (re-find #"empty-one" html)))))
+               (tick)))))
+
+;; THE WORKING SET — the handful of sessions you are switching between, newest
+;; look first. Three things the user asked for, each one a check:
+;;   * a look (a switch) puts that session at the FRONT, once, capped at 8
+;;   * the keys walk the SET, not the tab order (the gaps are not steps)
+;;   * the strip is the monitor: a chip per session with its dot, hidden below two
+;;
+;; SPLIT INTO THREE SHORT CHAINS, one per claim. `main`'s chain already runs
+;; against the CLJS analyzer's nesting limit (see the note in `main` about
+;; `tree-checks`), and a single chain of .then's for all of this blew it
+;; (StackOverflowError in analyze-fn-method). Each part is its own function and
+;; its own chain.
+
+(defn- ws-seed! [ids active ws]
+  (rf/dispatch-sync
+   [:renderer-test/seed
+    {:active active :order ids
+     :sessions (into {} (map (fn [id]
+                               [id {:id id :project (str "p-" id)
+                                    :input "" :attachments []}])
+                             ids))
+     :working-set ws}])
+  (settle))
+
+(defn- ws-step! [ev]
+  ;; `settle`, not one `tick`: `:jump` and `:cycle` return a `{:dispatch
+  ;; [:select-tab …]}` effect, which re-frame runs on its own tick. Waiting one
+  ;; macrotask after the dispatch was enough most of the time and not always —
+  ;; a flaky failure on "the jump went through the ONE switch path" (it reads
+  ;; `sent`, which the async `:select-tab` fills).
+  (rf/dispatch-sync ev)
+  (settle))
+
+;; (1) a look puts that session at the FRONT, once, capped at 8
+(defn- working-set-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_] (ws-seed! ["s1" "s2" "s3" "s4"] "s1" [])))
+      (.then (fn [_]
+               (println "\nthe working set: looks, order, cap:")
+               (ws-step! [:select-tab "s2"])))
+      (.then (fn [_]
+               (check! "a switch puts that session at the FRONT of the set"
+                       ["s2"] (:working-set (sub)))
+               (ws-step! [:select-tab "s3"])))
+      (.then (fn [_]
+               (check! "…and a second look is at the front, the first behind it"
+                       ["s3" "s2"] (:working-set (sub)))
+               (ws-step! [:select-tab "s2"])))
+      (.then (fn [_]
+               (check! "re-looking at one already in the set MOVES it to the front"
+                       ["s2" "s3"] (:working-set (sub)))
+               (check! "…and it is not in the set twice"
+                       (count (:working-set (sub)))
+                       (count (distinct (:working-set (sub)))))
+               (tick)))
+      (.then (fn [_]
+               ;; the set is capped at 8: 12 looks leave the newest 8
+               (let [ids (mapv #(str "w" %) (range 12))]
+                 (ws-seed! (vec (concat ["s1"] ids)) "s1" [])
+                 (doseq [id ids] (ws-step! [:select-tab id]))
+                 (check! "the set holds no more than 8" 8 (count (:working-set (sub))))
+                 (check! "…newest look first" "w11" (first (:working-set (sub))))
+                 (check! "…and the oldest fell off" false
+                         (boolean (some #{"w0"} (:working-set (sub))))))
+               (tick)))))
+
+;; (2) the KEYS walk the SET, not the tab order — and a walk does not reorder
+;; the ring it is walking (an LRU that re-fronts on every step alternates
+;; A, B, A, B forever and never reaches C, which is the one thing the ring is
+;; FOR).
+(defn- working-set-keys-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (let [ws (:working-set (sub))
+                     tabs (:order (sub))]
+                 (check! "the set order and the tab order differ (so the next check means something)"
+                         false (= ws tabs))
+                 (reset! sent [])
+                 (ws-step! [:jump 1]))))
+      (.then (fn [_]
+               (check! "Ctrl+1 jumps to the FIRST of the WORKING SET, not the tab order"
+                       "w11" (:active (sub)))
+               (check! "…and a JUMP does not reorder the ring it is walking"
+                       "w11" (first (:working-set (sub))))
+               (check! "…and the jump went through the ONE switch path: `:select-tab`
+                         (it watches / unwatches rather than setting :active itself)"
+                       true (boolean (some #{"watch"} (mapv first @sent))))
+               (ws-step! [:jump 2])))
+      (.then (fn [_]
+               (check! "Ctrl+2 jumps to the SECOND of the set"
+                       "w10" (:active (sub)))
+               (ws-step! [:cycle 1])))
+      (.then (fn [_]
+               (check! "Ctrl+Tab moves to the NEXT in the set"
+                       "w9" (:active (sub)))
+               (check! "…and the ring is unchanged by the walk (it is a RING, not an LRU)"
+                       "w11" (first (:working-set (sub))))
+               (ws-step! [:cycle 1])))
+      (.then (fn [_]
+               (check! "Ctrl+Tab again reaches the THIRD in the ring (not back to the first)"
+                       "w8" (:active (sub)))
+               (ws-step! [:cycle -1])))
+      (.then (fn [_]
+               (check! "…and Ctrl+Shift+Tab steps back to the one you were on"
+                       "w9" (:active (sub)))
+               (tick)))))
+
+;; (3) the strip is the MONITOR: a chip per session with its state dot and its
+;; jump number, hidden below two; and a chip click goes through the one switch
+;; path (`:tree-open-session`), never resuming a session this window holds
+(defn- working-set-strip-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (ws-seed! ["s1" "s2" "s3"] "s1" [])
+               (ws-step! [:select-tab "s2"])
+               (ws-step! [:select-tab "s3"])))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/working-set-strip])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the strip renders a chip for each session you looked at" 2
+                         (count (re-seq #"max-w-\[12rem\]" html)))
+                 (check! "…in the order you looked, newest first" true
+                         (boolean (re-find #"p-s3.*p-s2" txt)))
+                 (check! "…with a dot on each chip — the state, the same vocabulary"
+                         true (boolean (re-find #"bg-emerald-500/50" html)))
+                 (check! "…and the jump number on each chip (the key is visible where you would use it)"
+                         true (boolean (re-find #"Ctrl\+1" html))))
+               (tick)))
+      ;; HIDDEN below two — one chip is not a shortlist
+      (.then (fn [_]
+               (ws-seed! ["s1" "s2"] "s1" ["s1"])
+               (tick)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/working-set-strip])]
+                 ;; the marker is a CHIP's own class, not the removed label:
+                 ;; the strip has no caption any more, so a check on one would
+                 ;; pass while the strip was visible (a vacuous assertion).
+                 (check! "the strip is HIDDEN when the set has fewer than two" false
+                         (boolean (re-find #"max-w-\[12rem\]" html)))
+                 (tick))))
+      (.then (fn [_]
+               (ws-seed! ["s1" "s2"] "s1" [])
+               (ws-step! [:select-tab "s2"])))
+      (.then (fn [_]
+               (reset! sent [])
+               (rf/dispatch [:working-set-goto "s1"])
+               (settle)))
+      (.then (fn [_]
+               (check! "a chip click RESUMES nothing by id — it is one switch path"
+                       [] (filterv #(= "resume" %) (mapv first @sent)))
+               (check! "…and it switches to that session"
+                       "s1" (:active (sub)))
+               (check! "…and that switch is now the front of the set"
+                       "s1" (first (:working-set (sub))))
+               (tick)))))
+
+;; A CHIP FOR A SESSION WITH NO TAB IN THIS WINDOW. The working set outlives
+;; a closed tab, and the spine knows every parked session — `:select-tab` alone
+;; would set `:active` to an id with no tab behind it (an empty transcript,
+;; every prompt failing). It goes through `:tree-open-session`, which LOADS a
+;; session with no tab.
+(defn- working-set-notab-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:active "s1" :order ["s1"]
+                  :sessions {"s1" {:id "s1" :project "p-s1" :input "" :attachments []}}
+                  :working-set ["s1" "s9"]
+                  :session-list [{:id "s9" :project "parked-proj" :state "parked"
+                                  :live? false}]}])
+               (settle)))
+      (.then (fn [_]
+               ;; the strip renders a chip for a session with NO tab here — the
+               ;; spine's list is where its project comes from, so the chip can
+               ;; say which one it is (and load it)
+               (let [html (rdom-server/render-to-string [core/working-set-strip])]
+                 (check! "the strip renders a chip for a session with NO tab here" true
+                         (boolean (re-find #"parked-proj" html))))
+               (reset! sent [])
+               (rf/dispatch [:working-set-goto "s9" "parked-proj" false])
+               (settle)))
+      (.then (fn [_]
+               (check! "a chip for a session with no tab here LOADS it (resume)"
+                       true (boolean (some #(= "resume" %) (mapv first @sent))))
+               (check! "…and asks for that session"
+                       "s9" (some #(when (= "resume" (first %)) (:id (second %))) @sent)))
+               (tick))))
+
+;; THE RAIL FOLDS. `:rail-folded?` collapses the column to a 36px strip of its
+;; OWN controls (the spine dot and the way back) and gives the conversation the
+;; width; the tree is not rendered while it is folded (a hidden `w-60` div would
+;; still take the space it was hiding in).
+(defn- rail-fold-checks []
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:opened? true :connected? true :active "s1" :order ["s1"]
+                  :sessions {"s1" {:id "s1" :project "p" :input "" :attachments []}}
+                  :projects [{:name "p"}]
+                  :session-list [{:id "s1" :project "p" :state "running" :live? true}]
+                  :rail-folded? false}])
+               (settle)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/sidebar])]
+                 (check! "open, the rail is the full width" true
+                         (boolean (re-find #"w-60" html)))
+                 (check! "…and PAINTS the tree" true
+                         (boolean (re-find #">Projects</div>" html)))
+                 (check! "…and carries the fold control" true
+                         (boolean (re-find #"Fold the projects rail" html)))
+                 (rf/dispatch-sync [:toggle-rail])
+                 (tick))))
+      (.then (fn [_]
+               (check! "toggling FOLDS it" true
+                       (:rail-folded? (sub)))
+               (let [html (rdom-server/render-to-string [core/sidebar])]
+                 (check! "folded, the rail is a narrow strip" true
+                         (boolean (re-find #"w-9" html)))
+                 (check! "…and does NOT paint the tree" false
+                         (boolean (re-find #">Projects</div>" html)))
+                 (check! "…but still shows the spine dot (the state you must not lose)"
+                         true (boolean (re-find #"rounded-full" html)))
+                 (check! "…and the way back" true
+                         (boolean (re-find #"Unfold the projects rail" html)))
+                 (check! "…and nothing in the strip is the word detached/unreachable"
+                         false (boolean (re-find #"unreachable" html))))
+               (rf/dispatch-sync [:toggle-rail])
+               (tick)))
+      (.then (fn [_]
+               (check! "toggling again UNFOLDS it" false (:rail-folded? (sub)))
+               (tick)))))
+
+(defn- watch-leak-checks []
+  ;; THE "open" BADGE ON A SESSION ROW IS `watchers > 0` — and `:open-ok` (a
+  ;; session opened from the rail, a dialog or the working set) watched without
+  ;; ever unwatching. So every session you had ever opened kept its watcher
+  ;; count for good, and every one of them showed "open".
+  ;;
+  ;; The pair is ONE function now (`move-watch!`), shared with `:select-tab`.
+  (-> (js/Promise.resolve)
+      (.then (fn [_]
+               (println "\nthe watched session moves with the focus:")
+               (stub! {"open" {:id "s#2" :project "p" :status "idle"
+                               :model "m" :trust false :running? false
+                               :version "grog 0.4.3"}})
+               (reset! sent [])
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:active "s#1" :order ["s#1"]
+                  :sessions {"s#1" {:id "s#1" :project "p" :input "" :attachments []}}
+                  :projects [{:name "p"}]
+                  :session-list [{:id "s#1" :project "p" :state "running"
+                                  :live? true :watchers 1}
+                                 {:id "s#2" :project "p" :state "running"
+                                  :live? true :watchers 0}]}])
+               (settle)))
+      (.then (fn [_]
+               ;; open ANOTHER session from the rail/dialog (the new-tab branch)
+               (rf/dispatch-sync [:open-ok {:id "s#2" :project "p" :status "idle"
+                                            :model "m" :trust false :running? false
+                                            :version "grog 0.4.3"}])))
+      (.then (fn [_] (settle)))
+      (.then (fn [_]
+               (check! "opening a session UNWATCHES the one you were on"
+                       [["unwatch" {:id "s#1"}]]
+                       (filterv #(= "unwatch" (first %)) @sent))
+               (check! "…and watches the one you opened"
+                       [["watch" {:id "s#2"}]]
+                       (filterv #(= "watch" (first %)) @sent))
+               (check! "…so only ONE session is watched after the move"
+                       1 (count (filterv #(= "watch" (first %)) @sent)))
+               ;; now open a third, from the same path, and check that the
+               ;; SECOND is unwatched — the leak' was that none ever was
+               (reset! sent [])
+               (rf/dispatch-sync [:open-ok {:id "s#3" :project "p" :status "idle"
+                                            :model "m" :trust false :running? false
+                                            :version "grog 0.4.3"}])))
+      (.then (fn [_] (settle)))
+      (.then (fn [_]
+               (check! "the second one is unwatched when a third is opened"
+                       [["unwatch" {:id "s#2"}]]
+                       (filterv #(= "unwatch" (first %)) @sent))
+               (check! "…and the third is watched"
+                       [["watch" {:id "s#3"}]]
+                       (filterv #(= "watch" (first %)) @sent))
+               ;; a session whose tab is ASLEEP is not watched (no live session)
+               (reset! sent [])
+               (rf/dispatch-sync
+                [:renderer-test/seed
+                 {:active "t#1" :order ["t#1" "t#2"]
+                  :sessions {"t#1" {:id "t#1" :project "p" :input "" :attachments []
+                                    :asleep? true}
+                             "t#2" {:id "t#2" :project "p" :input "" :attachments []
+                                    :asleep? true}}}])
+               (rf/dispatch-sync [:open-ok {:id "t#2" :project "p" :status "idle"
+                                            :model "m" :trust false :running? false
+                                            :version "grog 0.4.3"}])))
+      (.then (fn [_] (settle)))
+      (.then (fn [_]
+               (check! "an ASLEEP tab is neither unwatched nor watched"
+                       [] (filterv #(#{ "watch" "unwatch"} (first %)) @sent))
+               (tick)))))
+
+(defn- working-set-chain []
+  (-> (working-set-checks)
+      (.then (fn [_] (working-set-keys-checks)))
+      (.then (fn [_] (working-set-strip-checks)))
+      (.then (fn [_] (working-set-notab-checks)))
+      (.then (fn [_] (rail-fold-checks)))
+      (.then (fn [_] (project-menu-checks)))
+      (.then (fn [_] (watch-leak-checks)))))
 
 (defn main [& _]
   (stub!)
@@ -823,11 +1446,11 @@
       ;; patch must reach the session's usage WITHOUT erasing the token and cost
       ;; meters that arrived earlier.
       ;;
-      ;; The current bar is the prompt about to be sent; the baseline bar is the
-      ;; immediately preceding request's context size. On a first report there
-      ;; is no baseline, so the baseline bar is empty. BOTH bars are the status
-      ;; bar's text colour: the current one at full strength, the previous one
-      ;; at half opacity — no red/green direction colouring any more.
+      ;; The fill is the prompt about to be sent; the immediately preceding
+      ;; request's context size is a vertical TICK on the same track. On a first
+      ;; report there is no baseline, so there is no tick at all. Both are the
+      ;; status bar's own text colour — the fill at full strength, the tick a
+      ;; lighter mark — no red/green direction colouring any more.
       (.then (fn [_]
                (rf/dispatch-sync
                 [:ev {:sessionId "s#1" :type "content"
@@ -852,8 +1475,8 @@
                  (check! "…and is NOT coloured for direction (the emerald dot is elsewhere)"
                          true (and (not (bar-tag? html "bg-rose-400" "81%"))
                                    (not (bar-tag? html "bg-emerald-400" "81%"))))
-                 (check! "…and the baseline bar is empty, in the same colour at half strength"
-                         true (bar-tag? html "bg-slate-400" "0%" :dim))
+                 (check! "…and with no baseline yet there is NO tick at all"
+                         false (tick-tag? html "0%"))
                  (check! "…and the tooltip names the exact values and no-baseline state"
                          "context window — now ~104000 tokens (81% of 128000); previous step ~0 tokens (0%). no previous-step baseline yet"
                          (context-title html))
@@ -878,8 +1501,8 @@
                  (check! "growth keeps the current bar the status colour (no direction colour)"
                          true (and (bar-tag? html "bg-slate-400" "100%")
                                    (not (bar-tag? html "bg-rose-400" "100%"))))
-                 (check! "…and the baseline is the preceding step at 81%, half strength"
-                         true (bar-tag? html "bg-slate-400" "81%" :dim))
+                 (check! "…and the baseline is a tick at the preceding step's 81%"
+                         true (tick-tag? html "81%"))
                  (check! "…with the increase named in the tooltip"
                          "context window — now ~130000 tokens (100% of 128000); previous step ~104000 tokens (81%). increased since the previous step"
                          (context-title html)))))
@@ -895,8 +1518,8 @@
                  (check! "a drop below the previous step keeps the same status colour"
                          true (and (bar-tag? html "bg-slate-400" "70%")
                                    (not (bar-tag? html "bg-emerald-400" "70%"))))
-                 (check! "…and the baseline advances to the preceding request at 100%, half strength"
-                         true (bar-tag? html "bg-slate-400" "100%" :dim))
+                 (check! "…and the baseline tick advances to the preceding request's 100%"
+                         true (tick-tag? html "100%"))
                  (check! "…with the decrease named in the tooltip"
                          "context window — now ~90000 tokens (70% of 128000); previous step ~130000 tokens (100%). decreased since the previous step"
                          (context-title html)))))
@@ -911,8 +1534,8 @@
                (let [html (rdom-server/render-to-string [core/status-bar])]
                  (check! "an unchanged size keeps the current bar the status colour"
                          true (bar-tag? html "bg-slate-400" "70%"))
-                 (check! "…and the baseline is at half strength"
-                         true (bar-tag? html "bg-slate-400" "70%" :dim))
+                 (check! "…and the baseline tick sits on the fill's edge at 70%"
+                         true (tick-tag? html "70%"))
                  (check! "…and the tooltip says unchanged"
                          "context window — now ~90000 tokens (70% of 128000); previous step ~90000 tokens (70%). unchanged since the previous step"
                          (context-title html)))))
@@ -979,8 +1602,8 @@
                           (long (:contextBaselineTokens u))])
                  (check! "…and the reopened tab renders the growth bar in the status colour"
                          true (bar-tag? html "bg-slate-400" "50%"))
-                 (check! "…with the baseline bar at 45%, half strength"
-                         true (bar-tag? html "bg-slate-400" "45%" :dim))
+                 (check! "…with the baseline tick at 45%"
+                         true (tick-tag? html "45%"))
                  (check! "…and the tooltip names the snapshot values"
                          "context window — now ~500000 tokens (50% of 1000000); previous step ~450000 tokens (45%). increased since the previous step"
                          (context-title html))
@@ -1823,17 +2446,22 @@ a 'background' row is opened, not resumed:")
       ;; flex row, so the live rate appearing, a long endpoint, or a token meter
       ;; arriving each re-flowed it.
       ;;
-      ;; A height claim cannot be asserted by inspecting events, so the real
-      ;; component is rendered through reagent's server renderer in the states
-      ;; that used to change the height, and the ROW COUNT is compared. Two
-      ;; always-present rows and truncation on the long fields is the fix; if
-      ;; someone adds a third wrapping row or drops a `shrink-0`, this fails.
+      ;; IT IS ONE ROW NOW — reduced from two, because a second row is the
+      ;; height a bar that never changes height should not spend. The height
+      ;; must still be CONSTANT, so the same states are rendered and the bar's
+      ;; own class is asserted: NO wrapping (`whitespace-nowrap`), and the
+      ;; long fields truncate (`truncate`) rather than re-flowing.
+      ;;
+      ;; The MODEL is left-justified and the numbers group right-justified
+      ;; (`ml-auto`): the model takes what is left (`flex-1`), the numbers
+      ;; keep their own size (`shrink-0`), and the row never wraps.
       ;; ---------------------------------------------------------------------
       (.then (fn [_]
-               (println "\nthe status bar's height does not change:")
+               (println "\nthe status bar is one row, and its height does not change:")
                (let [rows (fn [html]
-                            ;; the bar's direct children are its rows; count the
-                            ;; `flex items-center gap-` row divs the bar emits.
+                            ;; the bar is ONE row: 0 inner `flex items-center
+                            ;; gap-` rows (it was 2, one per line). The bar
+                            ;; itself is the row.
                             (count (re-seq #"<div class=\"flex items-center gap-" html)))
                      render-with (fn [sess-map extra]
                                    (rf/dispatch-sync
@@ -1872,13 +2500,19 @@ a 'background' row is opened, not resumed:")
                                    :running? true :trust true
                                    :usage {:sessionTokens 999999 :sessionCost 12.3456}
                                    :usage-tick 9})]
-                 (check! "an idle bar is two rows" 2 (rows a))
-                 (check! "a streaming bar is STILL two rows (no new line appears)"
-                         2 (rows b))
-                 (check! "a long url + long model is STILL two rows (nothing wraps)"
-                         2 (rows c))
+                 (check! "the bar is ONE row (no inner row divs)" 0 (rows a))
+                 (check! "a streaming bar is STILL one row (no new line appears)"
+                         0 (rows b))
+                 (check! "a long url + long model is STILL one row (nothing wraps)"
+                         0 (rows c))
                  (check! "all three states agree on the row count"
                          true (= (rows a) (rows b) (rows c)))
+                 (check! "…and the bar itself refuses to wrap"
+                         true (boolean (re-find #"whitespace-nowrap" a)))
+                 (check! "…with its numbers group right-justified (ml-auto)"
+                         true (boolean (re-find #"ml-auto" a)))
+                 (check! "…and the model left-justified, taking the width left"
+                         true (boolean (re-find #"flex-1" a)))
                  ;; the two requested removals/renames, in the rendered output
                  (check! "\"server attached\" is gone — the dot carries it"
                          false (boolean (re-find #"server attached" a)))
@@ -1886,15 +2520,19 @@ a 'background' row is opened, not resumed:")
                  ;; over a fixed base), so `:connected?` has to ride IN the seed —
                  ;; dispatching it beforehand would be wiped. Learned the hard
                  ;; way: the green check failed while the app was fine.
-                 (check! "the dot is still there, and still green when connected"
-                         true (boolean (re-find #"bg-emerald-400"
-                                                (render-with {:url "http://x/v1" :model "m"}
-                                                             {:connected? true})))
-                         )
-                 (check! "the dot is red when not connected"
-                         true (boolean (re-find #"bg-rose-500"
-                                                (render-in {:url "http://x/v1" :model "m"}
-                                                           ))))
+                 ;; THE SPINE CONTROL HAS MOVED: it was a 2px dot in this bar
+                 ;; and is now the rail's header (`rail-spine`), where it is a
+                 ;; status light AND a control AND a word. The bar is left with
+                 ;; the session's own facts (endpoint, model, metrics), and the
+                 ;; dot is asserted where it now lives — in the rail.
+                 (check! "the status bar no longer carries the spine dot"
+                         false (boolean (re-find #"w-2 h-2 rounded-full"
+                                                 (render-in {:url "http://x/v1" :model "m"}))))
+                 (check! "the spine control is in the RAIL, green when connected"
+                         true (do (render-with {:url "http://x/v1" :model "m"}
+                                               {:connected? true})
+                                  (boolean (re-find #"bg-emerald-400"
+                                                    (rdom-server/render-to-string [core/sidebar])))))
                  (check! "the url comes BEFORE the model"
                          true (boolean (re-find #"openrouter\.ai/api/v1.*deepseek/deepseek"
                                                 a)))
@@ -2316,24 +2954,38 @@ a 'background' row is opened, not resumed:")
                (check! "…and that tab is now active"
                          "m#7" @(rf/subscribe [:active]))))
 
+      ;; THE TAB STRIP IS GONE — the project rail is the navigation now. The
+      ;; TABS DIALOG stays: it is THIS WINDOW's ordered tab set, and it still
+      ;; lists every tab at any width.
       (.then (fn [_]
                (let [many (mapv #(str "n#" %) (range 1 13))]
                  (rf/dispatch-sync [:renderer-test/seed
                                     {:order many :active "n#1"
                                      :sessions (into {} (for [id many]
                                                           [id {:id id :project (str "p-" id)}]))}])
-                 (let [html (rdom-server/render-to-string [core/tab-strip])
-                       txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
-                   (check! "the strip PAINTS all 12 tabs (none is dropped)"
-                           true (boolean (and (re-find #"p-n#1" txt)
-                                              (re-find #"p-n#12" txt))))
-                   (check! "…inside a horizontally scrollable region"
-                           true (boolean (re-find #"overflow-x-auto" html)))
-                   (check! "…with a count for the overflow"
-                           true (boolean (re-find #"\+5" txt)))
-                   (check! "…and a way to reach the full list"
-                           true (boolean (re-find #"All 12 conversations" html)))))))
+                 (rf/dispatch-sync [:dialog-open :tabs ""])
+                 (tick))))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/tabs-dialog])
+                     txt (-> html (str/replace #"<[^>]*>" " ") (str/replace #"\s+" " "))]
+                 (check! "the tabs dialog lists all 12 tabs"
+                         true (boolean (and (re-find #"p-n#1" txt)
+                                            (re-find #"p-n#12" txt))))
+                 (check! "…and says how many there are"
+                         true (boolean (re-find #"12 conversations" txt))))
+               ;; a `.then` fn must RETURN the promise the chain continues on:
+               ;; `check!` returns nil, which made the next `.then` a call on nil
+               (tick)))
 
+      ;; THE PROJECT RAIL: its own promise chain (see `tree-checks`), called
+      ;; from here so this chain stays under the analyzer's nesting limit.
+      (.then (fn [_] (tree-checks)))
+      ;; ONE `.then` for all of the working-set checks: `main`'s chain is
+      ;; already AT the CLJS analyzer's nesting limit (that is why the others
+      ;; are functions of their own), and four more links in THIS chain blew it
+      ;; (StackOverflowError in analyze-fn-method). Chained inside, the depth
+      ;; here stays one and each promise gets its own frame.
+      (.then (fn [_] (working-set-chain)))
       ;; THE WINDOW TITLE IS THE FOCUSED TAB. It shipped as a static
       ;; `<title>grog</title>` in index.html that NOTHING ever replaced, so every
       ;; grog window was called "grog" — the taskbar, the window switcher and
@@ -2530,6 +3182,139 @@ a 'background' row is opened, not resumed:")
                            want again)
                    (check! "…as a NEW object (it really was evicted and re-parsed)"
                            false (identical? want again))))))
+
+
+      ;; THE SPINE CONTROL — THIS WINDOW's attachment to the spine, window-level
+      ;; only and never the spine's lifecycle. `:detached?` is the USER's choice
+      ;; and has to be a separate fact from `:connected? false` — otherwise a
+      ;; deliberate detach is worded as "spine not reachable … start it with
+      ;; grog-server", which tells the user to start a spine that is running.
+      (.then (fn [_]
+               (println "\nthe spine control: detach is not 'unreachable':")
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "p" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "p"
+                                                     :input "" :attachments []}}
+                                   :order ["s#1"] :opened? true :connected? true}])
+               (rf/dispatch-sync
+                [:notify {:method "server-status"
+                          :params {:connected false :detached true
+                                   :path "/run/user/1000/grog-chopper.sock"
+                                   :mode "socket" :attempts 0 :nextRetryAt 0
+                                   :retrying false}}])
+               (settle)))
+      (.then (fn [_]
+               (let [db (sub)
+                     html (rdom-server/render-to-string [core/status-bar])
+                     ban (rdom-server/render-to-string [core/banner])
+                     rail (rdom-server/render-to-string [core/sidebar])]
+                 (check! "a detached status sets :detached?"
+                         true (:detached? db))
+                 (check! "…and the banner says the spine keeps running"
+                         true (boolean (re-find #"detached from the spine" ban)))
+                 (check! "…and the banner offers a reattach button"
+                         true (boolean (re-find #"reattach" ban)))
+                 (check! "…and does NOT say the spine is not reachable"
+                         false (boolean (re-find #"not reachable" ban)))
+                 ;; THE SPINE CONTROL moved to the rail's header: the detached
+                 ;; colour (sky, not rose) and the WORD are asserted where the
+                 ;; control now lives.
+                 (check! "…and the rail's spine control is the DETACHED colour, not rose"
+                         true (boolean (re-find #"bg-sky-400" rail)))
+                 (check! "…and it says detached, in words"
+                         true (boolean (re-find #"detached" rail)))
+                 (check! "…and the status bar no longer carries the dot"
+                         false (boolean (re-find #"w-2 h-2 rounded-full" html))))))
+
+      (.then (fn [_]
+               (println "\nthe spine control: an unreachable spine is worded as before:")
+               (rf/dispatch-sync
+                [:notify {:method "server-status"
+                          :params {:connected false :detached false
+                                   :path "/run/user/1000/grog-chopper.sock"
+                                   :mode "socket" :attempts 0 :nextRetryAt 0
+                                   :retrying false}}])
+               (settle)))
+      (.then (fn [_]
+               (let [db (sub)]
+                 (check! "an unreachable status clears :detached?"
+                         false (:detached? db))
+                 (check! "…and its mode/path are kept for the spine dialog"
+                         "socket" (:mode (:spine-info db))))))
+
+      ;; The dialog's actions are API calls, not an RPC to the spine: the spine
+      ;; keeps its sessions and its turns, and the dialog says so.
+      (.then (fn [_]
+               (println "\nthe spine dialog: only the window's attachment:")
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "p" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "p"
+                                                     :input "" :attachments []}}
+                                   :order ["s#1"] :opened? true :connected? true}])
+               (rf/dispatch-sync
+                [:notify {:method "server-status"
+                          :params {:connected true :detached false
+                                   :path "/run/user/1000/grog-chopper.sock"
+                                   :mode "socket" :attempts 0 :nextRetryAt 0
+                                   :retrying false}}])
+               (reset! sent [])
+               (rf/dispatch-sync [:dialog-open :spine ""])
+               (settle)))
+      (.then (fn [_]
+               (let [html (rdom-server/render-to-string [core/spine-dialog])]
+                 (check! "the spine dialog names the window's attachment"
+                         true (boolean (re-find #"connection — the spine and its sessions are not affected"
+                                                html)))
+                 (check! "…and says this window is the subject"
+                         true (boolean (re-find #"this window" html)))
+                 (check! "…and says the sessions are not affected"
+                         true (boolean (re-find #"sessions are not affected" html)))
+                 (check! "…and offers detach when attached"
+                         true (boolean (re-find #"detach" html)))
+                 (check! "…and offers nothing about the spine's lifecycle"
+                         false (boolean (re-find #"(?i)restart|stop the spine|park all" html)))
+                 (check! "…and no RPC was sent to the spine"
+                         [] (mapv first @sent)))))
+      ;; clicking detach goes through the window's own API, not an RPC, and does
+      ;; not close the tab or the window
+      (.then (fn [_]
+               (reset! spine-calls [])
+               (reset! sent [])
+               (rf/dispatch [:spine-detach])
+               (settle)))
+      (.then (fn [_]
+               (check! "detach calls the window API, once"
+                       [:detach] @spine-calls)
+               (check! "…and sends no RPC to the spine"
+                       [] (mapv first @sent))
+               (check! "…and the window is worded detached"
+                       true (:detached? (sub)))))
+      (.then (fn [_]
+               (rf/dispatch [:spine-reattach])
+               (settle)))
+      (.then (fn [_]
+               (check! "reattach calls the window API"
+                       [:detach :reattach] @spine-calls)
+               (check! "…and clears the detached flag"
+                       false (:detached? (sub)))))
+
+      ;; A DETACH MUST NOT RESUME THE TABS. `:connected false` clears `:opened?`,
+      ;; which is exactly what re-arms `:retry-open` — so a detach would `resume`
+      ;; every tab over a transport the user just asked to be off.
+      (.then (fn [_]
+               (rf/dispatch-sync [:renderer-test/seed
+                                  {:home-project "p" :active "s#1"
+                                   :sessions {"s#1" {:id "s#1" :project "p"
+                                                     :input "" :attachments []}}
+                                   :order ["s#1"] :opened? true :connected? true}])
+               (reset! sent [])
+               (rf/dispatch [:spine-detach])
+               (settle)))
+      (.then (fn [_]
+               (check! "a detach resumes NO tab"
+                       [] (filterv #(= "resume" %) (mapv first @sent)))
+               (check! "…and the window is detached"
+                       true (:detached? (sub)))))
 
       (.then (fn [_]
                (println)

@@ -91,13 +91,117 @@
 
 (declare ensure-project-dir! subdir)
 
+(def ^:private recents-max
+  "How many projects the Recent section holds: 8.
+
+  A shortlist, not a history. The rail's Recent section is meant to be the
+  projects you are SWITCHING BETWEEN — the two or three of the moment — so
+  eight is generous enough to hold the whole working set and short enough
+  that the section is a shortlist and not a second copy of everything else."
+  8)
+
+(defn- recents-file
+  "The LRU shortlist of project names, beside the last-used marker.
+
+  Separate from `.active-project` (which holds ONE name, the current one):
+  that file is read by `resolve-active-project` on startup, and reading a list
+  from it would break the invariant that grog is always in one project."
+  ^File []
+  (io/file (projects-home) ".recent-projects"))
+
+(defn- read-recents
+  "The stored names, newest first (raw: not yet filtered or de-duplicated)."
+  []
+  (try
+    (let [^File f (recents-file)]
+      (when (.exists f)
+        (let [xs (edn/read-string (slurp f :encoding "UTF-8"))]
+          (when (sequential? xs) (vec (filter string? xs))))))
+    (catch Exception _ [])))
+
+(defn- write-recents!
+  "Persist `names` (newest first). Best effort: a read-only projects home must
+  not take the caller down over a shortlist."
+  [names]
+  (try
+    (.mkdirs (projects-home))
+    (spit (recents-file) (pr-str (vec names)) :encoding "UTF-8")
+    (catch Exception _ nil)))
+
+(defn recent-projects
+  "The projects you have SWITCHED between lately, newest first — the LRU the
+  rail's Recent section is drawn from.
+
+  FILTERED to projects that still exist, de-duplicated, and capped at
+  `recents-max`. A directory removed outside grog must not leave a row that
+  cannot be opened, and a name that is in there twice must not take two slots.
+
+  It is about SWITCHING, not about WORKING. This is fed by `note-switch!`
+  — the two places a project becomes the one you are in by the user's choice
+  (`set-project!`, and the server's `open-reply!`). The section this replaces
+  was a 14-day window over each session's `:updated-at`, which is ACTIVITY: a
+  project you worked in for an hour and had not switched to since stayed
+  'recent' for two weeks, and a project you switched to and looked at without
+  running a turn was not recent at all. A detach and a startup resolve do not
+  feed this: neither is the user moving."
+  []
+  (let [exists? (set (list-project-names))]
+    (vec (take recents-max
+               (reduce (fn [acc n] (if (contains? acc n) acc (conj acc n)))
+                       [] (filter exists? (read-recents)))))))
+
+(defn push-recent-project!
+  "Record `name` at the FRONT of the shortlist, de-duplicated and capped.
+
+  Re-switching to a name already in the list MOVES it to the front rather than
+  adding a second copy — that is what makes the cap an LRU bound and not a
+  first-in-first-out one, and it is the same rule `models/push-recent!` has.
+  Returns the new list."
+  [name]
+  (let [n (some-> name str str/trim not-empty)]
+    (if-not n
+      (recent-projects)
+      (let [next (vec (take recents-max (into [n] (remove #(= n %) (read-recents)))))]
+        (write-recents! next)
+        (recent-projects)))))
+
+(defn- forget-recent-project!
+  "Drop `name` from the shortlist (a deleted project has no row to have been
+  recent). Returns the new list."
+  [name]
+  (let [n (some-> name str str/trim not-empty)
+        next (vec (remove #(= n %) (read-recents)))]
+    (write-recents! next)
+    next))
+
 (defn write-last-used!
-  "Persist `name` as the last-used active project."
+  "Persist `name` as the last-used active project (the one-name marker that
+  `resolve-active-project` reads on startup).
+
+  This is NOT a switch — a detach and a startup resolve both call it, and
+  neither is the user moving between projects. `note-switch!` is the one that
+  also moves the Recent shortlist."
   [name]
   (try
     (.mkdirs (projects-home))
     (spit (state-file) (str name))
     (catch Exception _ nil)))
+
+(defn note-switch!
+  "A PROJECT SWITCH: persist `name` as last-used AND move it to the front of the
+  Recent shortlist.
+
+  Called from the two places that ARE a switch: `set-project!` (the `/project`
+  command) and the server's `open-reply!` (a pick in the rail or the dialog,
+  and a session opened in a project). NOT from `write-last-used!` itself,
+  because that also runs on a client detach (`grog.client.loop`) and on
+  `resolve-active-project` at startup — neither is the user moving, so feeding
+  the shortlist from there would make the project you closed last and the
+  project you launched into the two most recent, whatever you switched to.
+  Returns the new shortlist."
+  [name]
+  (write-last-used! name)
+  (push-recent-project! name))
 
 (defn set-project!
   "Switch the session active project to `name`, eagerly creating its dir (and a
@@ -108,7 +212,7 @@
     (when (seq n)
       (cfg/set-active-project! n)
       (ensure-project-dir! n)
-      (write-last-used! n))
+      (note-switch! n))
     n))
 
 (defn- read-last-used
@@ -313,6 +417,43 @@
     (.mkdirs d)
     d))
 
+;; --- PINNED: the project row's one standing preference ----------------------
+;;
+;; A PINNED project sits at the top of the rail and stays there — "these
+;; projects always go in that spot". So it is one boolean, per project, and it
+;; belongs in THAT PROJECT's own manifest rather than in grog.edn or a client's
+;; localStorage: a pin is a property of the project (like its `:description`),
+;; and every client that opens the rail should see the same one.
+;;
+;; UNPINNING REMOVES THE KEY, and that is the whole detail. `write-manifest!`
+;; MERGES, so `{:pinned false}` would leave a `:pinned false` line behind
+;; forever and only `true?` would read it — the same shape as the old model pin
+;; (see the note above about a pin nothing could clear). This writes the whole
+;; manifest, with the key `dissoc`ed.
+
+(defn pinned?
+  "True when the project's manifest marks it pinned."
+  [name]
+  (true? (:pinned (manifest-for name))))
+
+(defn set-pinned!
+  "Pin or unpin `name`, writing `:pinned true` into its `project.edn` — or
+  REMOVING the key when unpinned (see the note above). Returns the new state.
+
+  Never throws: a manifest that cannot be written (a read-only projects home,
+  a name with no dir) reads as NOT pinned rather than taking the caller down
+  over a preference."
+  [name pinned?]
+  (try
+    (let [d (ensure-project-dir! name)
+          f (manifest-file d)
+          m (read-manifest d)
+          m (if pinned? (assoc m :pinned true) (dissoc m :pinned))]
+      (spit f (with-out-str (pprint/pprint (into (sorted-map) m)))
+            :encoding "UTF-8")
+      (boolean pinned?))
+    (catch Exception _ (boolean pinned?))))
+
 (defn create-project!
   "Create a new project named `name`: writes a dir under the projects home and an
   initial `project.edn` manifest (with `:name`, `:created`, and an optional
@@ -379,6 +520,7 @@
               (.delete f))
             (when (= n (read-last-used))
               (try (.delete (state-file)) (catch Exception _ nil)))
+            (forget-recent-project! n)
             {:deleted true :name n}))))))
 
 (def ^:private text-extensions

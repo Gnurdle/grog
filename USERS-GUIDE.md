@@ -290,8 +290,8 @@ name it — rather than paired with an id that cannot work.
 
 ### 4.7 Models: one name, three fields, one dialog
 
-Open it with **`Ctrl+M`**, the **model** line in the status bar, or the toolbar's
-**model** button. It is a dialog of its own — not a tab inside Settings — because
+Open it with **`Ctrl+M`**, the **model** line in the status bar, or the **models**
+glyph at the top of the Projects rail. It is a dialog of its own — not a tab inside Settings — because
 a model is a decision of its own.
 
 **A model is a NAME.** `workstation` means "that qwen on port 8081", and the name
@@ -359,12 +359,29 @@ Three things worth knowing:
 
 - **Shift+Enter is always a newline**, in both modes. It is the escape hatch that
   makes either setting safe to hold down.
-- **The hints follow the setting.** The composer's placeholder, the hint line
-  under it, `/help` and the onboarding step all name the key that actually sends,
-  so they cannot tell you to press something that no longer works.
+- **The hints follow the setting.** The hint line under the composer, `/help` and
+  the onboarding step all name the key that actually sends, so they cannot tell
+  you to press something that no longer works.
 - **It is saved locally**, per client — like the font size and per-message-type
   styling, because "how this window's keyboard behaves" is a property of the
   window, not of the machine's config.
+
+### 4.9 The Projects rail, and folding it
+
+The rail on the left is the navigation: three sections — **Pinned**, **Recent**
+(the last 8 you switched between) and everything else in alphabetical order —
+with the spine control and every control as a glyph in its header.
+
+**`Ctrl+B`** (or the `«` in the rail's header) **folds** the rail to a narrow
+strip — the spine dot and the way back — and gives the conversation the rest of
+the width. It is a fold, not a drag-resize: the column is there or it is not, and
+it stays folded across launches (saved locally, like the font size).
+
+**Switching quickly:** `Ctrl+Tab` / `Ctrl+Shift+Tab` step through the
+**working set** — the last 8 sessions you looked at, in the order you looked at
+them — and **`Ctrl+1…9`** jump straight to one. The strip above the transcript
+shows those chips, each with its state dot, so you can see which one is working
+and which wants you without switching to it.
 
 ---
 

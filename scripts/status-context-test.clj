@@ -1,9 +1,10 @@
 #!/usr/bin/env bb
-;; TWO CONTEXT BARS: the request about to be sent and the request before it.
+;; CONTEXT PRESSURE: the request about to be sent (the fill) and the request
+;; before it (the tick on the same track).
 ;;
 ;;   GROG_MCP_ENABLED=0 clojure -M scripts/status-context-test.clj
 ;;
-;; The renderer has checks for the two bars, but those checks feed it
+;; The renderer has checks for the bar and its tick, but those feed it
 ;; precomputed usage patches. That leaves the client adapter out of the proof,
 ;; and the client adapter is where a turn-start baseline can be frozen (or a patch
 ;; can replace a token/cost meter instead of merging with it). This script drives
@@ -14,7 +15,7 @@
 ;;   step 2 -> :context M/4000, previous request was L => baseline L
 ;;
 ;; It also checks that a context-only patch keeps the token and cost totals, and
-;; that /clear resets all three context fields (rather than leaving old bars on
+;; that /clear resets all three context fields (rather than leaving a stale bar on
 ;; the status bar).
 (require '[clojure.java.io :as io]
          '[clojure.string :as str]
@@ -122,7 +123,7 @@
     (check-same! "a context-only patch does not erase the measured token total"
                  2750 (long (or (:session-tokens (get-in (client/session id) [:usage])) 0))))
 
-  ;; /clear resets the status-bar context too. A stale pair of bars after a
+  ;; /clear resets the status-bar context too. A stale bar and tick after a
   ;; clear would describe the conversation that is no longer sent.
   (client/prompt! id "/clear\n")
   (loop [n 0]

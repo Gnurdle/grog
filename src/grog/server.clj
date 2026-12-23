@@ -621,7 +621,7 @@
     ;; that survives a relaunch (and a crash). An explicit close refines it via
     ;; `disconnect-fn!`; a shutdown does not (see the guard).
     (when-let [p (some-> (:project snap) str str/trim not-empty)]
-      (projects/write-last-used! p))
+      (projects/note-switch! p))
     ;; Onboarding is tied to the getting-started project: opening any OTHER
     ;; project ends it for this launch (so a user who moves on, or a returning
     ;; daemon, is not dragged back to the landing). Do this BEFORE
@@ -807,11 +807,42 @@
               ;; records, each with a derived `:state` (running / needs-input /
               ;; parked / interrupted). This is the sessions list the GUI shows.
               "sessions" (client/sessions)
-              "projects" (mapv (fn [n]
-                                 (let [m (projects/manifest-for n)
-                                       d (some-> (:description m) str str/trim not-empty)]
-                                   (cond-> {:name n} d (assoc :description d))))
-                               (projects/list-project-names))
+              "projects" (let [recents (projects/recent-projects)
+                               rank (into {} (map-indexed (fn [i n] [n i]) recents))]
+                           (mapv (fn [n]
+                                   (let [m (projects/manifest-for n)
+                                         d (some-> (:description m) str str/trim not-empty)
+                                         r (get rank n)]
+                                     (cond-> {:name n}
+                                       d (assoc :description d)
+                                       ;; WHERE this project sits in the
+                                       ;; shortlist, 0 = most recently
+                                       ;; switched to. The rail's Recent
+                                       ;; section is the LRU in this order.
+                                       ;; Reporting the RANK rather than a
+                                       ;; timestamp means the client does
+                                       ;; not re-derive "recent" from the
+                                       ;; clock — the SPINE's list is the
+                                       ;; answer, and it is about switching,
+                                       ;; not about working.
+                                       r (assoc :recent r)
+                                       ;; the rail's sections are drawn from
+                                       ;; this one flag, so the spine reports
+                                       ;; it rather than the client guessing
+                                       ;; from localStorage — a pin is a
+                                       ;; property of the PROJECT, the same
+                                       ;; for every window
+                                       (true? (:pinned m)) (assoc :pinned true))))
+                                 (projects/list-project-names)))
+              ;; PIN / UNPIN a project: the one standing preference a project
+              ;; row has. Answers the new state, so the caller can set its row
+              ;; from the reply rather than assuming the write landed.
+              "set-pinned"
+              (let [nm (some-> (:name params) str str/trim)]
+                (if-not (seq nm)
+                  {:pinned false :error "set-pinned needs a project name"}
+                  (let [p (boolean (:pinned params))]
+                    {:name nm :pinned (projects/set-pinned! nm p)})))
               "create-project" (do (projects/create-project! (:name params)
                                                              (:description params))
                                    nil)
