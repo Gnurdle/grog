@@ -17,10 +17,11 @@
 
   What is searched is names AND descriptions, in plain words, because that is
   what a model has to hand: it knows it wants to \"store a memory\", not that the
-  tool is called `assoc_store`. Ranking is deliberately simple and deterministic
-  (exact/whole-query name hit > description hit > per-word hit) — a fuzzy
-  embedding would be a second thing to be wrong, and this is a tool the model
-  must be able to predict.
+  tool is called `assoc_store`. Ranking is BM25 (see the scoring section) —
+  tokenised, stopword-filtered, IDF-weighted, length-normalised — so a word
+  found in nearly every tool name counts for almost nothing and a match is a
+  whole word, never a substring. Deterministic and cheap: no model, no
+  embedding, nothing to be wrong a second time.
 
   This namespace holds no state and calls nothing: it scores, ranks and renders.
   The loop owns which tools are deferred and which are currently attached."
@@ -37,49 +38,171 @@
 (defn tool-description [provider-tool]
   (str (get-in provider-tool [:function :description] "")))
 
-;; --- scoring -----------------------------------------------------------------
+;; --- scoring: BM25 ------------------------------------------------------------
+;;
+;; WHY BM25 AND NOT SUBSTRING CONTAINS. The first scorer asked `str/includes?`
+;; for every query word against the raw name and description. That treated a
+;; SUBSTRING as a match and gave every word the same weight — so the word "a"
+;; matched 86 of 97 tool names, and the query "fetch a URL / read a web page"
+;; attached twelve tools (six alpaca_* among them, and fetch_url not in the
+;; list at all). Reported 2026-12-23: "tool search was a very specific request,
+;; but the result was that all of the hidden tools were loaded".
+;;
+;; BM25 is the standard answer and the one Anthropic ships for this same
+;; feature (`tool_search_tool_bm25_20251119`): tokenised terms, a stopword
+;; list, IDF (a word present in almost every name counts for almost nothing),
+;; and length normalisation. A match is a WHOLE token, never a substring. It is
+;; still a bag of words, deterministic and cheap — no model, no embedding,
+;; nothing to be wrong a second time. The tool NAME counts double the
+;; description: a match on `fetch_url` is a better answer to "fetch a url" than
+;; prose that merely mentions fetching.
 
 (defn- norm [s] (str/lower-case (str s)))
 
-(defn- words [s]
-  (->> (str/split (norm s) #"[^a-z0-9_]+")
+;; The textbook BM25 defaults. k1 is how quickly extra occurrences of one term
+;; stop helping; b is how hard a long description is penalised.
+(def ^:private bm25-k1 1.2)
+(def ^:private bm25-b 0.75)
+
+;; Natural-language words that say nothing about WHICH tool is wanted. The
+;; decisive one is "a": as a query term under the old substring scorer it
+;; matched almost every tool name.
+(def ^:private stopwords
+  #{"a" "an" "and" "are" "as" "at" "be" "by" "can" "do" "does" "for" "from" "how"
+    "i" "if" "in" "into" "is" "it" "its" "me" "my" "need" "needs" "of" "on" "or"
+    "so" "that" "the" "their" "them" "then" "there" "these" "they" "this" "to"
+    "use" "used" "using" "want" "wants" "was" "we" "what" "when" "which" "who"
+    "will" "with" "you" "your"})
+
+(defn- plural->singular
+  "Drop a trailing plural. Not a stemmer: just enough that `documents` matches
+  `document`."
+  [w]
+  (cond
+    (and (> (count w) 3) (str/ends-with? w "ies"))  (str (subs w 0 (- (count w) 3)) "y")
+    (and (> (count w) 4) (str/ends-with? w "sses")) (subs w 0 (- (count w) 2))
+    (and (> (count w) 4) (str/ends-with? w "s") (not (str/ends-with? w "ss")))
+    (subs w 0 (dec (count w)))
+    :else w))
+
+(defn- stem
+  "A LIGHT, deterministic fold: the suffixes that make a plain-words query miss
+  a description (`store` vs `stored`, `fetch` vs `fetching`, `file` vs `files`).
+  Applied to BOTH the index and the query, so the two always agree. A trailing
+  `e` is dropped too, which is what lets `stored` (→ stor) meet `store` (→ stor)."
+  [w]
+  (let [w (plural->singular (norm w))
+        w (cond
+            (and (> (count w) 5) (str/ends-with? w "ing")) (subs w 0 (- (count w) 3))
+            (and (> (count w) 4) (str/ends-with? w "ed"))  (subs w 0 (- (count w) 2))
+            :else w)]
+    (if (and (> (count w) 3) (str/ends-with? w "e"))
+      (subs w 0 (dec (count w)))
+      w)))
+
+(defn- tokens
+  "Lowercase word tokens: split on anything that is not a letter or a digit,
+  drop stopwords, fold with `stem`, and drop single LETTERS (`f` in \"bonkers
+  f drive\" is noise; a single DIGIT is a real token, `tool_7`). Used on the
+  tool text and on the query — the same function, or they cannot match."
+  [s]
+  (->> (str/split (norm s) #"[^a-z0-9]+")
        (remove str/blank?)
+       (remove stopwords)
+       (map stem)
+       (remove #(boolean (and (= 1 (count %)) (re-matches #"[a-z]" %))))
        vec))
 
-(defn score
-  "How well `provider-tool` answers `query`, as a non-negative integer. 0 = no
-  match at all (and therefore never attached). The bands are ordered so a name
-  hit always beats a description hit, and a whole-query hit beats a word hit —
-  \"read an xlsx\" should find `read_office_document` before anything merely
-  mentioning the word \"read\"."
-  [provider-tool query]
-  (let [q (norm query)
-        qw (words query)
-        n (norm (tool-name provider-tool))
-        d (norm (tool-description provider-tool))]
-    (if (str/blank? q)
-      0
-      (cond
-        (str/includes? n q) 100
-        (str/includes? d q) 40
-        :else (+ (reduce + 0 (for [w qw]
-                               (cond (str/includes? n w) 10
-                                     (str/includes? d w) 3
-                                     :else 0)))
-                 ;; all words present somewhere: better than a partial word hit
-                 (if (and (seq qw) (every? #(str/includes? (str n " " d) %) qw)) 5 0))))))
+(defn- doc*
+  "One tool as a BM25 document: its term frequencies (the NAME counts twice the
+  description) and the document length those frequencies add up to."
+  [t]
+  (let [nt (tokens (tool-name t))
+        dt (tokens (tool-description t))
+        weighted (concat nt nt dt)]
+    {:tool t :tf (frequencies weighted) :dl (count weighted)}))
+
+(defn- index*
+  "The corpus statistics BM25 needs across the deferred belt: each document's
+  term frequencies, the document count, the average length and the document
+  frequency of every term (IDF is derived from that)."
+  [tools]
+  (let [docs (mapv doc* tools)
+        n (count docs)
+        df (reduce (fn [m d]
+                     (reduce (fn [m t] (update m t (fnil inc 0))) m (keys (:tf d))))
+                   {} docs)]
+    {:docs docs
+     :n n
+     :avgdl (if (pos? n) (/ (reduce + (map :dl docs)) (double n)) 0.0)
+     :df df}))
+
+(defn- idf
+  "BM25 inverse document frequency, in the smoothed +1 form that stays POSITIVE
+  for a term found in most documents (the unsmoothed form goes negative there,
+  which would turn a common word into a penalty)."
+  [{:keys [n df]} t]
+  (let [d (long (get df t 0))]
+    (Math/log (+ 1.0 (/ (- (+ (double n) 0.5) (double d)) (+ (double d) 0.5))))))
+
+(defn- bm25
+  "The BM25 score of one document for the query's terms."
+  [{:keys [avgdl] :as idx} {:keys [tf dl]} qts]
+  (let [avg (max 1.0 (double avgdl))
+        len-norm (max 0.01 (+ 1.0 (* bm25-b (- 1.0 (/ (double dl) avg)))))]
+    (reduce (fn [acc t]
+              (let [f (double (get tf t 0))]
+                (if (zero? f)
+                  acc
+                  (+ acc (* (idf idx t)
+                            (/ (* f (+ bm25-k1 1.0))
+                               (+ f (* bm25-k1 len-norm))))))))
+            0.0 qts)))
+
+(defn- score*
+  "One document's score: BM25, times 3 when the raw query is part of the tool
+  NAME — an exact name like `read_file` must beat a description that merely
+  mentions reading."
+  [idx d query qts]
+  (let [base (bm25 idx d qts)
+        qn (str/trim (norm query))
+        nm (norm (tool-name (:tool d)))]
+    (if (and (pos? (double base)) (seq qn) (str/includes? nm qn))
+      (* 3.0 base)
+      base)))
+
+(def ^:private hit-floor
+  "Keep a hit only if it is at least this fraction of the best score. BM25
+  scores are comparable WITHIN one query and carry no absolute meaning, so a
+  bare `> 0` lets one incidental word drag in the tail of the belt — the shape
+  of the report (a specific query, twelve tools). 0.35 keeps close alternatives
+  and drops the noise."
+  0.35)
 
 (defn search
-  "Rank `tools` (a seq of provider tool maps) against `query`. Returns the best
-  `:limit`, strongest first. A tie breaks on name so the result is stable across
-  runs — a model that asks the same question twice should get the same answer."
+  "Rank `tools` (a seq of provider tool maps) against `query` with BM25.
+  Returns the best `:limit`, strongest first. A tie breaks on name so the
+  result is stable across runs — a model that asks the same question twice gets
+  the same answer."
   ([tools query] (search tools query {}))
   ([tools query {:keys [limit] :or {limit 12}}]
-   (->> tools
-        (keep (fn [t] (let [s (score t query)] (when (pos? (long s)) [s t]))))
-        (sort-by (fn [[s t]] [(- (long s)) (str (tool-name t))]))
-        (take (long limit))
-        (mapv second))))
+   (let [idx (index* tools)
+         qts (tokens query)]
+     (if (or (empty? qts) (empty? (:docs idx)))
+       []
+       (let [scored (->> (:docs idx)
+                         (map (fn [d] [(score* idx d query qts) d]))
+                         (filter (fn [[s _]] (pos? (double s))))
+                         vec)
+             top (reduce max 0.0 (map (comp double first) scored))]
+         (if (zero? top)
+           []
+           (let [floor (* hit-floor top)]
+             (->> scored
+                  (filter (fn [[s _]] (>= (double s) floor)))
+                  (sort-by (fn [[s d]] [(- (double s)) (str (tool-name (:tool d)))]))
+                  (take (long limit))
+                  (mapv (comp :tool second))))))))))
 
 ;; --- the meta-tool -----------------------------------------------------------
 

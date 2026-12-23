@@ -61,20 +61,33 @@ tools.
 
 **What it does.** Above `:tool-threshold` (default 20) tools, the MCP long tail is
 **deferred**: the model sees the local/session tools, `tool_search`, and whatever a
-previous turn already loaded. `tool_search` ranks deferred tools by name and
-description, attaches the matches for the next step, and the loaded set is carried
-turn-to-turn by the session so a conversation does not re-search forever.
+previous turn already loaded. `tool_search` ranks deferred tools with **BM25**
+(tokenised, stopwords dropped, IDF-weighted, length-normalised; the name counts
+double the description), attaches the matches for the next step, and the loaded set
+is carried turn-to-turn by the session so a conversation does not re-search
+forever.
 
-**Evidence.** `clojure -M scripts/tool-search-test.clj` — 13 checks, all pass:
+**Evidence.** `clojure -M scripts/tool-search-test.clj` — 21 checks, all pass:
 ranking is deterministic and name-beats-description; a fixture-transport turn
-searches, then calls the tool it attached; a 60-tool belt sends **10** schemas on a
+searches, then calls the tool it attached; a 60-tool belt sends **14** schemas on a
 default turn (would be 60+ without it).
 
-**Known limitation, asserted in the test on purpose:** the scorer is *lexical*.
-"read a spreadsheet" does not find `read_office_document`, because "spreadsheet"
-appears in neither its name nor its description. **Cheap fix: enrich the tool
-descriptions** (they are grog's own strings in the MCP servers). Expensive fix:
-embeddings — a second thing to be wrong. Prefer the first.
+**2026-12-23 — the scorer was replaced (substring → BM25).** The first scorer asked
+`str/includes?` per query word, so a SUBSTRING was a match and every word was
+weighted equally: the word "a" matched 86 of 97 tool names, and the query "fetch a
+URL / read a web page" attached 12 tools — six `alpaca_*` among them, with
+`fetch_url` not even in the list. BM25 (the algorithm Anthropic ships for the same
+feature, `tool_search_tool_bm25_20251119`) fixes all three causes: whole-token
+matching, a stopword list, and IDF so a word present in almost every name counts
+for almost nothing. Plus a relative floor (a hit must be ≥35% of the best score) so
+one incidental word cannot drag in the tail of the belt. The reported query now
+returns `fetch_url`, `brave_web_search`, `read_pdf_document` — nothing else.
+
+**Known limitation, asserted in the test on purpose:** the scorer is still
+*lexical*. "read a spreadsheet" does not find `read_office_document`, because
+"spreadsheet" appears in neither its name nor its description. **Cheap fix: enrich
+the tool descriptions** (they are grog's own strings in the MCP servers). Expensive
+fix: embeddings — a second thing to be wrong. Prefer the first.
 
 **Also true:** `tool_search` attaches on the step *after* the search, so a turn
 that needs a tool costs one extra round trip. Below 20 tools the loop is not lazy

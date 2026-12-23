@@ -65,6 +65,38 @@
         (not= "grog-mcp__read_office_document" (first synonyms))
         (str "got " (pr-str synonyms) " — fix by enriching descriptions"))
 
+;; THE REPORT (2026-12-23): "tool search went by — a very specific request, but
+;; ALL the hidden tools were loaded". The query was "fetch a URL / read a web
+;; page" and it attached 12 tools, six of them alpaca_* and fetch_url not even in
+;; the list. The cause was the substring scorer: the word "a" is a substring of
+;; 86 of 97 tool names. BM25 tokenises, so "a" is a STOPWORD and gone.
+(def real-ish-belt
+  [{:type "function" :function {:name "grog-mcp__fetch_url" :description "Fetch a URL and return its readable text content."}}
+   {:type "function" :function {:name "grog-mcp__fetch_feed" :description "Fetch an RSS/Atom feed and return its recent entries."}}
+   {:type "function" :function {:name "grog-mcp__brave_web_search" :description "Search the public web via Brave Search."}}
+   {:type "function" :function {:name "grog-mcp__read_pdf_document" :description "Extract text from a PDF file at `path`."}}
+   {:type "function" :function {:name "grog-mcp__alpaca_quote" :description "Latest quote/trade snapshot(s) for STOCK symbols."}}
+   {:type "function" :function {:name "grog-mcp__alpaca_account" :description "Fetch a trading account."}}
+   {:type "function" :function {:name "grog-mcp__alpaca_order" :description "Fetch one order by its id."}}])
+
+(def reported (mapv ts/tool-name (ts/search real-ish-belt "fetch a URL / read a web page")))
+(check! "REPORT: the reported query finds fetch_url FIRST"
+        (= "grog-mcp__fetch_url" (first reported))
+        (pr-str reported))
+(check! "REPORT: …and does NOT drag in an unrelated trading tool"
+        (not (boolean (some #(str/includes? (str %) "alpaca") reported)))
+        (pr-str reported))
+(check! "REPORT: …nor every tool that merely contains the letter 'a'"
+        (boolean (< (count reported) (count real-ish-belt)))
+        (str (count reported) " of " (count real-ish-belt) " attached"))
+
+(check! "a stopword query attaches NOTHING (it selects by nothing)"
+        (empty? (ts/search real-ish-belt "a an the"))
+        (pr-str (mapv ts/tool-name (ts/search real-ish-belt "a an the"))))
+(check! "a single letter is not a term ('f' is not a tool)"
+        (empty? (ts/search real-ish-belt "f"))
+        (pr-str (mapv ts/tool-name (ts/search real-ish-belt "f"))))
+
 (println)
 
 ;; --- 2. the round trip through the real loop, fixture transport --------------
@@ -168,8 +200,14 @@
 ;; because the failure mode this guards is "the threshold silently stopped
 ;; applying and every turn pays for 65 schemas again".
 (defn- big-belt [n]
+  ;; Grouped: 20 tools share a "group G" phrase in the description, so a query
+  ;; "group G" attaches a BATCH (12, the limit) rather than one tool — which is
+  ;; what exercises the ceiling below. Under the old substring scorer
+  ;; "tool N" matched a dozen by accident (every name contains "tool"); under
+  ;; BM25 it correctly matches ONE, so the fixture has to say what it means.
   (vec (for [i (range n)]
-         {:name (str "tool_" i) :description (str "tool number " i " for testing")
+         {:name (str "tool_" i)
+          :description (str "group " (quot i 20) " tool number " i " for testing")
           :inputSchema {:type "object" :properties {}}})))
 (with-redefs [mcp/list-tools! (fn [_] (big-belt 60))]
   (let [!sizes (atom [])]
@@ -198,8 +236,11 @@
     (with-redefs [mcp/list-tools! (fn [_] belt)
                   mcp/call-tool! (fn [_ _ _] {:text "ok" :error? false :images 0})]
       (dotimes [i n-searches]
-        ;; a DIFFERENT query each round, so each search attaches different tools
-        (let [q (str "tool " i)
+        ;; a DIFFERENT query each round, so each search attaches different tools.
+        ;; `group i` — a BATCH of 20 tools shares it (see `big-belt`), which is
+        ;; what exercises the ceiling. "tool i" now correctly matches ONE tool
+        ;; under BM25 (whole tokens), so it would leave the cap untested.
+        (let [q (str "group " i)
               scripted (let [!n (atom 0)]
                          (fn [_ _]
                            (let [step @!n] (swap! !n inc)
